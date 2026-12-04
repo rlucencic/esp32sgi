@@ -1,0 +1,1103 @@
+# The SGI IRIS Indigo R3000 (IP12) and Indy (IP24)'s hardware
+
+Collected 2026-12-04 for the emulators, each fact with its source. Two
+machines: the **IP12** (IRIS Indigo R3000, also the Personal IRIS 4D/30 and
+4D/35) comes first, the first target (the slowest machine, for the ESP32-P4
+Tab5); the **Indy** (IP24, with what it shares with the Indigo2, IP22)
+follows. For the IP12 no SGI chip specification is public: its facts come
+from NetBSD's sgimips sources (BSD licence, as documentation), the IDT R3000
+manuals, the chips' data sheets, and MAME (BSD-3-Clause; compared, never
+copied). For the Indy the backbone is SGI's own chip specifications (MC,
+HPC3, IOC2, REX3, VC2, XMAP9 ...), internal documents marked "SGI
+Confidential" that were scanned for the Linux/MIPS project in 2004 and are
+mirrored on archive.org. Linux (GPL) is used for facts only. Text extracts
+of every document: `~/Development/sgi-dl/2026-12-04/docs/` (`pdftotext
+-layout`, beside each PDF; the 1992 R4000 preliminary manual and the
+Bt445 sheet are scans without a text layer, not OCRed).
+
+Sources:
+- **[R30xx]** IDT R30xx Family Software Reference Manual 1.0 (1994; MIPS I ISA, CP0, caches, R3010 FPA): https://faculty.kfupm.edu.sa/coe/abouh/R3000.pdf
+- **[R3051]** IDT79R3051 Family Hardware User's Manual (1991; the R3000A's CP0, TLB, exceptions): https://www.bitsavers.org/components/idt/risc/1991_IDT79R3051_Hardware_Users_Manual.pdf
+- **[R3000A]** IDT RISC R3000A/R3001/R3051 Product Information (1991; R3000A and R3010A data sheets): https://www.bitsavers.org/components/idt/risc/1991_IDT_RISC_R3000A_R3001_R3051_Product_Information.pdf
+- **[R4K]** MIPS R4000 Microprocessor User's Manual, 2nd ed. (Heinrich, 1994): https://groups.csail.mit.edu/cag/raw/documents/R4400_Uman_book_Ed2.pdf (the 1992 preliminary edition, a scan without text: http://bitsavers.trailing-edge.com/pdf/mips/R4000_Preliminary_Users_Manual_1992.pdf)
+- **[R4600]** IDT 79R4600/4700 Hardware User's Manual Rev 2 (1995): http://bitsavers.trailing-edge.com/components/idt/risc/1995_IDT_79R4600_4700_Hardware_Users_Manual_Rev_2.pdf
+- **[R5000]** IDT R5000 Instruction Set Reference Manual 1.0 (1996): https://erikarn.github.io/sgi/cpus/r5000.pdf (errata: https://erikarn.github.io/sgi/cpus/r5000-errata.pdf)
+- **[ARC]** ARC Specification 1.2 (1992): http://bitsavers.trailing-edge.com/pdf/mips/ARC_1.2_Specification_1992.pdf
+- **[MC] [HPC3] [IOC] [DMUX1] [GIO64] [REX3] [VC2] [XMAP9] [RB2] [RO1] [VDMA]** SGI's chip specifications ("SGI Confidential, Do Not Copy"): https://archive.org/details/IndyDocs (`mc.pdf`, `hpc3.pdf`, `ioc.pdf`, ...; also https://bukosek.si/hardware/collection/sgi-indy.html)
+- **[ITR]** Indy Technical Report (SGI): https://erikarn.github.io/sgi/indy/IndyReport/
+- **[OG]** Indy Workstation Owner's Guide 007-9804-060: https://bukosek.si/hardware/collection/sgi-indy/indy-owners-guide.pdf
+- **[SCC]** Zilog Z85230/Z80230 ESCC Technical Manual (1991; the Z85C30's superset): https://www.bitsavers.org/components/zilog/_dataSheets/1991_Z85230_Z80230_ESCC_Enhanced_Serial_Communication_Controller_Technical_Manual.pdf
+- **[WD]** WD33C93A Data Sheet and Application Notes (Nov 1990; lists the changes from the non-A part): https://www.bitsavers.org/components/westernDigital/WD33C93A_Data_Sheet_and_Application_Notes_Nov1990.pdf
+- **[SEEQ]** SEEQ 1990 Data Book (8003 EDLC; the 80C03 sheet NetBSD cites is gone): https://www.bitsavers.org/components/seeq/_dataBooks/1990_SEEQ_Data_Book.pdf
+- **[PIT]** Intel 8254 data sheet: https://www.scs.stanford.edu/10wi-cs140/pintos/specs/8254.pdf
+- **[DP]** National DP8573A RTC data sheet: https://www.ti.com/lit/ds/symlink/dp8573a.pdf
+- **[DS1386]** Dallas DS1386 data sheet: https://web.archive.org/web/2016id_/http://datasheets.maximintegrated.com/en/ds/DS1386-DS1386P.pdf
+- **[93C56]** ST93CS56 serial EEPROM data sheet: https://erikarn.github.io/sgi/prom/ST93CS56.PDF
+- **[BT445]** Brooktree Bt445 RAMDAC data sheet (a scan): https://erikarn.github.io/sgi/indy/datasheets/bt445_ramdac.pdf
+- **[NB]** NetBSD, `https://github.com/NetBSD/src/blob/trunk/sys/<path>` (mostly `arch/sgimips/`)
+- **[LX]** Linux, `https://github.com/torvalds/linux/blob/master/<path>` (GPL: facts only)
+- **[MAME]** MAME, `https://github.com/mamedev/mame/blob/master/src/mame/sgi/<file>` and `src/devices/bus/gio64/`, `hash/sgi_mips*.xml` (compare only)
+- **[SGS]** sgistuff's IRIX history: https://archive.irixnet.org/sgistuff/software/irixhistory/index.html
+- **[SGI12]** sgistuff's Indigo page: https://archive.irixnet.org/sgistuff/hardware/systems/indigo.html
+- **[IVF]** sgistuff's Indigo versions FAQ: https://archive.irixnet.org/sgistuff/hardware/systems/documents/indigo-versions-faq.txt
+- **[SGH]** sgistuff's Indy page: https://archive.irixnet.org/sgistuff/hardware/systems/indy.html
+- **[EA]** erikarn's SGI CPU/PROM notes: https://erikarn.github.io/sgi/prom/notes
+- **[IAC]** IRIX Admin: System Configuration and Operation, ch. 9 (the Command Monitor): https://www.tech-pubs.net/SGI_Admin/books/IA_ConfigOps/sgi_html/ch09.html
+- **[NBFAQ]** NetBSD/sgimips FAQ: https://www.netbsd.org/~sborrill/htdocs/sgimips/faq.html
+- **[WP]** https://en.wikipedia.org/wiki/SGI_Indy
+- **[WW]** https://winworldpc.com/product/irix
+- **[IA]** archive.org items, by identifier: `https://archive.org/details/<id>`
+
+Not found freely: Kane and Heinrich's *MIPS RISC Architecture* (Prentice
+Hall, out of print, still copyrighted); [R30xx] covers the same ISA and
+CP0. No IP12 chip specification (PIC, HPC1.5, INT2, LG1/REX) is public.
+
+# Part 1: the IP12 (IRIS Indigo R3000)
+
+## Models
+
+| Machine | Board | CPU clock | I/D cache | Code name |
+|---|---|---|---|---|
+| Personal IRIS 4D/30 | IP14 | 30 MHz | 64K/64K | Magnum |
+| Personal IRIS 4D/35 | IP12 | 36 MHz | 64K/64K | Magnum |
+| IRIS Indigo (R3000) | IP12 | 33 MHz | 32K/32K | Hollywood, 4DRPC, HP1 |
+
+[MAME ip12.cpp]. All three run the IP12 kernel. The board revision register
+(32 bits at 0x1FBD0000): bit 15 0 = 4D/3x family (bits 14:12 < 7: 4D/3x, 7:
+VME IP12), 1 = Indigo (< 6: HP1, Indigo R3000; else HPLC, "Hollywood
+Light") [NB sgimips/machdep.c, include/machtype.h]; MAME returns 0x8000 for
+the Indigo [MAME]. The Indigo: one board (CPU and memory), no secondary
+cache, R3010 FPU on board; sgistuff's page says an R3000A at 30 MHz,
+`hinv` and MAME 33 MHz [SGI12; IVF; MAME 66 MHz / 2].
+
+## CPU: R3000A and R3010A (MIPS I)
+
+- `hinv` on an Indigo: "CPU: MIPS R2000A/R3000 Processor Chip Revision:
+  3.0", "FPU: MIPS R2010A/R3010 VLSI Floating Point Chip Revision: 4.0"
+  [IVF]: PRId 0x0230 (Imp 2, Rev 0x30, "the same as the R3000A" [R3051
+  §5]; Linux: Imp 0x02 R3000 = R2000A, revision 0x20 R3000, 0x30 R3000A
+  [LX arch/mips/include/asm/cpu.h]); FPU FCR0 Imp 3 = R3010 (0 = no FPU)
+  [R30xx ch. 8; NB mips/include/cpuregs.h], so 0x0340 is likely.
+- MIPS I: 32 32-bit registers, HI/LO, a branch delay slot, a load delay
+  slot (the next instruction does not see the loaded value), no
+  LL/SC/64-bit [R30xx ch. 1-2].
+- CP0 registers [R3051 table 5.2]: 0 Index, 1 Random, 2 EntryLo, 4 Context,
+  8 BadVAddr, 10 EntryHi, 12 Status, 13 Cause, 14 EPC, 15 PRId; the rest
+  reserved.
+- TLB [R3051 ch. 4]: 64 fully associative entries, 4 KB pages; EntryHi
+  31:12 VPN, 11:6 PID; EntryLo 31:12 PFN, 11 N (uncached), 10 D (writable),
+  9 V, 8 G; Random (13:8) picks among entries 8-63, never 0-7 (for wired
+  entries); Index bit 31 P (probe failed), 13:8 index; Context 31:21 PTEBase,
+  20:2 BadVPN. kuseg 0-2 GB and kseg2 mapped, kseg0 0x80000000 cached and
+  kseg1 0xA0000000 uncached both onto physical 0-512 MB.
+- Status [R3051 fig. 5.4]: 31:28 CU3-0, 25 RE, 22 BEV, 21 TS, 20 PE, 19 CM,
+  18 PZ, 17 SwC, 16 IsC, 15:8 IM, 5:0 KUo IEo KUp IEp KUc IEc (an exception
+  pushes the KU/IE pair stack, RFE pops it). Reset: KUc, IEc, SwC 0, BEV 1;
+  TS 0 on TLB parts; the rest undefined (IsC too: boot code must clear it)
+  [R3051 §5; R30xx ch. 3].
+- Cause: 31 BD, 29:28 CE, 15:10 IP (the six hardware lines), 9:8 software
+  (writable), 6:2 ExcCode: 0 Int, 1 Mod, 2 TLBL, 3 TLBS, 4 AdEL, 5 AdES, 6
+  IBE, 7 DBE, 8 Sys, 9 Bp, 10 RI, 11 CpU, 12 Ov [R3051 table 5.3].
+- Vectors [R3051 tables 5.4-5.5]: reset 0xBFC00000; BEV 0: UTLB miss
+  0x80000000, general 0x80000080; BEV 1: 0xBFC00100 and 0xBFC00180.
+- Caches: direct mapped, write-through (writes go through a write buffer:
+  `wbflush` reads an uncached location) [R30xx ch. 5]; IsC 1: loads and
+  stores touch only the D-cache, a partial-word store invalidates the line;
+  SwC 1 swaps I- and D-cache so software can invalidate I-cache lines;
+  sizes are found by probing (CM shows a miss while isolated) [R30xx ch. 3,
+  5]. Indigo 32 KB each [SGI12; MAME].
+- Reset-time mode bits (sampled from the interrupt pins: block refill sizes,
+  instruction streaming, store partial, bus drive, ...) [R3000A table 3]:
+  on the IP12 the PIC's MODE register shows them (below).
+- Six hardware interrupt lines on the IP12 [MAME int2.cpp; NB
+  sgimips/machdep.c, dev/int.c, dev/pic.c]: Int0 (IP2) FPU, Int1 (IP3) INT2
+  local 0, Int2 (IP4) local 1, Int3 (IP5) 8254 timer 0, Int4 (IP6) timer 1,
+  Int5 (IP7) bus error (PIC). The R3000 has no Count/Compare timer.
+
+## Physical address map (IP12)
+
+| Address | What |
+|---|---|
+| 0x00000000-0x0FFFFFFF | local memory (banks placed by the PIC; vectors at 0) |
+| 0x10000000-0x1EFFFFFF | VME (4D/3x; the Indigo: bus error) |
+| 0x1F000000 | GR2 (Express) graphics |
+| 0x1F3F0000, 0x1F3F8000 | LG1/LG2 (Entry) graphics, head 0 and head 1 |
+| 0x1F400000, 0x1F600000 | GIO32 expansion slots 0 and 1 (Indigo) |
+| 0x1F900000, 0x1F980000, 0x1FB00000 | HPC 3, 2, 1 (GIO cards; the first never existed) |
+| 0x1FA00000-0x1FAFFFFF | PIC |
+| 0x1FB80000-0x1FBFFFFF | HPC1.5 #0 and its PBUS devices |
+| 0x1FBD0000 | board revision |
+| 0x1FBE0000-0x1FBFFFFF | DSP SRAM (32K x 24 bits as words) |
+| 0x1FC00000-0x1FC3FFFF | boot PROM (256 KB on the Indigo) |
+| 0x20000000-0x3FFFFFFF | VME (normally inaccessible) |
+| 0x40000000- | unused: bus error on reads, interrupt on writes |
+
+[MAME ip12.cpp map and comments; NB gio/gio.c, hpc/hpcreg.h, gio/lightreg.h,
+dev/picreg.h]. NetBSD finds IP12's `badaddr` unreliable (~1.8% false
+"present") and probes 100 times [NB sgimips/machdep.c].
+
+## PIC (Processor Interface Controller, IP12's memory controller)
+
+The MC's ancestor for MIPS I machines [NB dev/pic.c]. 32-bit registers at
+0x1FA00000 [NB dev/picreg.h; MAME pic1.cpp]:
+
+| Offset | Register |
+|---|---|
+| 0x00000 | CPUCTRL |
+| 0x00004 | MODE (system mode, read only) |
+| 0x00008 | SYSID |
+| 0x10000, 0x10004 | MEMCFG0 (banks 0, 1), MEMCFG1 (banks 2, 3) |
+| 0x10100 | refresh timer (write only) |
+| 0x10200 | parity error |
+| 0x10204, 0x10208 | CPU, DMA-slave parity error address |
+| 0x10210 | clear parity error (write) |
+| 0x20000, 0x20004 | GIO slot 0, slot 1 config: 0 slave only, 1 long burst |
+| 0x20008, 0x2000C | GIO arbiter burst (default 1), delay (default 0xF2) |
+| 0x70000 | three-way transfer trigger |
+| 0x80000-0x8000C | 3-way status, start address, mask, substitute |
+| 0xA0000-0xA0014 | graphics DMA: descriptor, buffer address, length, GIO address, stride/lines, next descriptor |
+| 0xA0100 | start graphics DMA |
+
+[NB picreg.h for 0x0-0x2000C; MAME pic1.cpp comments for the rest]
+
+- CPUCTRL: 0 refresh enable, 1 big endian, 2 D-block refill, 3 I-block
+  refill, 4 graphics DMA interrupt, 5 graphics DMA sync, 6 fast refresh
+  (GIO >= 33 MHz; bit 7 on PIC revisions A/B), 7 disable VME bus errors, 8
+  GR2 GIO mode, 9 VME SYSRESET (resets the CPU), 10 memory read parity, 11
+  slave accesses, 12 VME arbiter, 13 write bad parity, 14 watchdog enable,
+  15 graphics reset [NB picreg.h; MAME]. MAME resets it to big endian only;
+  NetBSD sets refresh, big endian, parity and slave [MAME; NB pic.c].
+  NetBSD pats the watchdog by clearing and setting bit 14 [NB pic.c]; its
+  period isn't documented.
+- MODE: 1:0 D-block size, 3:2 I-block size, 4 instruction streaming, 5
+  cache disabled, 6 store partial, 7 bus drive [NB picreg.h]: the R3000's
+  reset mode bits [R3000A table 3].
+- SYSID: 0 FPU (NetBSD "exists", MAME "1 = absent"), 2 graphics DMA error,
+  3 graphics DMA done, VME read-modify-write (NetBSD bit 4, MAME bit 5),
+  8:6 revision (0 A, 1 B, 2 C) [NB picreg.h; MAME pic1.cpp].
+- MEMCFG: each half word one bank: 5:0 base address in 4 MB units (0x3F =
+  no memory), 11:8 size, bytes = (n + 1) x 4 MB: 1 = 8 MB, 3 = 16, 7 = 32,
+  15 = 64 [NB picreg.h, sgimips/arcemu.c]. MEMCFG0 31:16 bank 0, 15:0 bank
+  1. MAME resets both to 0x003F003F; a smaller installed bank is visible
+  only for its own size [MAME pic1.cpp].
+- Parity error register: 0 graphics DMA, 1 DMA, 2 CPU, 3 VME, 7:4 bytes 0-3
+  (bit 7 byte 0) [NB picreg.h].
+- Memory, Indigo: 12 sockets, three banks of four SIMMs (SGI's own, as the
+  4D/3x), 2, 4 or 8 MB SIMMs (8/16/32 MB a bank), 16 to 96 MB; a bug allows
+  only one bank of 4 MB SIMMs [SGI12; MAME pic1.cpp]. The 4D/3x has four
+  banks [MAME].
+- The PROM keeps its bss and stack in physical 3.5-4 MB (pages 896-1023)
+  and pages 0-1 for exceptions [NB sgimips/arcemu.c].
+
+## INT2 and the 8254 (IP12)
+
+Byte registers on word addresses from 0x1FB801C0, the byte at +3 [NB
+dev/int2reg.h; MAME ip12.cpp umask]:
+
+| Address | Register |
+|---|---|
+| 0x1FB801C3, C7 | local 0 status (R), mask |
+| 0x1FB801CB, CF | local 1 status (R), mask |
+| 0x1FB801D3, D7, DB | map ("VME" on IP12) status, mask 0, mask 1 |
+| 0x1FB801DF | IP12: config/LEDs (NetBSD: map polarity) |
+| 0x1FB801E3 | timer clear (W: bit 0 timer 0, bit 1 timer 1) |
+| 0x1FB801E7 | error status [NB] |
+| 0x1FB801F3, F7, FB, FF | 8254 counters 0, 1, 2, control word |
+
+- Local 0 [MAME int2.h]: 0 GIO0/FIFO full, 1 parallel, 2 SCSI, 3 Ethernet,
+  4 graphics DMA done, 5 DUARTs (both SCCs), 6 GIO1/GE/second HPC1, 7 VME
+  0. Local 1: 1 GR1 mode, 3 VME 1, 4 DSP (HPC), 5 AC fail, 6 video option,
+  7 GIO2/vertical retrace (LG1's vblank). A level reaches the CPU while
+  status & mask is non-zero; masks reset 0 [MAME int2.cpp].
+- Config register (IP12): 0 SCC clock select (external clock for port 0),
+  1 port 0 RTS/TX+ select, 2 port 1 select, 3 clear (disable) vertical
+  retrace interrupt, 4 power off [MAME ip12.cpp comment].
+- 8254: a 1 MHz clock on counter 2 (MAME: the 10 MHz INT2 clock / 10);
+  counter 2's output clocks counters 0 and 1; their outputs are the timer 0
+  and timer 1 interrupts, latched until the timer clear write [NB dev/int.c
+  comment; MAME int2.cpp]. NetBSD on the IP12: counter 2 divisor 8 (125
+  kHz), counter 0 rate generator at HZ (its clock tick), counter 1 free
+  running from 0xFFFF (the timecounter); "int2 doesn't like counting down
+  from one" [NB dev/int.c]. 8254 modes and the control word: [PIT].
+
+## HPC1.5 (IP12)
+
+At 0x1FB80000, 32-bit registers [MAME hpc1.cpp; NB hpc/hpcreg.h]:
+
+| Offset | Register |
+|---|---|
+| 0x0C, 0x10, 0x14 | Ethernet TX: current buffer, next descriptor, byte count |
+| 0x20, 0x24, 0x28 | TX current descriptor, current/previous first-buffer descriptor |
+| 0x2C | Ethernet interrupt delay (0x01000000 disables) |
+| 0x34 | TX status/control (22 start TX DMA, 23:16 Seeq TX status) |
+| 0x38 | RX status/control (14 start RX DMA, 15:8 Seeq RX status) |
+| 0x3C | Ethernet control: 0 reset, 1 interrupt pending/clear, 2 normal (0 loopback), 3 RX buffer overflow |
+| 0x48, 0x4C, 0x50, 0x54 | RX byte count, current buffer, next descriptor, current descriptor |
+| 0x88, 0x8C, 0x90, 0x94 | SCSI byte count, current buffer, next descriptor, control |
+| 0xA8-0xB7 | parallel DMA: byte count, buffer, next descriptor, control |
+| 0xC0 | 7:6 revision (1 = HPC1.5), endian (NetBSD writes 0: big) |
+| 0x100-0x11F | Seeq 8003 registers, byte at +3 of each word |
+| 0x122, 0x126 | WD33C93A address/ASR, data (byte lane 2) |
+| 0x180-0x1B7 | DSP interface (transfer count, GIO address, PBUS address, DMA control, counter, handshakes, interrupt status/mask, misc, burst) |
+| 0x1BF | aux: 0 console LED / EEPROM PRE, 1 EEPROM CS, 2 SK, 3 DI, 4 DO (R) |
+| 0x1C0-0x1FF | INT2 |
+| 0xD00-0xD0F, 0xD10-0xD1F | SCC 0 (keyboard, mouse), SCC 1 (serial ports) |
+| 0xD20-0xD2F | SCC 2 (4D/3x RS-422 ports only) |
+| 0xD30-0xD3F | headphone gain MDACs |
+| 0xE00-0xE7F | DP8573A clock, register n at 0xE03 + 4n |
+
+[MAME hpc1.cpp, ip12.cpp; NB hpc/hpcreg.h, hpc/hpc.c, hpc/wdsc.c,
+dev/dpclock.c, sgimips/arcemu.h; NetBSD calls 0x20 "TX current buffer
+pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
+
+- Descriptors: three words read by the HPC (NetBSD pads to four): word 0
+  byte count (13 bits; Ethernet TX bit 31 end of packet, bit 15 interrupt;
+  RX bit 31 CPU-owned buffer), word 1 buffer address (28 bits; bit 31 end of
+  chain), word 2 next descriptor [MAME hpc1.cpp; NB hpcreg.h HPC1_HDD_*].
+  The HPC3's order (buffer first) is the other way round [NB hpcreg.h].
+- SCSI control: 0 reset, 1 flush, 4 direction (1 = device to memory), 7
+  start DMA/active; writing the next-descriptor register loads the first
+  descriptor; the channel stops at a buffer with end of chain [MAME
+  hpc1.cpp; NB hpcreg.h].
+- The PBUS: 20-bit address, 16-bit data; PROM, DUARTs, clock, the DSP (a
+  PBUS master) and its SRAM [MAME hpc1.cpp].
+- Audio: a Motorola DSP56001 at 20 MHz with 32K x 24 SRAM [MAME]; HPC1's
+  DSP DMA and handshake registers [MAME hpc1.cpp comment; NB
+  HPC1_DSP_DEVREGS]. Five stereo jacks [SGI12].
+- Up to two more HPC1.5s on GIO cards (E++ Ethernet, GIO32 SCSI) at
+  0x1FB00000 and 0x1F980000, interrupting through INT2 local 0 bit 6 [NB
+  hpc/hpc.c].
+
+## Serial ports, keyboard and mouse (IP12)
+
+- Two Z85C30s (three on the 4D/3x) at 0x1FB80D00, 0x1FB80D10 (0x1FB80D20);
+  in each: +3 channel B control, +7 B data, +0xB A control, +0xF A data [NB
+  dev/zs.c (struct zsdevice, B first)]. Clocks: PCLK 10 MHz, RTxC 3.6864 MHz
+  [MAME ip12.cpp]; NetBSD's baud generator assumes 3.672 MHz [NB dev/zs.c].
+  Baud: time constant = clock / (2 x baud x clock mode) - 2 [SCC].
+- SCC 0: channel A the keyboard, channel B the mouse [MAME; NB
+  dev/zs_kbd.c, zs_ms.c]. SCC 1: the two Mac-style 8-pin DIN serial ports,
+  NetBSD's tty0 on channel B, tty1 on A ("the first serial port is actually
+  attached to the second channel") [NB dev/zs.c]; the PROM's `serial(0)`
+  console is port 1. Both SCCs share INT2 local 0 bit 5 [MAME].
+- Keyboard (SGI's own, Mini-DIN 6 with the mouse): 600 bit/s; key codes,
+  bit 7 = key up; 0x6E sync after a DIP/config request; host bytes with bit
+  0 clear are control A (2 short beep, 4 long beep, 8 no click, 0x10
+  request config, 0x20 Num Lock LED, 0x40 Caps Lock LED, 0x80 auto-repeat),
+  with bit 0 set control B (4 Scroll Lock, 8-0x40 lights L1-L4) [NB
+  dev/zs_kbd.c; SGI12].
+- Mouse: 4800 bit/s, 5-byte packets: sync (0x80-0x87: bits 2:0 the left,
+  middle, right buttons, 0 = pressed), x1, y1, x2, y2: signed bytes, the
+  motion is x1 + x2, y1 + y2 [NB dev/zs_ms.c].
+
+## Clock and NVRAM (IP12)
+
+- DP8573A real-time clock (MAME models it as a DP8572A), 32.768 kHz; byte
+  registers at 0x1FB80E03 + 4n [NB dev/dpclock.c; MAME]. 32 registers: main
+  status (bit 6 register select between the control bank and the
+  counters), the counters 0x05 1/100 s ... 0x0B year, 0x0E day of week,
+  compare RAM 0x13-0x18, time save 0x19-; BCD [DP; NB dev/dp8573areg.h].
+- Year: IRIX's base is 1940; years before 1985 are stored as year - 1970
+  [NB sgimips/clockvar.h].
+- NVRAM: a 93C56 serial EEPROM (128 x 16) on HPC1's aux register [MAME
+  ip12.cpp; NB sgimips/arcemu.h; 93C56]. Read: 11-bit command 0xC000 | (n
+  << 5) (start, READ, 8-bit address), then 17 clocks for a dummy 0 and 16
+  data bits; word n's high byte is NVRAM byte 2n [NB sgimips/arcemu.c].
+  Layout (bytes) [NB sgimips/arcemu.c, struct arcemu_nvramdata]:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | bootmode (`c` normal, `d` diagnostics [MAME]) |
+| 1 | 1 | state |
+| 2 | 16 | netaddr |
+| 18 | 5 | lbaud (console baud) |
+| 23 | 5 | rbaud (remote baud) |
+| 28 | 1 | console (`d`/`s` serial, `g` graphics, `G` graphics with logo) |
+| 29, 35, 41 | 6 each | sccolor, pgcolor, lgcolor |
+| 47 | 1 | keydb |
+| 48 | 1 | pad |
+| 49 | 1 | checksum |
+| 50 | 1 | diskless |
+| 51 | 1 | nokbd |
+| 52 | 50 | bootfile (e.g. `dksc(0,1,8)sash`) |
+| 102 | 17 | passwd |
+| 119 | 3 | volume |
+| 122 | 6 | Ethernet address (08:00:69:...) |
+
+  The checksum's algorithm isn't in these sources.
+
+## Graphics (IP12)
+
+- Options: Entry (LG1, LG2: an 8-bit framebuffer, VGA HD15 port) and
+  Express (GR2: XS, XS24, XS24Z, XZ, Elan); servers without graphics
+  [SGI12; IVF]. Express added in IRIX 4.0.2 [SGI12].
+- LG1/LG2 ("Light", Entry, Starter): 1024 x 768, 8 bits per pixel, 60 Hz
+  [NB gio/light.c]; REX (the REX3's precursor), VC1 (timing, cursor), LUT1
+  palette (MAME uses a Bt479), 1 MB VRAM (8 x TC524256 256K x 4) [MAME
+  light.cpp]. Board revision < 2: LG1, else LG2 [NB light.c].
+- REX registers at 0x1F3F0000; +0x0800 on a register issues GO (starts the
+  command) [NB gio/lightreg.h; MAME light.cpp]: 0x00 command, 0x04 aux1,
+  0x08 xstate, 0x0C XSTARTI, 0x10 xstartf, 0x14 xstart, 0x18 xendf, 0x1C
+  YSTARTI, 0x20 ystartf, 0x24 ystart, 0x28 yendf, 0x2C xsave, 0x30
+  minorslope, 0x34 XYMOVE (x << 16 | y), 0x38/0x40/0x48 COLORREDI/GREENI/
+  BLUEI (0x3C/44/4C fractions), 0x50-0x58 colour slopes, 0x5C COLORBACK,
+  0x60 ZPATTERN, 0x64 lspattern, 0x68 lsmode, 0x6C aweight, 0x70/74
+  rwaux1/2, 0x78 rwmask, 0x7C/80 smask0/1, 0x84 XENDI, 0x88 YENDI.
+  Configuration page from 0x4790: smask2-7, 0x47A8 aux2, 0x47D8 diagvram,
+  0x47DC diagcid, 0x47E4 wclock/revision, 0x47E8 DAC (LUT1), 0x47EC
+  configsel (4 VC1 low address, 5 high address, 6 VC1 system control),
+  0x47F0 VC1 data, 0x47F4 togglectxt, 0x47F8 configmode (bit 0 busy),
+  0x47FC xywin (screen x, y offset) [MAME light.cpp; NB lightreg.h]. The
+  DAC and VC1 ports go through an 8-bit latch: write the byte without GO,
+  then a GO access moves it to the device (reads the other way) [MAME].
+- Command word: 0 DRAW (else NOP), 3 BLOCK, 4 LENGTH32, 5 QUADMODE, 7
+  XYCONTINUE, 8 STOPONX, 9 STOPONY, 10 ENZPATTERN, 19 LOGICSRC (copy from
+  XYMOVE's offset), 23 ZOPAQUE, 24 ZCONTINUE, 31:28 logic op (3 = source)
+  [NB lightreg.h; MAME].
+- How the PROM draws (the commands MAME implements so that the PROM's
+  output works): 0x30000329 fills a rectangle (XSTARTI..XENDI x
+  YSTARTI..YENDI) with COLORREDI; 0x30080329 copies one (scrolling);
+  0x300005A1/A9/B9 draw up to 32 pixels from XSTARTI where ZPATTERN's bits
+  (MSB first) are set: one glyph row, the next row with BLOCK [MAME
+  light.cpp]. NetBSD's console does the same (fill, copy, ZPATTERN rows)
+  [NB light.c]. MAME: the PROM's output and diagnostics work, IRIX's X
+  server does not [MAME light.cpp].
+- Vertical retrace: INT2 local 1 bit 7 [MAME ip12.cpp].
+- GR2 (Express): 1280 x 1024, a GE7 geometry engine and command FIFO
+  (GR2_FIFO_*), at 0x1F000000 [NB gio/grtwo.c, grtworeg.h, gio.c]; not
+  covered further here.
+
+## PROM and firmware (IP12)
+
+- 256 KB (Am27C2048, 128K x 16) at 0x1FC00000 on the Indigo; the 4D/35's
+  part is a 512 KB TC574096 [MAME]. MAME's images [MAME ip12.cpp]:
+
+| Set | File | Banner | CRC32 | SHA1 |
+|---|---|---|---|---|
+| indigo | ip12prom.070-8088-xxx.u56 | SGI Version 4.0.1 Rev C LG1/GR2, Jul 9, 1992 | 25ca912f | 94b3753d659bfe50b914445cef41290122f43880 |
+| indigo | ip12prom.070-8088-002.u56 | SGI Version 4.0.1 Rev D LG1/GR2, Mar 24, 1992 | ea4329ef | b7d67d0e30ae8836892f7170dd4757732a0a3fd6 |
+| indigo | 070-8088-001__a.u56 | SGI Version 4.0.1 Rev C LG1/GR2, Feb 14, 1992 (SNI) | 40eae7a0 | d60ef74cf04a16d9dad6b9594a66724d944b1208 |
+| pi4d35 | ip12prom.002be.u61 | SGI Version 4.0.1 Rev D LG1/GR2, Mar 24, 1992 | d35f105c | 3d08dfb961d7512bd8ed41cb6e01e89d14134f09 |
+| pi4d35 | ip12prom.070-8086-002.u61 (512 KB) | SGI Version 4.0.1 Rev C GR1/GR2/LG1, Feb 14, 1992 | 543cfc3f | a7331876f11bff40c960f822923503eca17191c5 |
+| pi4d35 | ip12prom.070-8045-002.u61 | SGI Version 4.0 Rev A IP12, Aug 22, 1991 | fe999bae | eb054c365a6e018be3b9ae44169c0ffc6447c6f0 |
+| pi4d30 | ip14prom.bin | SGI Version 4.0.1 Rev C GR1/GR2/LG1 | no dump | |
+
+  The Indigo files are 16-bit words byte-swapped as loaded (MAME's
+  ROM_GROUPWORD | ROM_REVERSE) [MAME]. The image contains the string
+  "IP12/GR2 PROM" [NB sgimips/arcemu.c].
+- Not ARCS: the IP12 PROM is SGI's older, MIPSco-derived monitor; NetBSD
+  emulates ARCS for it [NB sgimips/arcemu.c, prom_vectors.S]. (sgistuff
+  calls the Indigo's PROM ARCS [SGI12]; that holds for the R4000 Indigo,
+  IP20.) Entry vectors in kseg1 [NB prom_vectors.S]: 0xBFC00000 reset,
+  0xBFC00008 exec, 0xBFC00010 restart, 0xBFC00018 reinit ("Okay to power
+  off"), 0xBFC00028 autoboot, 0xBFC00080 printf, 0xBFC001A8 eaddr,
+  0xBFC001B8 dexec, 0xBFC001D0 NVRAM table. No disk I/O vectors.
+- The kernel gets argc/argv and an environment of `name=value` strings:
+  dbaud, rbaud, bootmode, console, diskless, volume, cpufreq (30/33/36),
+  gfx (`dead` when there is no usable graphics), netaddr, dlserver; when it
+  boots a kernel straight from a volume header the PROM passes `-a`
+  (autoboot) [NB sgimips/arcemu.c, machdep.c].
+- Console: NVRAM `console` `d` (or `s`) serial port 1, `g` graphics, `G`
+  graphics with the logo [NB arcemu.c]; graphics needs a keyboard [NB
+  arcemu.c comment].
+- Boot from SCSI (MAME's IRIX install recipe, CD-ROM at ID 4): `boot -f
+  dksc(0,4,8)sashIP12`, `boot -f dksc(0,4,7)stand/fx.IP12 --x` to label the
+  disk, then the menu's "Install System Software"; `setenv bootmode d` for
+  diagnostic output [MAME ip12.cpp]. Names are `dksc(ctlr,id,partition)`;
+  partition 8 is the volume header, which holds sash; the disk label is the
+  SGI volume header (below, shared with the Indy) [NB sys/bootblock.h].
+
+## IRIX on the IP12
+
+- 4.0 (09/91) first: Personal IRIS (IP6, IP12) and Indigo R3000 (IP12);
+  4.0.1 (11/91), 4.0.2 (03/92, adds Crimson), 4.0.3, 4.0.4, 4.0.4B; 4.0.5,
+  4.0.5F (Indigo R3000 IP12 and IP20, Crimson), 4.0.5MM (Indigo R3000);
+  5.1 (non-Indy, 09/93, lists Indigo); 5.2 (03/94); 5.3 (11/94) and 5.3 XFS
+  (12/94, Personal IRIS IP12, Indigo); 6.2 (03/96) dropped R3000 machines
+  [SGS]. IRIX 5.3 is the last for R3000 Indigos; sgistuff recommends it
+  with under 128 MB [SGI12]. MAME installs IRIX 4.0.5 and 5.3 on the
+  `indigo` set (with the window system turned off, LG1 being incomplete)
+  [MAME ip12.cpp].
+
+## Where the IP12 PROM and IRIX are (listed, not downloaded)
+
+- PROM: MAME's `indigo` and `pi4d35` sets above (MAME publishes only names
+  and checksums; the images are Silicon Graphics' copyright and circulate
+  in MAME ROM collections, including on archive.org, unlicensed). Own
+  hardware: the Am27C2048 can be read in an EPROM programmer, or dumped
+  over the serial console from the PROM monitor (MAME's first image was)
+  [MAME].
+- IRIX (SGI's, now HPE's copyright; no free licence): MAME's `sgi_mips`
+  software list names CHDs (SHA1 given there): irix_4_0_1, irix_4_0_2,
+  irix_4_0_4, irix_4_0_4_b ("for IP4, IP5, IP6, IP12 and IP17"),
+  irix_4_0_5, irix_4_0_5f (812-0064-012, Sep 1992), irix_4_0_5h, irix_5_2,
+  irix_5_3 (98e9439c...) [MAME hash/sgi_mips.xml]. archive.org [IA]:
+  `sgi_irix_5.3` (CD image, 603 MB .bin/.toc, booklet scans),
+  `irix53xfs` (5.3 XFS, 812-0323-001, CloneCD image), `irix-maintenance-4.0.5-f`
+  (ISO), `irix-4.0.5-f-indigo-reality-engine-only` (ISO),
+  `indigo-irix-4-0-5-datapartition.-7z` (an installed Indigo 4.0.5 disk,
+  1.5 GB dd image, EFS) (archive.org search, 2026-12-04).
+
+## Shared chips (IP12 and IP22/IP24)
+
+- **Z85C30 SCC** (IP12; Indy: VTI 85CX30, Indigo2: 85C230 [IOC]): two
+  channels, each a control port (write WR0 with a register number, then the
+  register; RR0 and WR0 directly) and a data port; WR4 clock mode x1/16/32/
+  64, WR11 clock sources, WR12/13 the baud time constant, WR14 baud
+  generator enable and source [SCC]. The Z85230 adds deeper FIFOs and WR7'
+  [SCC].
+- **WD33C93A** (IP12, MAME; sgistuff says 33C93B for the Indigo [SGI12]) and
+  **WD33C93B** (IP22/IP24): an address port (write: register number; read:
+  the auxiliary status register: 7 INT, 6 LCI, 5 BSY, 4 CIP, 1 PE, 0 DBR)
+  and a data port; registers 0 own ID/CDB size, 1 control, 2 timeout, 3-14
+  CDB (or the Translate Address fields), 15 target LUN, 16 command phase,
+  17 synchronous transfer, 18-20 transfer count, 21 destination ID, 22
+  source ID, 23 SCSI status, 24 command, 25 data, 26 queue tag (B); after
+  each data-port access the address increments, except at the auxiliary
+  status, data and command registers [NB dev/ic/wd33c93reg.h; WD §7]. Input clock: MAME 10 MHz, NetBSD 20 MHz
+  (contradiction).
+- **Seeq 8003 EDLC** (IP12) and **80C03** (IP22/IP24): eight byte registers:
+  0-5 station address (write), 6 RX command (write: interrupt enables, 7:6
+  match mode 0 off, 1 all, 2 station/broadcast, 3 + multicast) / RX status
+  (read: 0 overflow, 1 CRC, 2 dribble, 3 short, 4 end of frame, 5 good, 7
+  old/new), 7 TX command (0 underflow, 1 collision, 2 16 collisions, 3
+  success interrupt enables) / TX status (the same bits, 7 old/new) [SEEQ;
+  NB dev/ic/seeq8003reg.h]. The 80C03 adds register banks selected by TX
+  command bits 6:5 (bank 1 multicast hash bytes 0-5; bank 2 hash 6-7, TX
+  control, configuration) [NB seeq8003reg.h].
+- **8254**: three 16-bit counters and a control word (7:6 counter or 3
+  read-back, 5:4 0 latch / 1 LSB / 2 MSB / 3 LSB then MSB, 3:1 mode 0-5,
+  0 BCD) [PIT]; both families clock counter 2 at 1 MHz and counters 0/1
+  from counter 2's output (above; [IOC §2.4] for the Indy).
+- **SGI volume header** (block 0 of an IRIX disk; both): magic 0x0BE5A941,
+  root and swap partition numbers, bootfile[16], device parameters, 15
+  directory entries (name[8], block, bytes) for files such as sash, 16
+  partitions (blocks, first, type: 0 volume header, 3 raw, 4 BSD, 5 SysV,
+  6 volume, 7 EFS, 10 XFS, ...), checksum (32-bit words sum to 0);
+  conventions: 0 root, 1 swap, 6 usr, 7 volume body, 8 volume header, 10
+  whole disk [NB sys/bootblock.h].
+
+# Part 2: the Indy (IP24) and Indigo2 (IP22)
+
+The two share the MC memory controller, DMUX1 data path, HPC3 I/O
+controller and GIO64 bus; they differ in the interrupt/misc chip and what
+hangs off it. **Guinness** = Indy (and Challenge S): IOC2 ASIC with INT3,
+8254, 85CX30, 8042 and PI1 inside, VINO video, ISDN, two memory banks,
+non-pipelined GIO32-bis slots, one SCSI channel, no EISA. **Full House** =
+Indigo2: discrete INT2, Z85230, Intel 8242, PI1, EISA, two SCSI channels,
+three memory banks, pipelined slots [IOC §6]. Below "IP22+24" = both,
+"Indy" = Guinness only, "I2" = Full House only.
+
+- The Indy's board is IP24 and its PROM files are `ip24prom` [MAME], but
+  the ARCS system identifier and IRIX/NetBSD see an IP22; software tells
+  the two apart by IOC SYSID bit 0 (0 Guinness, 1 Full House) at
+  0x1fbd9858 [NB sgimips/machdep.c; IOC §4.6].
+
+## CPU (Indy)
+
+| Module | Clock | L1 I/D | L2 | PRId Imp |
+|---|---|---|---|---|
+| R4000PC | 100 | 8K/8K | - | 0x04 |
+| R4000SC | 100 | 8K/8K | 1 MB | 0x04 |
+| R4400SC | 100, 150, 175, 200 | 16K/16K | 1 MB | 0x04 |
+| R4600PC | 100, 133 | 16K/16K | - | 0x20 |
+| R4600SC | 133 | 16K/16K | 512 KB | 0x20 |
+| R5000PC | 150 | 32K/32K | - | 0x23 |
+| R5000SC | 150, 180 | 32K/32K | 512 KB | 0x23 |
+
+Clocks and caches [SGH; ITR §3 for R4600PC 100, R4600SC 133, R4400SC 150
+with 512 KB/1 MB L2]; Imp values [R4K §4 (R4000 and R4400 both 0x04; FCR0
+Imp 0x05); R4600 tables 1.24/1.25 (PRId and FCR0 0x20, R4700 0x21); R5000
+§4 (0x23)]. The revision byte (y.x in bits 7:4, 3:0) is not specified by
+the manuals [R4K]. MAME's sets: R4600 at 100 MHz (50 MHz bus), R4600 at
+133 MHz (66.67 MHz bus), R5000 at 150 MHz (50 MHz bus, 32 KB caches)
+[MAME indy_indigo2.cpp].
+
+- Caches: R4000/R4400 direct-mapped, line 16 or 32 bytes by Config IB/DB;
+  R4600 two-way, fixed 32-byte lines [R4600 table 1.x, §1]; R5000 32 KB
+  each with 32-byte lines [R5000 Config]. TLB 48 entries, each an odd/even
+  page pair, on all four [R4K; R4600; R5000 §4].
+- Count increments at half the instruction issue rate (PClock/2);
+  Compare match is IP7 unless boot-mode bit 19 TimIntDis [R4K §4, ch. 9].
+- Config (CP0 16) [R4K table 4-12]: 31 CM, 30:28 EC (PClock/SClock: 0 /2,
+  1 /3, 2 /4, 3 /6, 4 /8, the last two R4400 only), 27:24 EP, 23:22 SB, 21
+  SS, 20 SW, 19:18 EW, 17 SC (0 = L2 present), 16 SM, 15 BE, 14 EM, 13 EB,
+  11:9 IC, 8:6 DC (size 2^(12+n)), 5 IB, 4 DB, 3 CU, 2:0 K0. Bits 31:6 are
+  read-only copies of the boot-mode bits; 5:0 are undefined at reset and
+  set by software. R5000: EC 0-6 = /2../8, 21:20 SS = L2 size (0 512 KB, 1
+  1 MB, 2 2 MB, 3 none), 12 SE = L2 enable, IC/DC fixed 32 KB, IB/DB fixed
+  32 bytes [R5000 table 4.12]. R4600: "subset" of the R4000's, no watch
+  registers, no VCE exceptions, WAIT instruction [R4600 table 1.24].
+- Boot-mode bits: the R4000's 256-bit serial mode stream (bit 7 L2 width,
+  8 split L2, 9:10 L2 line, 11:14 transmit pattern, 15:17 SysCkRatio, 19
+  TimIntDis, ...) [R4K table 9-1]. On IP22+24 they live in a serial
+  EEPROM on the CPU module (ST93CS56, 128 x 16) [ITR §3.2; EA; 93C56];
+  the MC reads the first three bits itself (MC endian, HPC GIO width,
+  reserved), raises VCCOK, the CPU reads all 256, then the MC sequences
+  ColdReset/Reset (100 ms PLL lock, 20 ms, 20 ms) [MC §2.9]. Software can
+  rewrite the EEPROM through MC EEROM (below) and force a cold reset, e.g.
+  to change endianness; the endian bit is in the stream twice (MC's and the
+  CPU's) [MC §2.9, §5.6]. erikarn has dumps of an R4600PC-133 and an
+  R5000PC-150 module's EEPROM [EA] (not downloaded).
+- CPU bus: 64-bit multiplexed SysAD at 50 MHz [ITR §3.3; MC §1.1]. MC
+  interrupts reach the CPU as external interrupt writes over SysAD, not
+  pins, for both PC and SC packages [MC §2.8].
+- IRIX by CPU [SGS]: 5.1 for Indy (R4000PC/SC 100, R4400SC 150); 5.1.1
+  (09/93) R4000PC, R4000SC, R4400 only; 5.2 for Indy R4600PC & Challenge S;
+  5.2 for Indy R4600SC, XZ and Presenter; 5.3 (11/94) R4000PC/SC, R4400SC
+  150, R4600SC; 5.3 for Indy R4400 175 MHz (02/95, adds R4400 175/200);
+  5.3 for Indy including R5000 (02/96); 5.3 XFS including R5000 (05/96);
+  6.2 works on Indy with any CPU; 6.5-6.5.22 all legacy R4000-or-better
+  systems; 6.5.22 (11/2003) the last for Indy and Indigo2. PROM dates needed:
+  R4400SC/200 15 Jul 1994, R4600PC/133 28 Sep 1994, R5000 12 Feb 1996, XZ
+  20 Jun 1994 [SGH].
+
+## Physical address map (IP22+24 unless marked)
+
+[MC §4] (and [IOC §6], [MAME] for Indy specifics):
+
+| Range | What |
+|---|---|
+| 0x00000000-0x0007FFFF | alias of 0x08000000-0x0807FFFF (exception vectors) |
+| 0x00080000-0x0008FFFF | I2: EISA I/O; Indy: VINO video [IOC §6; MAME; LX ip22.h] |
+| 0x00090000-0x0009FFFF | EISA I/O alias (Indy: reads pull-ups [MAME]) |
+| 0x000A0000-0x07FFFFFF | EISA memory (I2) |
+| 0x08000000-0x17FFFFFF | low system memory, 256 MB |
+| 0x18000000-0x1EFFFFFF | reserved (future GIO) |
+| 0x1F000000-0x1F3FFFFF | GIO64 graphics (Newport REX3 at 0x1F0F0000) |
+| 0x1F400000-0x1F5FFFFF | GIO64 expansion slot 0 |
+| 0x1F600000-0x1F9FFFFF | GIO64 expansion slot 1 |
+| 0x1FA00000-0x1FAFFFFF | MC registers |
+| 0x1FB00000-0x1FB7FFFF | second HPC3 (I/O only) |
+| 0x1FB80000-0x1FBFFFFF | HPC3 #0 |
+| 0x1FC00000-0x1FDFFFFF | boot PROM 0 (HPC3 PROM chip select 0) |
+| 0x1FE00000-0x1FFFFFFF | PROM 1; Indy: Flash [IOC §6; HPC3 §3.0] |
+| 0x20000000-0x2FFFFFFF | high system memory, 256 MB |
+| 0x30000000-0x7FFFFFFF | reserved |
+| 0x80000000-0xFFFFFFFF | EISA memory |
+
+- Unused/reserved space: bus error on reads, bus error interrupt on writes
+  [MC §4]. MAME records the address in MC CPU_ERROR_ADDR/STAT but does not
+  raise the CPU bus error yet [MAME].
+- High memory is reachable only through mapped (kuseg/TLB) addresses,
+  kseg0/1 reach 512 MB [MC §4]. Indy: 16 (later 32) to 256 MB in two banks
+  of four 72-pin 36-bit SIMMs (4, 16 or 32 MB each, same size per bank)
+  [ITR §3.4; SGH]; I2 three banks [IOC §6].
+- NetBSD's GIO slots: Indy EXP0 0x1F400000, EXP1 0x1F600000 (on the
+  graphics board, GIO32-bis; Challenge S: on the IOPLUS); I2 GFX
+  0x1F000000 and EXP0 [NB gio/gio.c]. HPC1.5 GIO cards (E++ Ethernet,
+  GIO32 SCSI) answer at 0x1FB00000 (slot 0) or 0x1F980000 (slot 1) on Indy
+  [NB hpc/hpc.c].
+- GIO product ID word at a slot's base: 7:0 product code, 15:8 revision,
+  16 GIO64 width, 17 ROM present, 31:18 manufacturer [GIO64 §2.10]; NetBSD
+  decodes 64-bit at bit 15 and ROM at bit 16 [NB gio/gioreg.h] (see open
+  questions). Graphics boards have no ID word [NB gio.c].
+
+## MC (memory controller) (IP22+24)
+
+32-bit registers on doubleword slots; the MC sits on SysAD(31:0), so a
+big-endian CPU uses the odd word (0x...4/0x...C), a little-endian one the
+even word [MC §5]. Base 0x1FA00000 [MC §5]:
+
+| Addr (BE) | Reg | |
+|---|---|---|
+| 0x04 | CPUCTRL0 | R/W |
+| 0x0C | CPUCTRL1 | R/W |
+| 0x14 | DOGC (R) / DOGR (W: clears) | watchdog |
+| 0x1C | SYSID | R |
+| 0x2C | RPSS_DIVIDER | R/W |
+| 0x34 | EEROM | R/W |
+| 0x44 | CTRLD refresh preload (reset 0x0C30) | R/W |
+| 0x4C | REF_CTR | R |
+| 0x84 | GIO64_ARB | R/W |
+| 0x8C, 0x9C | CPU_TIME, LB_TIME | R/W |
+| 0xC4, 0xCC | MEMCFG0 (banks 0,1), MEMCFG1 (2,3) | R/W |
+| 0xD4, 0xDC | CPU_MEMACC, GIO_MEMACC | R/W |
+| 0xE4, 0xEC | CPU_ERROR_ADDR, CPU_ERROR_STAT (write clears) | |
+| 0xF4, 0xFC | GIO_ERROR_ADDR, GIO_ERROR_STAT (write clears) | |
+| 0x104 | SYS_SEMAPHORE | |
+| 0x10C | LOCK_MEMORY (reset 1 = unlocked) | |
+| 0x114 | EISA_LOCK (reset 1) | |
+| 0x154, 0x15C | DMA_GIO_MASK, DMA_GIO_SUB | |
+| 0x164, 0x16C | DMA_CAUSE, DMA_CTL | |
+| 0x184-0x1BC | DMA_TLB_HI/LO 0-3 | |
+| 0x1004 | RPSS_CTR | R |
+| 0x2004-0x204C | DMA_MEMADR, _MEMADRD, _SIZE, _STRIDE, _GIO_ADR, _GIO_ADRS (starts), _MODE, _COUNT, _STDMA, _RUN | |
+| 0x2074 | DMA_MEMADRDS (address, defaults, start) | |
+| 0x10004 + n*0x1000 | SEMAPHORE_0..15 (one per 4 KB page) | |
+
+- CPUCTRL0 [MC §5.1]: 3:0 REFS (lines per refresh burst / 2, reset 2), 4
+  RFE (reset 1), 5 GPR, 6 MPR, 7 CPR (parity reporting GIO/memory/CPU), 8
+  DOG (watchdog enable), 9 SIN (system reset, as power cycling), 10 GRR_
+  (0 holds graphics in reset), 11 EN_LOCK, 12 CMD_PAR, 13 INT_EN (enable
+  MC interrupt writes to the CPU: required), 14 SNOOP_EN, 15 PROM_WR_EN (1
+  = no bus error interrupt on PROM writes), 16 WR_ST (warm restart), 17
+  reserved, 18 LITTLE, 19 WRST (warm reset, no EEROM reread), 24:20
+  MUX_HWM (reset 1), 25 BAD_PAR, 26 R4K_CHK_PAR_N, 27 BACK^2, 31:28
+  BUS_RATE. Others reset 0. Linux restarts with SIN [LX ip22-reset.c].
+- CPUCTRL1 [MC §5.2]: 3:0 MC_HWM (reset 0xC), 4 ABORT_EN (GIO timeouts;
+  without it a bad GIO address hangs), 12 HPC_FX, 13 HPC_LITTLE, 14/15
+  EXP0, 16/17 EXP1 fixed-endian and little bits.
+- Watchdog: 20-bit count of refresh bursts (64 µs: rolls over in ~67 s),
+  resets the machine if DOG is set; any write to DOGR clears it [MC §5.3,
+  §3.4].
+- SYSID: 3:0 MC revision (0 A, 1 B), 4 EISA present (pin) [MC §5.4]; MAME
+  returns rev 3 and EISA present on both machines [MAME mc.cpp].
+- RPSS: 32-bit counter, no interrupt, wraps; divider 7:0 DIV (divide the
+  50 MHz CPU-bus clock by DIV+1), 15:8 INC (added per tick); 0x0104 gives
+  +1 every 100 ns [MC §2.6.2, §5.5, §5.21]. MAME resets the divider to
+  0x0104 [MAME]; Linux writes 0x0101 [LX ip22-mc.c].
+- EEROM (R4000 boot-mode EEPROM): 1 CS, 2 SCK, 3 SO (to EEPROM), 4 SI
+  (from, read only); software bit-bangs it [MC §5.6].
+- GIO64_ARB [MC §5.9; NB imcreg.h]: 0 HPC 64-bit (reset from the EEROM's
+  second bit), 1 GRX 64, 2 EXP0 64, 3 EXP1 64, 4 EISA 64, 5 HPC2 64, 6-8
+  GRX/EXP0/EXP1 real-time, 9 EISA master, 10 ONE_GIO (reset 1), 11-13
+  GRX/EXP0/EXP1 master, 14/15 EXP0/EXP1 pipelined. Linux sets HPC64 |
+  ONEBUS (keeping GFX64), plus EISA64 | MASTEREISA on Guinness [LX
+  ip22-mc.c].
+- MEMCFG [MC §5.12]: per bank 7:0 base (compared with PA 29:22: 4 MB
+  units), 12:8 size, 13 valid, 14 two subbanks; MEMCFG0 = bank 0 in 31:16,
+  bank 1 in 15:0, MEMCFG1 banks 2/3. Size codes: 0x00 256Kx36 (4 MB bank),
+  0x01 512Kx36 (2 subbanks), 0x03 1Mx36, 0x07 2Mx36 (2), 0x0F 4Mx36, 0x1F
+  8Mx36 (2): bank bytes = (code + 1) x 4 MB. Banks must be base-aligned to
+  their size, largest first; overlapping banks give a bus error interrupt.
+  Valid bits reset 0: the PROM sizes memory itself. Linux uses 16 MB units
+  for MC rev >= 5 [LX ip22-mc.c]. MAME mirrors a smaller installed bank
+  over its configured range [MAME mc.cpp].
+- CPU_ERROR_STAT [MC §5.15]: 7:0 byte lanes, 8 RD, 9 PAR, 10 ADDR (no
+  bank, or MC register addressed in the wrong endian word), 11 SYSAD_PAR,
+  12 SYSCMD_PAR, 13 BAD_DATA. GIO_ERROR_STAT [§5.17]: 7:0 lanes, 8 RD_PAR,
+  9 WR_PAR, 10 TIME (GIO timeout), 11 PROM write without PROM_WR_EN, 12
+  ADDR, 13 BC, 14 PIO_RD_PAR, 15 PIO_WR_PAR. Status latches only after
+  being cleared [LX ip22-mc.c].
+- Semaphores: a read returns bit 0 and sets it to 1; a write stores bit 0
+  [MC §2.6.1, §5.18].
+- Graphics DMA master: virtual DMA through a 4-entry TLB and the UNIX page
+  tables, rectangular (line count/width, zoom, stride), fill mode;
+  completion sets DMA_RUN bit 3 and, with DMA_CTL bit 4, DMA_CAUSE bit 3
+  and the MC DMA interrupt (LOCAL0 bit 4) [MC §2.3, §3.5; MAME mc.cpp].
+
+## HPC3 (IP22+24)
+
+Base 0x1FB80000 (second chip 0x1FB00000) [HPC3 §3.0]:
+
+| Range | What |
+|---|---|
+| 0x1FB80000 + n*0x2000 | PBUS DMA ch n (0-7): +0 BP (R), +4 DP, +0x1000 CTRL |
+| 0x1FB90000 / 0x1FB92000 | SCSI 0 / 1: +0 CBP, +4 NBDP, +0x1000 BC, +0x1004 CTL, +0x1008 GIO fifo ptr, +0x100C dev ptr, +0x1010 DMACFG, +0x1014 PIOCFG |
+| 0x1FB94000 | Ethernet RX: +0 CBP, +4 NBDP, +0x1000 BC, +0x1004 CTL, +0x1008/C ptrs, +0x1014 reset/misc, +0x1018 DMACFG, +0x101C PIOCFG |
+| 0x1FB96000 | Ethernet TX: +0 CBP, +4 NBDP, +0x1000 BC, +0x1004 CTL, +0x1008/C ptrs |
+| 0x1FBA0000-0x1FBAFFFF | FIFO RAMs (PBUS, SCSI0, SCSI1, ENET RX/TX) by doubleword |
+| 0x1FBB0000 | INTSTAT bits 4:0 (0x1FBB000C: bits 9:5, a chip bug) |
+| 0x1FBB0004 | GIO misc: 0 en_real_time, 1 descriptor endian (1 little) |
+| 0x1FBB0008 | serial EEPROM: 0 PRE, 1 CS, 2 CLK, 3 DATO, 4 DATI (R) |
+| 0x1FBB0010 | GIO bus error status (read clears) |
+| 0x1FBC4000 | SCSI 0 chip (WD33C93B) |
+| 0x1FBCC000 | SCSI 1 chip (I2) |
+| 0x1FBD4000 | Ethernet chip (Seeq 80C03) |
+| 0x1FBD8000 + n*0x400 | PBUS PIO ch n (0-9; 8/9 repeat above 0x1FBDA800) |
+| 0x1FBDC000 + n*0x200 | PBUS DMA ch n config |
+| 0x1FBDD000 + n*0x100 | PBUS PIO ch n config |
+| 0x1FBDE000 | PROM write enable (bit 0) |
+| 0x1FBDE800 | PROM swap (bit 0 inverts GIO A21: PROM0/PROM1) |
+| 0x1FBDF000 | general purpose output (bit 0) |
+| 0x1FBE0000-0x1FBFFFFF | battery-backed RAM / RTC chip select (32K words) |
+
+[HPC3 §3.0-3.5; NB hpcreg.h agrees]
+
+- Registers are 32-bit words, the low 2 address bits ignored; 8-bit PBUS
+  devices' bytes are replicated across the word on reads; unused bits read
+  0; no block PIO [HPC3 §2.1]. So a byte device register sits at +3 for a
+  big-endian byte access (NetBSD and Linux address offset+3) [NB; LX].
+- Descriptors: 3 words, quad-aligned, not crossing a page: BP, then BC
+  (31 EOX end of chain, 30 EOXP Ethernet end of packet, 29 XIE interrupt
+  when done, 23:16 IPG for Seeq TX, 15 TXD set by HPC3 when sent, 13:0
+  byte count; RX count written back), then DP. Buffers ≤ one page,
+  physical addresses. Read (device-to-memory) buffers must be byte-
+  contiguous with the previous one's end [HPC3 §2.2].
+- DMA: write the channel's NBDP then its active bit; HPC3 fetches
+  descriptors, clears active at the end of the chain; XIE raises the
+  shared DMA interrupt (all channels but Ethernet), read in INTSTAT
+  (7:0 PBUS, 8 SCSI0, 9 SCSI1) [HPC3 §2.2, §3.1].
+- SCSI CTL [HPC3 §3.3]: 0 interrupt (read clears), 1 little endian, 2 DIR
+  (1 memory to device, 0 device to memory), 3 flush, 4 active, 5
+  active-mask (write: don't touch bit 4), 6 channel reset (1 at power-on),
+  7 parity error. Each SCSI port takes a WD33C93 or Fujitsu 86603 [HPC3
+  §2.0].
+- PBUS CTRL [HPC3 §3.4]: write 1 little, 2 receive, 3 flush, 4 act, 5
+  act load-enable, 6 real time, 15:8 high water (bytes/2), 21:16 FIFO
+  begin, 29:24 FIFO end (doubleword rows of the shared 384-byte RAM); read
+  0 interrupt (read clears), 1 active. DMA config: D3/D4/D5 read and write
+  cycle counts, 18 16-bit device, 19 even byte high, 21 real time, 26:22
+  burst count, 27 live DREQ. PIO config: P2/P3/P4 read/write counts, 18
+  16-bit, 19 even high [HPC3 §3.4]. Ten PIO and eight DMA channels, 20-bit
+  PBUS address, 16-bit data; lowest DMA channel wins ties [HPC3 §2.6].
+- GIO bus master device IDs: 0x0F-0x08 PBUS ch 0-7, 0x07 SCSI0, 0x06
+  SCSI1, 0x05 ENET RX, 0x04 ENET TX [HPC3 §2.3.4].
+- PROM on the PBUS: two 16-bit PROMs of up to 2 MB each; even PROM
+  halfword addresses are bits 31:16 of a word, so the same code runs in
+  either endianness; byte reads act as halfword reads; writes only with
+  PROM_WE (for Flash) [HPC3 §2.6.3.1].
+- Serial EEPROM: a 93CS56 on HPC3 holds the boot monitor environment and
+  the chassis serial number [HPC3 §2.0, §2.7]; Linux reads the I2's NVRAM
+  environment from it (11-bit commands, 16-bit words) and the Indy's from
+  the DS1386 instead [LX ip22-nvram.c]; MAME wires a 93C56 to both
+  machines' HPC3 EEPROM lines [MAME].
+- Indy PBUS PIO devices: ch0 HAL2 control (ISR 0x10, REV 0x20, IAR 0x30,
+  IDR0-3 0x40-0x70), ch1 HAL2 AES, ch2 volume (right, left), ch3 HAL2
+  synth [LX sound/mips/hal2.c, hal2.h; MAME pio maps]; ch4-5 ISDN at
+  0x1FBD9000-0x1FBD97BB [IOC §6]; ch6 IOC2 [IOC §4.0]. I2: ch4 INT2 at
+  0x1FBD9000 [NB int2reg.h; IOC §6], Aux register 0x1FBD9900 [IOC §6].
+  PBUS DMA: HAL2 DAC on ch0, ADC on ch1 [LX hal2.c]; ISDN uses three DMA
+  channels [ITR §3.6.6].
+- Ethernet (Seeq 8003-compatible 80C03, AUI and 10BASE-T through an
+  LXT901 [IOC §4.6 WRITE reg]): chip registers word-spaced at 0x1FBD4000:
+  0-5 station address / multicast / gap / control by bank, 6 RX
+  command/status, 7 TX command/status [LX sgiseeq.h]. RX CTL: 5:0 copy of
+  the Seeq RX status, 6 late-rxdc/timeout, 7 old/new, 8 little, 9 active,
+  10 active mask, 11 RBO; reset/misc: 0 channel reset (1 at power-on), 1
+  clear interrupt, 2 loopback [HPC3 §3.2]. One descriptor per received
+  packet, EOXP set [HPC3 §2.2]. The MAC address comes from the NVRAM
+  (`eaddr`) [MAME; SGH].
+- SCSI (Indy: one narrow Fast SCSI-2 channel, two internal and five
+  external devices [ITR §3.6.2; SGH]): WD33C93B address register at
+  0x1FBC4003, data at 0x1FBC4007; 20 MHz clock [NB hpc/wdsc.c; LX
+  sgiwd93.c].
+
+## IOC2 and INT3 (Indy) / INT2 (I2)
+
+IOC2 at PBUS ch6, 0x1FBD9800, 64 byte registers on word addresses [IOC
+§4.0]:
+
+| Addr | Reg |
+|---|---|
+| 0x1FBD9800-0x1FBD9824 | PI1 parallel: data, control, status, DMA control, int status, int mask, timers 1-4 |
+| 0x1FBD9830, 34 | serial "port 1" command, data |
+| 0x1FBD9838, 3C | serial "port 2" command, data |
+| 0x1FBD9840, 44 | 8042 data, command/status |
+| 0x1FBD9848, 4C | GC select, general control (init both 0xFF) |
+| 0x1FBD9850 | front panel |
+| 0x1FBD9858 | system ID |
+| 0x1FBD9860 | read register |
+| 0x1FBD9868 | DMA select |
+| 0x1FBD9870 | reset register |
+| 0x1FBD9878 | write register |
+| 0x1FBD9880, 84 | INT3 local0 status, mask |
+| 0x1FBD9888, 8C | local1 status, mask |
+| 0x1FBD9890, 94, 98, 9C | map status, map mask0, map mask1, map polarity |
+| 0x1FBD98A0 | timer clear (W: bit 0 timer0, bit 1 timer1) |
+| 0x1FBD98A4 | error status: 0 EISA, 1 MC, 2 HPC bus error |
+| 0x1FBD98B0-BC | 8254 counter 0, 1, 2, control word |
+
+[IOC §4.0-4.6]. I2's INT2 has the same layout from 0x1FBD9000 (local0
+0x00 ... timers 0x30-0x3C; 0x1C is INT2's LED register, 0x24 reserved)
+[NB int2reg.h; LX ioc.h; IOC §2.5, §6].
+
+- Local0 [IOC §4.5]: 0 FIFO full (GIO int0), 1 SCSI0, 2 SCSI1, 3 Ethernet,
+  4 MC DMA done, 5 parallel, 6 graphics (GIO int1), 7 mappable 0. Local1:
+  0 general purpose LOCAL1_N<0>, 1 front panel, 2 LOCAL1_N<2>, 3 mappable
+  1, 4 HPC DMA done, 5 AC fail, 6 video vsync (VINO on Indy), 7 vertical
+  retrace (GIO int2). A mask bit 1 enables; masks reset 0; status reads
+  are unmasked. Map status: 4 keyboard/mouse, 5 serial DUART, the others
+  general [IOC §4.5]; Linux: 0 Newport vertical status, 3 EISA (I2), 6/7
+  Indy GIO EXP0/EXP1 [LX ip22.h]. Map polarity: 1 = active high; bits 4/5
+  must stay 0 [IOC §4.5]. The GIO int0/1/2 wiring is MAME's [MAME ioc2.cpp].
+- INT3 outputs, latched level inputs except the timers [IOC §2.5]: level 0
+  local0, 1 local1, 2 timer0 (latched until timer clear bit 0), 3 timer1
+  (bit 1), 4 bus error (not maskable). The MC turns them into the CPU's
+  IP2-IP6; IP7 is the CPU's Count/Compare [MC §2.8; LX ip22-int.c, ip22.h;
+  NB sgimips/machdep.c].
+- 8254 (VTI 82C54 macrocell): counter 2 is fed 1 MHz (a divide-by-20),
+  counter 2's output clocks counters 0 and 1, whose terminal counts are
+  the timer0/timer1 interrupts; the same as INT2's [IOC §2.4; LX ioc.h
+  "exactly 1MHz"; MAME ioc2.cpp]. Clock use: Linux calibrates Count against
+  counter 2 and ticks on Count/Compare (it calls the 8254 interrupt path
+  buggy) [LX ip22-time.c]; NetBSD ticks on Count/Compare on IP22+24 and on
+  8254 counter 0 on the IP12 [NB dev/int.c, sgimips/machdep.c]; IRIX's
+  choice is not documented in these sources (see open questions).
+- System ID [IOC §4.6]: 7:5 chip revision (0 = discrete IOC), 4:1 board
+  revision, 0 system type (0 Guinness/"Sapphire", 1 Full House); Guinness
+  reads chip rev 1 [IOC §6]. MAME: 0x26 Indy, 0x11 Indigo2 [MAME ioc2.h].
+- Front panel (Indy): 7 volume-up held (0 = pressed), 6 volume-up
+  interrupt, 5 volume-down held, 4 volume-down interrupt, 1 power-button
+  interrupt, 0 power state (write 0: power off); interrupt bits clear by
+  writing 1; panel interrupt is local1 bit 1 [IOC §2.6, §4.6; LX
+  ip22-reset.c]. I2's "power control" register has only bits 1:0 [IOC §6].
+- Read register: 7 Ethernet link (0 = TP link), 6 Ethernet power, 5 SCSI1
+  power (I2), 4 SCSI0 power. DMA select: 5:4 serial clock (00 10 MHz
+  default, 01 6.67 MHz, 1x external), 2 parallel DMA, 1:0 ISDN DMA. Reset
+  register (0 = in reset, cleared at reset): 0 parallel, 1 keyboard/mouse,
+  2 EISA (I2), 3 ISDN (Indy), 5:4 LEDs. Write register: 7/6 +5 V margin
+  high/low, 5 UART1 PC (RS-232) mode, 4 UART2 PC mode (0 = RS-422 Mac
+  mode), 3 Ethernet auto select, 2 AUI (manual), 1 UTP 100 ohm, 0 squelch
+  -4.5 dB [IOC §4.6].
+- Serial: a VTI 85CX30 (Z85C30 plus the 85C230's FIFOs and WR7')
+  in Indy, a Zilog 85C230 in I2 [IOC §2.1, §6]. Address bit 1 selects the
+  channel (high = "channel 2"), bit 0 data/command [IOC §4.1]; NetBSD maps
+  0x1FBD9830 as SCC channel B and 0x1FBD9838 as channel A, and ARCS
+  `serial(0)` to channel A [NB dev/zs.c]. Baud generator: the PROM sets
+  WR11 0x50 (BRG clocks), WR14 0x01 (BRG from RTxC), time constant 10 for
+  9600 baud from 3.6864 MHz [MAME comment, indy_indigo2.cpp]; NetBSD and
+  Linux assume 3.672 MHz [NB zs.c]. Ports are Mac-style 8-pin DIN, RS-232
+  or RS-422 by software, up to 38.4 kbit/s [ITR §3.6.4].
+- Keyboard/mouse: PS/2 through an 8042 macrocell with a standard PC BIOS
+  (I2: Intel 8242 with Award BIOS) [IOC §2.3, §6].
+
+## DS1386 clock and NVRAM (Indy) / DS1286 (I2)
+
+- HPC3's battery-backed RAM chip select: DS1286, or DS1386 with up to 32
+  KB RAM using all 16 PBUS address bits [HPC3 §2.6.3.4]. Indy: DS1386-8K;
+  I2: DS1286 [LX ip22-nvram.c; MAME]. Byte register n at 0x1FBE0000 +
+  4n (+3 for byte access) [NB dev/dsclock.c; LX hpc3.h].
+- Registers [DS1386]: 0 hundredths, 1 seconds, 2 minutes, 3 minute alarm,
+  4 hours (bit 6 12-hour, bit 5 PM or 20s), 5 hour alarm, 6 day, 7 day
+  alarm, 8 date, 9 month (7 EOSC: 0 runs, 6 ESQW), A year, all BCD; B
+  command (7 TE transfer enable: 0 freezes the user copy, ...), C/D
+  watchdog hundredths/seconds; RAM from 0x0E to 0x1FFF (8K) or 0x7FFF.
+- Year: IRIX stores year-1970 for years before 1985, else year-1940 [NB
+  sgimips/clockvar.h].
+- Indy NVRAM environment: 16-bit words, word n at DS1386 bytes 0x40+2n
+  (high byte first) [LX ip22-nvram.c, hpc3.h bbram]. Its variable layout
+  is not in these sources (open question).
+- The DS1386 watchdog can power the Indy back on (RTC_TMR_N) [IOC §2.6.1];
+  Linux disables it before power-off [LX ip22-reset.c].
+
+## Newport (XL) graphics (Indy and I2)
+
+- Chips [REX3 §1.4]: REX3 raster engine (GIO64 slave, Display Control Bus
+  master), RB2 (byte deserialisers, logic ops), VRAM framebuffer (2 Mbit
+  parts, 8-way interleave), RO1 (serial-port readout), XMAP9, CMAP, VC2
+  (video timing, cursor, DIDs), RAMDAC (Bt445 [LX newport_con.c]) with the
+  gamma tables. No geometry engine: the host CPU does geometry and Z.
+- Framebuffer [REX3 §1.3, §3.2]: 1280 x 1024 visible plus 64 columns off
+  screen; up to 76 Hz; XL8: 8 pixel + 2 pop-up + 2 CID planes; XL24: 24
+  pixel + 8 overlay (or 4+4) + 2 PUP + 2 CID. Physical coordinates start
+  at (4096, 4096); X11 loads XYWIN with 4K,4K [REX3 §3.2]. Linux: an
+  8-plane board has CMAP0 revision bit 7 set on board rev > 1 [LX].
+- REX3 at 0x1FnF0000, n = 0/4/8/C from the slot strap (graphics:
+  0x1F0F0000); offset +0x0800 on any register issues GO; 0x1nnn registers
+  are a protected page [REX3 §3.1]. Main registers: 0x0000 DRAWMODE1,
+  0x0004 DRAWMODE0, 0x0008 LSMODE, 0x000C LSPATTERN, 0x0014 ZPATTERN,
+  0x0018 COLORBACK, 0x001C COLORVRAM, 0x0028/2C SMASK0, 0x0100-0x010C
+  X/YSTART, X/YEND, 0x0114 XYMOVE, 0x0118-0x0134 Bresenham, 0x0148
+  XSTARTI, 0x0150 XYSTARTI, 0x0154 XYENDI, 0x0158 XSTARTENDI, 0x0200-0x021C
+  colours and slopes, 0x0220 WRMASK, 0x0224 COLORI, 0x0230/34 HOSTRW0/1,
+  0x0238 DCBMODE, 0x0240/44 DCBDATA0/1, 0x1300-0x131C SMASK1-4, 0x1320
+  TOPSCAN, 0x1324 XYWIN, 0x1328 CLIPMODE, 0x1330 CONFIG, 0x1338 STATUS
+  (read clears interrupts), 0x133C USER_STATUS, 0x1340 DCBRESET [REX3
+  table 7].
+- DRAWMODE0: 1:0 opcode (0 NOOP, 1 READ, 2 DRAW, 3 SCR2SCR), 4:2 address
+  mode (0 SPAN, 1 BLOCK, 2 I_LINE, 3 F_LINE, 4 A_LINE), 5 DOSETUP, 6
+  COLORHOST, 7 ALPHAHOST, 8 STOPONX, 9 STOPONY, 10/11 SKIPFIRST/LAST, 12
+  ENZPATTERN, 13 ENLSPATTERN, 14 LSADVLAST, 15 LENGTH32, 16 ZPOPAQUE, 17
+  LSOPAQUE, 18 SHADE, 19 LRONLY, 20 XYOFFSET, 21 CICLAMP, 22 ENDPTFILTER,
+  23 YSTRIDE [REX3 table 8-10]. DRAWMODE1: 2:0 planes (reset 1: 1 RGB/CI,
+  2 RGBA, 4 overlay, 5 PUP, 6 CID), 4:3 draw depth (4/8/12/24), 5 DBLSRC,
+  6 YFLIP, 7 RWPACKED, 9:8 host depth (4/8/12/32), 10 RWDOUBLE, 11
+  SWAPENDIAN, 14:12 COMPARE (reset 7), 15 RGBMODE (reset 1), 16 DITHER, 17
+  FASTCLEAR (reset 1), 18 BLEND, 21:19 SFACTOR, 24:22 DFACTOR, 25
+  BACKBLEND, 26 PREFETCH, 27 BLENDALPHA, 31:28 LOGICOP (reset 3 = SRC; 0
+  zero ... 15 one, the usual 16) [REX3 §3.1.1.2].
+- DCBMODE: 1:0 data width (0 4 bytes, 1 1, 2 2, 3 3), 2 ENDATAPACK, 3
+  ENCRSINC, 6:4 CRS (slave register select), 10:7 slave address (reset
+  0xF), 11/12 sync/async acknowledge, 17:13 CS width, 22:18 CS hold, 27:23
+  CS setup, 28 SWAPENDIAN [REX3 table 19]. Slaves: 0 VC2, 1 both CMAPs, 2
+  CMAP0, 3 CMAP1, 4 both XMAPs, 5 XMAP0, 6 XMAP1, 7 RAMDAC, 8 video CC1,
+  9 AB1, 10 LG3 video, 11 SAA7191 [LX newport.h; NB newportreg.h].
+- VC2 [VC2 §3.1]: CRS 0 index (5 bits), CRS 1/2 the indexed register's
+  high/low byte, CRS 3 external RAM data. Indexed: 0x00 video entry ptr,
+  0x01 cursor entry ptr, 0x02/03 cursor X/Y, 0x04 current cursor X, 0x05
+  DID entry ptr, 0x06 scanline length, 0x07 RAM address, 0x08-0x0F
+  running pointers (diagnostic), 0x10 display control (0 vertical
+  interrupt enable, 1 blackout (0 = black), 2 video timing enable, 3 DID
+  enable, 4 cursor function, 5 gensync, 6 interlace, 7 cursor enable,
+  ...), 0x1F configuration (0 soft reset (0 resets), 1 slow clock, 2-4
+  error flags, revision). 32K x 16 external SRAM (expandable to 64K) holds
+  the video timing tables, the 64 x 64 x 1 cursor and DID run-length
+  tables [VC2 §1.3].
+- XMAP9 [XMAP9 §3.1]: CRS 0 config (2: 1 = 8-bit system, ...), 1 revision,
+  2 mode FIFO entries free, 3 cursor CMAP MSB, 4 pop-up CMAP MSB, 5 mode
+  register table (write: 8-bit index + 24-bit entry; updated in blanking),
+  7 mode table address. 32 mode entries indexed by the 5-bit DID from the
+  VC2: 23:19 aux CMAP MSBs, 18:16 overlay/underlay mode, 15 alpha, 13:12
+  video mode, 11:10 pixel size (4/8/12/24), 9:8 CI or RGB map 0-2, 7:3
+  CMAP MSBs (the CMAP takes a 13-bit address, 8192 entries), 2 gamma
+  bypass, 1 overlay buffer, 0 pixel buffer [XMAP9 table 3c].
+- Monitor: a 4-bit ID in CMAP1's revision register bits 7:4; on an
+  unknown monitor the Indy runs 1024x768 60 Hz unless PROM `monitor` is h
+  (1280x1024 60 Hz) or S (1280x1024 76 Hz) [NB gio/newport.c]; MAME's
+  IRIX images want `setenv monitor h` [MAME hash/sgi_mips_hdd.xml].
+- Text drawing: Linux and NetBSD draw each glyph as a BLOCK DRAW with
+  ENZPATTERN (one ZPATTERN write per glyph row, GO), STOPONX, LENGTH32,
+  colour index in COLORI [LX newport_con.c; NB gio/newport.c]. How the
+  PROM draws its console is not documented here (open question).
+- Interrupts: vertical retrace via GIO int2 (local1 bit 7), REX3 STATUS
+  bit 5 VRINT [REX3 §3.1.1.5; MAME].
+- Indy PROM framebuffers: Newport XL8/XL24 and Express XZ (XZ needs a
+  PROM of 20 Jun 1994 or later) [SGH]; dual-head XL needs a second XL
+  board and IRIX "5.3 for all Dual Head Indy" [SGH; SGS].
+
+## PROM and firmware (Indy)
+
+- 512 KB at 0x1FC00000 (reset vector 0xBFC00000) [MAME region 0x80000].
+  MAME's images (one file per version, all sizes 0x80000) [MAME
+  indy_indigo2.cpp]:
+
+| File | PROM banner | CRC32 | SHA1 |
+|---|---|---|---|
+| ip24prom.070-9101-005.bin | Version 5.1.2 Rev B4 R4X00 Dec 9, 1993 | f5e41008 | 28b769b28218a1fcd0400dceef9a284dcfbdda5b |
+| ip24prom.070-9101-007.bin | Version 5.0 Rev B6 Sep 28, 1994 | 70d8d1b1 | ade54cd2ecb7064957f8602894f05685e2f4e8fb |
+| ip24prom.070-9101-008.bin | Version 5.3 Rev B7 R4X00 IP24 Feb 16, 1995 | ee0b55c4 | a752a4aef7e2c6086b8b0244e9f064861a11870f |
+| ip24prom.070-9101-011.bin | Version 5.3 Rev B10 R4X00/R5000 Feb 12, 1996 | 5e7f7e3a | ac663a4db68528e400487e98cbf901f620fb30ce |
+| ip22prom.070-1367-002.bin (I2) | Version 5.1.2 Rev B4 R4X00 Dec 9, 1993 | ae5ecd08 | 422568ae95282ee23b2fe123267f9b915a1dc3dc |
+| ip22prom.070-1367-012.bin (I2) | Version 5.3 Rev E R4X00 Jan 29, 1996 | 54460c16 | 330d87b3a02a05fb49c85a569f6f84904587cb35 |
+
+  MAME sets: indy_4610 and indy_4613 (all four Indy PROMs, default B10),
+  indy_5015 (B10 only), indigo2_4415 [MAME]. Only B10 runs an R5000 [MAME;
+  SGH].
+- ARCS: SGI's ARCS, close to the ARC standard but with class/type numbers
+  moved [NB dev/arcbios/arcbios.h]. The System Parameter Block at physical
+  0x1000: signature 0x53435241 "ARCS", length, version, firmware vector
+  pointer at 0x1020 [ARC §4.2.2; NB arcbios.h]. NetBSD finds the machine by
+  the digits of the root component's identifier ("SGI-IP22") [NB
+  sgimips/machdep.c, arcbios.c].
+- System Maintenance Menu: 1 Start System, 2 Install System Software, 3
+  Run Diagnostics, 4 Recover System, 5 Enter Command Monitor (6 keyboard
+  layout on later PROMs) [IAC; OG ch. 7]. Command Monitor: auto, boot [-f
+  file] [-n], hinv, printenv, setenv [-p], unsetenv, resetenv, init, ls,
+  single, passwd, resetpw, eaddr, date, version, off, ... [IAC].
+- Variables kept in NVRAM [IAC]: netaddr, dbaud/rbaud, console (`g`
+  graphics, `G` graphics with logo, `d` serial port 1; `d2` port 2
+  [NBFAQ]), keybd, monitor (Indy), diskless, nogfxkbd, volume, pagecolor,
+  ProbeAllScsi, prompoweroff (Indy), rebound, sgilogo, diagmode, root,
+  dbgtty, ...; ARCS-only: ConsoleIn/ConsoleOut (set at startup),
+  OSLoadPartition, OSLoader (default sash), SystemPartition,
+  OSLoadFilename (default /unix), OSLoadOptions, AutoLoad (Yes/No). `eaddr`
+  must hold the MAC address: `setenv -f eaddr 08:00:69:xx:yy:zz` [MAME].
+- Names: old `dksc(ctl,unit,part)`, ARCS `scsi(0)disk(1)partition(8)`,
+  `network(0)bootp()host:file`, `serial(0)`, `keyboard()`, `video()`
+  [IAC].
+- Boot: the PROM reads files only from bootp and disk volume headers; it
+  loads sash from the volume header (partition 8, e.g. `dksc(0,1,8)sash`),
+  which loads the kernel from OSLoadPartition [IAC]. Volume header in
+  block 0: magic 0x0BE5A941, root and swap partition numbers, bootfile[16],
+  device parameters, 15 directory entries (name[8], block, bytes), 16
+  partitions (blocks, first, type: 0 volhdr, 6 volume, 7 EFS, 10 XFS, ...),
+  checksum making the 32-bit sum of the structure zero; partition 8 volume
+  header, 10 whole disk, 0 root, 1 swap, 6 usr [NB sys/bootblock.h,
+  sgimips/disksubr.c].
+- Diagnostics banner: "SGI Version 5.3 IP24 IDE field October 22, 1994"
+  [OG ch. 7].
+
+## Where the firmware and IRIX are (listed, not downloaded)
+
+- PROM images: MAME's ROM set files above (Silicon Graphics copyright;
+  MAME distributes only the checksums); complete MAME ROM collections
+  circulate, including on archive.org, without a licence from SGI/HPE.
+  CPU-module boot-mode EEPROM dumps (R4600PC-133, R5000PC-150): [EA]. Own
+  hardware: the PROM can be dumped with an EPROM reader.
+- IRIX (proprietary, SGI/now HPE; no free licence; the hosting sites rely
+  on abandonware tolerance): MAME software list `sgi_mips` names CHDs of
+  irix_5_1_1_a "Indy IRIX 5.1.1", irix_5_2_a "for Indy R4600PC and
+  Challenge SX", irix_5_2_b "for Indy R4600SC/XZ and Presenter", irix_5_3,
+  irix_5_3_a "for Indy R4400 175MHz", irix_5_3_c "for Indy including R5000",
+  irix_6_2, irix_6_5 ... irix_6_5_30; `sgi_mips_hdd` installed disks
+  (irix_5_2_hdd, irix_5_3_hdd, irix_6_2_hdd, ... with SHA1s) [MAME
+  hash/sgi_mips.xml, sgi_mips_hdd.xml]. archive.org items:
+  `sgi_IRIX_5.3_for_Indy_R4400_175MHz` (an .img), `sgi_irix_5.3`,
+  `irix53xfs`, `sgi-irix-5.1-prerelease-june1993`, `IRIX62`,
+  `sgiirix62cdset`, `sgi-irix-6.5-foundation-1`/`-2`, `irix-6-5-16`,
+  `silicon-graphics-sgi-irix-6.5.22-and-6.5.30-full-cd-set-collection`,
+  `irix65` (6.5.22 MAME CHD) (archive.org search, 2026-12-04). WinWorld:
+  IRIX 6.5, 6.5.9, 6.5.21, 6.5.22 and patches [WW].
+
+# Other emulators (compare, not copy)
+
+- MAME (BSD-3-Clause): `ip12.cpp` (sets `indigo`, `pi4d35`, `pi4d30`
+  without a PROM dump; the PROM runs and IRIX 4.0.5 and 5.3 install from a
+  CD at SCSI ID 4, no sound, LG1 drawing only what the PROM uses; INT2's
+  bus error and the FPU interrupt routing are TODO), `pic1`, `hpc1` (no
+  HPC1.5 little-endian mode, parallel and DSP stubs), `int2`, `light`,
+  `kbd` [MAME]. `indy_indigo2.cpp`, `mc`, `hpc3`, `ioc2`, `hal2`, `vino`,
+  `newport`: the Indy sets work with imperfect graphics and sound, the
+  Indigo2 doesn't; IRIX installers need `eaddr` set [MAME].
+- NetBSD runs on both (on the IP12 through its ARCS emulation) [NB].
+  GXemul was not consulted.
+
+# Open questions
+
+IP12:
+- The PIC watchdog's period; the PIC's SYSID bit polarities and positions
+  (FPU present, VME RMW: NetBSD and MAME differ); what the MODE register's
+  block sizes are on an Indigo.
+- INT2: local 1 bits 0 and 2; register 7 (config/LEDs on the IP12 per
+  MAME, map polarity per NetBSD's IP20/IP22 view); the error status
+  register at 0x1FB801E7; which INT2 line a bus error on a write raises
+  (MAME: the PIC's Int5, not implemented).
+- The timer IRIX uses for its clock on the IP12 (NetBSD: 8254 counter 0
+  through counter 2's /8; IRIX unknown).
+- The NVRAM checksum algorithm; what `state` holds.
+- The Seeq/SCSI/HPC1 register names (MAME and NetBSD name the Ethernet
+  pointers differently); the HPC1's DMA timing.
+- LG1/LG2: REX's full command set, VC1's registers and the video timing
+  (MAME implements only the PROM's commands); LUT1 vs Bt479.
+- GR2/Express graphics (XS, XZ, Elan) is not covered.
+- What the IP12 PROM does without a keyboard or graphics (falls back to
+  serial? NetBSD guesses from `gfx=dead`).
+
+IP22/IP24:
+- IRIX's clock source on the Indy (8254 counter 0/1 or Count/Compare); the
+  NVRAM variable layout and checksum in the DS1386 (IRIX's IP22nvram.h is
+  not public); how the PROM draws console text; the CPU-bus clock of each
+  module (50 MHz per [ITR], 66.67 MHz for the R4600-133 in MAME; a 175 MHz
+  R4400 can't make 50 MHz with the EC ratios); whether the 512 KB PROM
+  mirrors through its 2 MB window; what the Indy's Flash at 0x1FE00000
+  holds; the MC revision on shipped Indys and its SYSID EISA bit (MAME says
+  present; Guinness has no EISA, but VINO sits in EISA space); which SCC
+  channel is the rear "serial port 1"; the PBUS DMA channel numbers for
+  ISDN and the parallel port; PBUS PIO channels 7-9 on the Indy; the
+  meaning of map status bits 1-2; what the CPU sees on an MC bus error (bus
+  error exception vs interrupt only).
+
+# Contradictions between sources
+
+IP12:
+- R3000A PRId: [R3051] 0x0230 (Imp 2) and Linux Imp 0x02, Indigo `hinv`
+  "Revision 3.0"; [R30xx] gives the R3000A Imp 3 (Linux: Imp 3 = R6000).
+  Taken: 0x0230.
+- PIC SYSID: FPU bit "exists" (NetBSD) vs "1 = absent" (MAME); VME RMW bit
+  4 (NetBSD) vs 5 (MAME).
+- SCSI chip on the Indigo: WD33C93A (MAME) vs 33C93B (sgistuff); its clock
+  10 MHz (MAME) vs 20 MHz (NetBSD, all HPCs).
+- SCC baud clock 3.6864 MHz (MAME) vs 3.672 MHz (NetBSD).
+- Clock chip: DP8573A (NetBSD) vs DP8572A (MAME's model).
+- Indigo clock: 30 MHz (sgistuff's Indigo page) vs 33 MHz
+  (`hinv`, MAME).
+- The Indigo's PROM: "ARCS" (sgistuff) vs pre-ARCS (NetBSD, which emulates
+  ARCS for the IP12 and identifies it by the "IP12/GR2 PROM" string).
+
+IP22/IP24:
+- Linux's `struct sgimc_regs` puts RPSS_CTR at 0x100C and the DMA block
+  at 0x1FF4-0x2044; the MC spec (and MAME) has 0x1FA01000/4 and
+  0x1FA02000-0x1FA02048/C, 0x1FA02070/4 [MC §5; LX mc.h; MAME].
+- CPUCTRL0 bits 16-19: spec and NetBSD 16 warm restart, 17 reserved, 18
+  LITTLE, 19 warm reset; Linux names 17 LENDIAN and 18 "warm reset,
+  destroys memory" [MC §5.1; NB imcreg.h; LX mc.h].
+- RPSS divider: spec/MAME 0x0104 (100 ns at 50 MHz); Linux writes 0x0101.
+- SCSI CTL DIR: spec, NetBSD and Linux's code: 1 = memory to device;
+  Linux's hpc3.h comment says the reverse.
+- IOC reset-register LEDs: spec "5:4 LED bits"; Linux bit 4 red-else-green
+  off, bit 5 green-else-amber off; NetBSD 0x10 green, 0x20 red, 0x40
+  orange [IOC §4.6; LX ioc.h; NB iocreg.h].
+- VC2 configuration index: spec and MAME 0x1F; Linux VC2_IREG_CONFIG 0x20
+  [VC2 §3.1; LX newport.h; MAME newport.cpp].
+- WD33C93B clock: NetBSD and Linux 20 MHz; MAME 10 MHz.
+- SCC baud clock: 3.6864 MHz (MAME, the PROM's 9600-baud constant) vs
+  3.672 MHz (NetBSD, Linux); IOC PCLK 10 MHz [IOC §4.6].
+- MC SYSID: spec lists revisions A (0) and B (1); MAME reports 3; Linux
+  changes the MEMCFG units at revision 5.
+- GIO ID word: spec bit 16 width, 17 ROM; NetBSD bit 15 width, 16 ROM
+  [GIO64 §2.10; NB gioreg.h].
+- R4600SC clock: [ITR] 133 MHz; [SGS]'s 5.3 entry says 100 MHz R4600SC.
+- Linux ioc.h calls local0 bit 4 GFXDMA, ip22.h and the spec MC DMA: the
+  same source (the MC's graphics DMA), not a conflict.

@@ -1,0 +1,55 @@
+# esp32sgi: Silicon Graphics' MIPS workstations on the M5Stack Tab5
+
+An SGI workstation emulator on the Tab5 (ESP32-P4) only, the IRIS Indigo
+R3000 (IP12: a 33 MHz R3000A, MIPS I, IRIX 4.0.5-5.3) first, the Indy
+(IP24, MIPS III) later; `../sdlsgi` builds the same machine for SDL 3. The
+user's brief is `TODO.md` (written for the Indy); their direction
+(2026-12-04): the Tab5 first, then SDL; faster and later CPUs later; the
+Indigo R3000 first (their choice), named esp32sgi and sdlsgi. The plan:
+`docs/plan.md`; the hardware with sources: `docs/hardware.md` (the IP12's
+part first, the Indy's after; the documents' text in
+`~/Development/sgi-dl/2026-12-04/docs/`).
+
+The board side is the shared library in `../esp32emu` (its CLAUDE.md); the
+machine is this repo's `components/` (platform independent), the layout
+and conventions esp32sun's (`../esp32sun`, the SPARCstation, started the
+same day).
+
+Written from documentation: SGI's chip specifications (the Indy's), the
+IDT R3000 manuals, the chips' data sheets, NetBSD's sgimips (BSD) as
+documentation. MAME (BSD-3-Clause), GXemul and Linux (GPL) only to compare
+behaviour or for facts, never copied.
+
+## Build, flash
+
+The Tab5 only, on the Linux PC with the IDF from EIM:
+
+```sh
+bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
+  idf.py -B build-tab5 -DIDF_TARGET=esp32p4 -DSDKCONFIG=$PWD/build-tab5/sdkconfig build'
+```
+
+- `flash` also writes `roms/ip12prom.bin` (not in git: `roms/README.md`;
+  either byte order) to the `prom_ip12` partition. The Tab5 is shared with
+  the other projects: flashing ends the user's session, say so first.
+- NVS namespace `sgi`: `model`, `ram_mb`.
+- Tests: `make -C components/sgi/test test`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, status |
+| `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5) |
+| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps by CRC-32); `test/` |
+| `components/mips/` | The CPU (phase 2, not written yet) |
+| `docs/` | The plan, the hardware reference |
+
+## Working with the user
+
+- Expects changes built, flashed and checked on the board, then a short
+  report of what was verified and what wasn't.
+- Local commits in logical increments on `main`; a push, and a GitHub repo
+  to push to, only when asked.
+- Keep their private data (WiFi name, IP, SD card contents) out of anything
+  meant for publishing.

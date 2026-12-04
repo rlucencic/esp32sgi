@@ -1,0 +1,93 @@
+/*
+ * Silicon Graphics' MIPS workstations: the models and their boot PROMs
+ */
+#include <string.h>
+#include "sgi.h"
+
+static const sgi_model_info_t s_models[SGI_MODELS] = {
+    [SGI_INDIGO_R3000] = {
+        .name = "IRIS Indigo R3000",
+        .board = "IP12",
+        .cpu = "MIPS R3000A and R3010A at 33 MHz",
+        .cpu_hz = 33000000,
+        .prom_bytes = 256 * 1024,       /* an Am27C2048, 128K x 16 */
+    },
+};
+
+const sgi_model_info_t *sgi_model_info(sgi_model_t model)
+{
+    return model < SGI_MODELS ? &s_models[model] : NULL;
+}
+
+/* MAME's IP12 dumps (docs/hardware.md): the Indigo's three; the CRC-32 of
+ * each file as stored (its 16-bit words byte-swapped)
+ */
+static const sgi_prom_t s_proms[] = {
+    { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Jul 9, 1992", 0x25CA912Fu },
+    { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev D LG1/GR2, Mar 24, 1992", 0xEA4329EFu },
+    { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Feb 14, 1992", 0x40EAE7A0u },
+};
+
+uint32_t sgi_crc32(const uint8_t *data, size_t size)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1));
+        }
+    }
+    return ~crc;
+}
+
+const sgi_prom_t *sgi_prom_identify(const uint8_t *image, size_t size)
+{
+    if (image == NULL || size == 0) {
+        return NULL;
+    }
+    uint32_t crc = sgi_crc32(image, size);
+    for (size_t i = 0; i < sizeof(s_proms) / sizeof(s_proms[0]); i++) {
+        if (s_proms[i].crc32 == crc) {
+            return &s_proms[i];
+        }
+    }
+    return NULL;
+}
+
+/* Whether the image holds the text, as is (swap 0) or with the bytes of
+ * each 16-bit word swapped (swap 1: byte i read from i ^ 1)
+ */
+static bool contains(const uint8_t *image, size_t size, const char *text, size_t swap)
+{
+    size_t n = strlen(text);
+    for (size_t i = 0; i + n + 1 < size; i++) {
+        size_t k = 0;
+        while (k < n && image[(i + k) ^ swap] == (uint8_t)text[k]) {
+            k++;
+        }
+        if (k == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sgi_prom_normalize(sgi_model_t model, uint8_t *image, size_t size)
+{
+    const sgi_model_info_t *m = sgi_model_info(model);
+    if (m == NULL || image == NULL || size != m->prom_bytes) {
+        return false;
+    }
+    if (contains(image, size, "SGI Version", 0)) {
+        return true;
+    }
+    if (!contains(image, size, "SGI Version", 1)) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < size; i += 2) {
+        uint8_t t = image[i];
+        image[i] = image[i + 1];
+        image[i + 1] = t;
+    }
+    return true;
+}
