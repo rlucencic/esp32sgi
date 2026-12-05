@@ -20,8 +20,10 @@ installed images aren't in git.
 
 ## The steps
 
-1. Power on. The diagnostics report the keyboard missing (no SGI keyboard
-   is emulated yet): Return, then 5, the command monitor.
+1. Power on. With a blank disk the SCSI diagnostic fails ("Press any key"):
+   Return, then 5, the command monitor. (Since 2026-12-05 the keyboard is
+   emulated: with a bootable disk the diagnostics pass and the PROM starts
+   the system; Esc at "To perform system maintenance instead" stops it.)
 2. `boot -f dksc(0,4,8)sashIP12`: sash from the CD's volume header ("dks0d1s8:
    volume header not valid" for the blank disk is expected).
 3. From sash: `boot -f dksc(0,4,7)stand/fx.IP12 --x` (the PROM can't read
@@ -78,9 +80,25 @@ image holding a tar archive read through smfd (`tar tvf
 the window system (no graphics yet), the network (an empty segment),
 audio ("dsploader: Can't open /dev/hdsp/hdsp0control": no DSP).
 
-The PROM's power-on diagnostics fail on the missing keyboard, so it waits
-for a key instead of starting the system by itself; `setenv nokbd 1`
-doesn't change that (2026-12-05).
+Since the keyboard and the ESCCs are emulated (2026-12-05) the PROM's
+diagnostics pass and it starts the system by itself.
+
+## The graphics software (LG1)
+
+The installed image was made on a machine without graphics, so inst left
+out every file tagged mach(GFXBOARD=LIGHT ...): the lg1 kernel module,
+gfxinit, Xsgi and its LG1 DDX, LG1's libraries, the windowsystem switch
+(docs/hardware.md, "Graphics (IP12)"). With LG1 present the miniroot's
+hinv says "Graphics board: LG1", and installing the four subsystems again
+adds them: `tools/irix_install.py --stage gfx --disk <copy> --cd <CD>`
+(Install System Software, "no" to a new filesystem, `install eoe1.sw.unix
+eoe1.sw.gfx_lib x_eoe.sw.Server x_eoe.sw.eoe`, `go`, skip_rqs, quit: 226 s
+on the host), then the reboot autoconfigures a kernel with lg1. The result
+(2026-12-05): `~/Development/sgi-dl/2026-12-05/installed/
+irix53-indigo-st11200n-lg1.img` (not in git). With the console on graphics
+(the Graphics row's LG1) it boots to IRIX's textport on the screen, then
+xdm's login screen; root logs in on the Indigo's keyboard to the Indigo
+Magic desktop (Toolchest, Icon Catalog, desktop icons, Console window).
 
 ## Memory
 
@@ -104,7 +122,15 @@ isn't finished until quit's exit operations end) and inst comes back:
 (rqs only prelinks ELF objects; rld relocates them at run time instead).
 The installed IRIX then boots and runs in 16 MB with its 40 MB swap.
 
-## Open: one TLB shutdown
+## The TLB shutdown (found 2026-12-05)
+
+IRIX's kseg2 double-fault path puts a process's page-table page into a
+random TLB entry while wired entry 1 holds the kernel stack, and the
+return to user mode writes the same page into entry 1: two entries alike
+in every bit, which the CPU took for a shutdown. Under X it came within
+seconds (the X server's syscalls touch its DSOs' pages); during installs
+rarely. mips.c now counts identical entries as one (docs/hardware.md).
+The record of the first sighting:
 
 One of six full installs (16 MB, 2026-12-05) stopped at 96% of inst's
 "Installing/removing software": Status had TS (the TLB found two entries

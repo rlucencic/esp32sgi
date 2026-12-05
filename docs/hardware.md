@@ -152,7 +152,12 @@ cache, R3010 FPU on board; sgistuff's page says an R3000A at 30 MHz,
   and COP2/3 with CUz set take no RI [R3051 §5]: ours, no effect (moves
   from them give 0). A TLB shut down by two matches maps nothing (its
   translations "undefined" [R3051 ch. 4]): ours, every mapped access a
-  miss. Stores with the R3000A's Store Partial reset option off: not
+  miss. Two entries alike in every bit match as one (ours,
+  2026-12-05): IRIX 5.3 makes such pairs in normal running (its kseg2
+  double-fault path drops a page-table page into a random entry while
+  wired entry 1 holds the kernel stack; the return to user mode writes the
+  same page into entry 1), thousands a minute under X; IDT's manuals put
+  the danger in "contention", which identical entries can't make. Stores with the R3000A's Store Partial reset option off: not
   documented, not modelled (partial stores merge into a hit [R30xx ch. 5]).
 
 ## Physical address map (IP12)
@@ -567,6 +572,70 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   - hinv lists "Graphics: LG1" only with the graphics console; with console
     `d` the graphics diagnostic still runs. With the keyboard answering
     and a disk, the diagnostics pass and the PROM starts the system.
+- What IRIX 5.3's LG1 software does with the board (2026-12-05) [IRIX: the
+  kernel module /usr/cpu/sysgen/IP12boot/lg1.a (ECOFF objects light.o,
+  light_init.o, light_tp.o, light_dma.o, light_retrace.o) and the X
+  server's /usr/lib/X11/dyDDX/lg1.so, read with llvm-objdump; their REX
+  traffic traced on the emulator]:
+  - REX's revision (lightInitInfo()): CONFIGMODE bits 7:4 nonzero give it
+    (plus one); zero makes the driver tell revisions 0 and 1 apart by a test
+    (command 0x30210021 with AUX1 0x100, then reads) whose bit 16 isn't
+    understood here. The emulator: CONFIGMODE bits 7:4 = 1 (ours).
+  - XSTATE in the X server's fills (rexDrawSolidRects(), command 0x329, no
+    logic op): colour index (7:0), plane mask (23:16), GC's alu (27:24);
+    0x03FF00nn for copy fills, 0x13FF0000 with a host-data fill. With a
+    nonzero logic op in the command (0x30000121: its lines) that one. The
+    PROM writes XSTATE 0x03FF0000 too, and its colour through COLORREDI.
+    RWMASK is 0 under IRIX (written by the kernel's context switch): not a
+    write mask.
+  - AUX2's top three bits choose the destination planes
+    (lightSetDestinationPlanes()): 1 the colour planes, 2 the pop-up planes
+    (rexClearOverlays(): command 0x329 with XSTATE 0x03FF0000), 3 the clip
+    ID planes (cleared once at start).
+  - The kernel's context switch (lightPcxSwitch) reads and restores XSTART,
+    YSTART, XENDF, YENDF, XSAVE, the colours, patterns and RWAUX1 around
+    the X server's work: XSTART/YSTART hold the current position, XSAVE a
+    block's row start (the emulator's reading).
+  - Host pixels through RWAUX1: command bit 21 (0x00200121, 0x302000A9)
+    with a GO write per word, four pixels MSB first; with STOPONX and no
+    LENGTH32 one GO fills to XEND repeating the word (the root window:
+    0x10101010 a row). Reads: opcode 3 (0x30200023), GO reads of RWAUX1,
+    the second giving the pixels (lightInitInfo()).
+  - Command bits 11 and 22 (0x300009A9, 0x304009A9) with GO writes of
+    LSPATTERN a row at a time and LSMODE 0x00070000/0x000F0101: a line
+    stipple pattern and its opaque mode (REX3 has ENLSPATTERN, LSOPAQUE
+    beside ENZPATTERN, ZOPAQUE).
+  - After every register write the X server writes 0 to offset 0x7FC (no
+    register there; ignored here). The kernel's retrace handler waits for
+    CONFIGMODE bits 28:24 to clear.
+  - The VC1 (X's tables, read back from its RAM): DID entry pointer
+    (registers 0x40-0x41) 0x0900, a 16-bit pointer per row (768, to
+    0x0F00); a row's table a 16-bit count and that many (x << 5 | DID)
+    records (VC2's format [VC2 3.4.3] but counted, byte-addressed): the
+    login window's icon area DID 5 from x 198 to 812, DID 4 elsewhere. The
+    XMAP mode table (select 1, 16-bit entries, a second bank at 0x40) maps
+    a DID to the Bt479's palette segment in its low byte's bits 3:2 (DID 4
+    0x0304: segment 1, where X loads its default colormap; DID 5 0x0308:
+    segment 2, a 3-3-2 map for the file manager's icon views; the PROM's
+    0x0300: segment 0). System control: bit 2 video (NetBSD), 3 DIDs (ours),
+    4/5 cursor function/display (NetBSD; X writes 0xCC then 0xFC). The
+    cursor: 32 x 32, entry pointer 0x0700 (registers 0x20-0x21), plane 0
+    the arrow, plane 1 its outline (128 bytes each), x at 0x22-0x23 (11
+    bits), y at 0x24-0x25 (12 bits): the screen's top left at (140, 39)
+    (found from the pointer centred and pushed to the corner: ours).
+  - The Bt479: X writes all four palette segments (command register 0 bits
+    7:4) and never the overlay colours (nor does the PROM or the kernel);
+    segment 3 holds 0x10 | p for the pop-up planes (4Dwm's menus: 0x11
+    grey, 0x13 white; black 0x12) and 0x20 | c for the cursor (red 0x21,
+    white 0x22; rewritten as the cursor changes). The emulator shows the
+    pop-up planes and the cursor through those entries (ours, from that).
+- IRIX's graphics software is machine-dependent in the distribution: files
+  tagged mach(GFXBOARD=LIGHT ...) in eoe1.sw.unix (lg1.a, /usr/gfx/
+  gfxinit), eoe1.sw.gfx_lib, x_eoe.sw.Server (Xsgi, lg1.so), x_eoe.sw.eoe
+  (windowsystem on) [IRIX 5.3 CD's idb files]. An install on a machine
+  without graphics leaves them out; the miniroot's hinv finds "Graphics
+  board: LG1" and reinstalling those subsystems adds them
+  (docs/irix-install.md).
 - GR2 (Express): 1280 x 1024, a GE7 geometry engine and command FIFO
   (GR2_FIFO_*), at 0x1F000000 [NB gio/grtwo.c, grtworeg.h, gio.c]; not
   covered further here.

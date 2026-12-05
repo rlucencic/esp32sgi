@@ -323,10 +323,11 @@ cache lines to the emulated RAM's). Cached code (IRIX) will need ~25 M a
 second: the interpreter's real test comes with it.
 - [x] PROM execution. (all three of MAME's Indigo dumps to their command monitor: 4.0.1 Rev C Jul 9 1992, Rev D Mar 24 1992, Rev C Feb 14 1992)
 - [x] Serial console. (the Z85C30s: esp32emu's z8530; serial port 1 is SCC 1's channel B, 9600 baud from RTxC's 3.6864 MHz; on the Tab5 and in sdlsgi the screen is a terminal on it)
-- [x] Firmware diagnostics. (they run; they report the keyboard missing, and, with diskless=0 and no disks, the SCSI devices: both true of the machine as emulated)
+- [x] Firmware diagnostics. (all pass since 2026-12-05 with a disk: the DUARTs as ESCCs, the keyboard answering, LG1's graphics diagnostic; the PROM then starts the system by itself)
 - [x] Boot selection. (phase 5)
 
-What the PROM prints now, from a new NVRAM (the console on serial port 1):
+What the PROM printed before the keyboard and the ESCCs (2026-12-05, the
+console on serial port 1):
 
     Running power-on diagnostics...
     SCSI device/cable diagnostic               *FAILED*     (no drives;
@@ -338,8 +339,6 @@ What the PROM prints now, from a new NVRAM (the console on serial port 1):
     System Maintenance Menu ... Option?
 
 Left in phase 4:
-- The SGI keyboard and mouse on SCC 0 (phase 6 in the brief; the PROM's
-  Keyboard/Mouse diagnostic fails without them).
 - The DSP56001 (its SRAM is memory; the PROM finds no audio processor).
 - The DP8573A's interrupt output (where INTR goes on the IP12 isn't known).
 
@@ -387,8 +386,8 @@ Left in phase 5:
   vendor "TEAC" IRIX 5.3's smfd takes ours as a 720K/1.44M floppy and
   reads it. Its product string ("FC-1 HF 07") is ours; writing and
   formatting (mkfp) not tried; 720 KB images not tried.
-- The PROM's power-on diagnostics fail without the SGI keyboard, so it
-  waits for a key before the menu (no autoboot): phase 6's keyboard.
+- (Done 2026-12-05: the PROM's diagnostics pass with the keyboard and the
+  ESCCs, and it starts the system by itself.)
 - IRIX's first boots on the host reconfigure the kernel while sgi_host's
   clock starts at the same time each run (SGI_TIME=now avoids it).
 - One install in six ended in a TLB shutdown (two entries for one
@@ -415,8 +414,43 @@ physmem, from Disk 1's /unix symbols, once the running kernel's first
 instructions match that /unix; sdlsgi headless: "24076 KB of 32768 KB").
 
 ### Phase 6 — Graphics and peripherals
-- [ ] Framebuffer.
-- [ ] Keyboard and mouse.
+Under way (2026-12-05, the user's request: "the sun framebuffer, keyboard
+and mouse, then sgi"). The IP12's DUARTs as Z85130 ESCCs (`escc.c`: WR7',
+the transmit FIFO, local loopback over esp32emu's Z8530), the keyboard and
+mouse from IRIX's keyboard(7) and mouse(7) (`sgikbd.c`), LG1 (`lg1.c`:
+REX's registers and drawing engine, the VC1, the Bt479), the glues'
+Graphics row, the keys to what's shown, the mouse and touchpad.
+Checked: chips_test (the ESCC, keyboard, mouse and LG1: 120 checks,
+nineteen planted bugs each caught), machine_test (the PROM's DUART test,
+its graphics diagnostic, its graphics console taking keys), the PROM on
+the host and in sdlsgi: its diagnostics, menu and command monitor drawn
+on LG1 (hinv: Graphics: LG1) and typed on the Indigo's keyboard; IRIX
+5.3's miniroot finds "Graphics board: LG1"; IRIX boots with the keyboard
+attached (the ESCC FIFO's first version lost characters: fixed). The Tab5
+build compiles (not flashed).
+Then IRIX's own graphics (2026-12-05): its graphics subsystems installed
+on a copy of the disk (docs/irix-install.md), IRIX's textport on LG1, xdm's
+login screen, root logged in on the Indigo's keyboard, the Indigo Magic
+desktop (Toolchest, Icon Catalog, desktop icons, a Console window running
+hinv), the mouse moving the red pointer (the VC1's cursor), 4Dwm's menus
+in the pop-up planes: on the host and in sdlsgi (screenshots in the
+session's scratch folder). REX as IRIX's kernel driver and X server use it,
+read from their code (docs/hardware.md). And the TLB shutdown of the
+install's "Open" found: IRIX makes identical duplicate entries.
+- [x] Framebuffer. (LG1: the PROM's console, IRIX's textport, the X server and 4Dwm: docs/hardware.md)
+- [x] Keyboard and mouse. (the keyboard checked by the PROM and IRIX, X's login; the mouse by X's pointer and menus)
+
+Left in phase 6 (graphics):
+- Icon labels in the file manager's icon views show part of a highlight
+  box (some draw not understood); colours of the views' 3-3-2 segment not
+  checked against a real Indigo.
+- Not emulated: REX's screen masks (SMASK0-7: clipping), lines and their
+  slopes (XSTATE's octants, MINORSLOPE), shading (the colour slopes), the
+  PIC's graphics DMA (light_dma.c's Lg1PixelDma), REX revision 0/1's bit 16,
+  the Bt479's window mode, the VC1's video timing (60 Hz assumed), double
+  buffering (lightSchedSwapBuf). Each logs once when software uses it.
+- GL programs and the demos not tried; the Tab5 build compiles, not run on
+  the board (LG1's 2 MB in PSRAM).
 - [ ] Audio.
 - [ ] Graphics acceleration research.
 

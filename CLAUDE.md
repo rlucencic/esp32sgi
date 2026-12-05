@@ -130,6 +130,19 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   rank exceptions of different instructions in the pipe; for one
   instruction its fetch comes first.
 
+- **SGI's own software is the LG1 documentation** (2026-12-05): no REX
+  specification is public, and what NetBSD and MAME knew covered the PROM
+  only; IRIX's X server came up once the kernel's lg1.a and the X server's
+  lg1.so were read (llvm-objdump; a small ECOFF reader for the kernel's
+  objects) and their REX traffic traced (sgi_host's SGI_IO): XSTATE's
+  colour, plane mask and logic op, AUX2's planes, the position registers,
+  the VC1's DIDs and cursor, palette segment 3. Read the code that drives a
+  chip before guessing its registers.
+- **A CPU rule the OS breaks in normal running is the emulator's mistake**
+  (2026-12-05): IRIX writes identical duplicate TLB entries thousands of
+  times a minute; taking them for a TLB shutdown killed X within seconds
+  (and once an install). SGI_TLBLOG's trace showed the path.
+
 ## Working with the user
 
 - Expects changes built, flashed and checked on the board, then a short
