@@ -31,6 +31,7 @@
  *   SGI_STDIN=1        stdin typed into serial port 1 as it comes (a script
  *                      can answer the prompts); the run ends at EOF + 1 s
  *                      of machine time, or at [milliseconds] if given
+ * SIGUSR1 prints the machine's state to stderr (the run goes on).
  *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
  *                      (about twice as fast)
  *
@@ -40,6 +41,7 @@
 #define _FILE_OFFSET_BITS 64
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +70,28 @@ static uint64_t s_count, s_exc_seen;
 #define RING_MAX 4096
 static struct { uint32_t pc, insn; } s_ring[RING_MAX];
 static int s_ring_n = 32;
+
+static volatile sig_atomic_t s_usr1;
+
+static void on_usr1(int sig)
+{
+    (void)sig;
+    s_usr1 = 1;
+}
+
+/* SIGUSR1: where the machine is, without stopping it */
+static void usr1_state(void)
+{
+    const mips_t *c = &s_m.cpu;
+    fprintf(stderr, "[state] %.3f s machine time, %llu instructions, PC %08X Status %08X Cause %08X EPC %08X; "
+            "INT2 local0 %02X/%02X local1 %02X/%02X timers %d%d; WD33C93A ASR %s%s%s wait %d status %02X phase "
+            "%02X; HPC SCSI ctl %08X bc %u; Ethernet pending %d\n",
+            (double)c->clk / s_m.clk_us / 1e6, (unsigned long long)c->insns, (unsigned)c->pc, (unsigned)c->status,
+            (unsigned)c->cause, (unsigned)c->epc, s_m.local0, s_m.local0_mask, s_m.local1, s_m.local1_mask,
+            s_m.timer[0], s_m.timer[1], s_m.scsi.intr ? "INT " : "", s_m.scsi.busy ? "BSY " : "",
+            s_m.scsi.connected ? "connected" : "", s_m.scsi.wait, s_m.scsi.status, s_m.scsi.reg[0x10],
+            (unsigned)s_m.hpc_regs[0x94 >> 2], (unsigned)s_m.hpc_regs[0x88 >> 2], s_m.enet_pending);
+}
 
 static void serial_tx(void *ctx, int line, uint8_t byte)
 {
@@ -348,8 +372,15 @@ int main(int argc, char **argv)
     if (from_stdin && argc <= 2) {
         end = UINT64_MAX;
     }
+    signal(SIGUSR1, on_usr1);
     while (s_m.cpu.clk < end && !s_stopped) {
+        if (s_usr1) {
+            s_usr1 = 0;
+            usr1_state();
+        }
         uint64_t to = end;
+        uint64_t cap = s_m.cpu.clk + 100ull * 1000 * s_m.clk_us;  /* (100 ms slices: SIGUSR1 seen) */
+        to = cap < to ? cap : to;
         if (from_stdin) {                               /* stdin into port 1, as its receiver takes it */
             struct pollfd pfd = { .fd = 0, .events = POLLIN };
             while (!in_eof && inq_tail - inq_head < sizeof(inq) / 2 && poll(&pfd, 1, 0) > 0) {
