@@ -31,6 +31,12 @@ enum { SGI_DRIVE_DISK1, SGI_DRIVE_DISK2, SGI_DRIVE_CD, SGI_DRIVE_FLOPPY_0 };
  * machine's buffers); on the board one aligned to the cache line in DMA
  * capable memory, so the SD card takes whole runs of sectors from it
  */
+/* Where the drives' state lives (sgi_storage_state_bytes() of memory),
+ * before sgi_storage_init(): the board's PSRAM; without it, a static copy
+ * (host builds) or the heap's
+ */
+size_t sgi_storage_state_bytes(void);
+void sgi_storage_place(void *state);
 void sgi_storage_init(uint8_t *bounce, size_t bounce_bytes);
 /* The targets by SCSI ID for ip12_config_t.scsi (NULL where no drive) */
 void sgi_storage_bus(scsi_target_t *bus[8]);

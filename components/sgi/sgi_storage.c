@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,7 +26,30 @@ typedef struct {
     bool space_waiting;
 } slot_t;
 
-static slot_t s_slot[SGI_STORAGE_DRIVES];
+/* The drives' state (~10 KB, touched only by SCSI transfers): on the board
+ * in PSRAM the glue gives (sgi_storage_place()): as static data it took
+ * internal RAM, and with that short the presenter drew through PSRAM and
+ * the machine ran at 3% (2026-12-05); host builds keep a static copy
+ */
+#ifdef ESP_PLATFORM
+static slot_t *s_slot;
+#else
+static slot_t s_slot_mem[SGI_STORAGE_DRIVES];
+static slot_t *s_slot = s_slot_mem;
+#endif
+
+size_t sgi_storage_state_bytes(void)
+{
+    return sizeof(slot_t) * SGI_STORAGE_DRIVES;
+}
+
+void sgi_storage_place(void *state)
+{
+    if (state) {
+        memset(state, 0, sgi_storage_state_bytes());
+        s_slot = state;
+    }
+}
 static irix_kernel_t s_kernel;                          /* Disk 1's /unix */
 static volatile bool s_kernel_stale;                    /* the running kernel isn't it: look again */
 static uint8_t *s_bounce;
@@ -150,6 +174,12 @@ static void attach_empty(int drive)
 
 void sgi_storage_init(uint8_t *bounce, size_t bounce_bytes)
 {
+    if (!s_slot) {                                      /* (not placed: the heap's) */
+        s_slot = calloc(SGI_STORAGE_DRIVES, sizeof(slot_t));
+        if (!s_slot) {
+            return;
+        }
+    }
     s_bounce = bounce;
     s_bounce_bytes = bounce ? bounce_bytes : 0;
     for (int i = 0; i < SGI_STORAGE_DRIVES; i++) {
