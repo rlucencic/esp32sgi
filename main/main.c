@@ -6,7 +6,8 @@
  * components/sgi with its CPU components/mips (platform independent, also
  * built by ../sdlsgi). This file plugs it in: memory, settings, the boot
  * PROM from its flash partition, the NVRAM in NVS, serial port 1 to the log
- * and the console, status.
+ * and the console, the SCSI drives on images in the SD card's sgi/ folder,
+ * status.
  *
  * Where it stands (TODO.md): the PROM runs on serial port 1 (its console
  * when there's no graphics, which isn't emulated yet: LG1 is phase 6). The
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -29,6 +31,7 @@
 #include "ip12.h"
 #include "settings.h"
 #include "sgi.h"
+#include "sgi_storage.h"
 #include "term.h"
 
 static const char *TAG = "main";
@@ -68,9 +71,22 @@ static void reserve_memory(void)
              cache_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING");
 }
 
+/* ---- The SCSI drives (sgi_storage.h): images in the SD card's sgi/
+ * folder, read and written in place through a bounce buffer aligned to the
+ * cache line in DMA-capable internal RAM (the SD card then takes whole runs
+ * of sectors: esp32ami's lesson) ---- */
+
+#define BOUNCE_BYTES    (16 * 1024)
+
 static void storage(bool sd_card)
 {
     (void)sd_card;
+    uint8_t *bounce = heap_caps_aligned_alloc(128, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!bounce) {
+        bounce = heap_caps_aligned_alloc(128, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
+    }
+    sgi_storage_init(bounce, bounce ? BOUNCE_BYTES : 0);
+    ESP_LOGI(TAG, "SCSI image buffer %s", bounce ? "ok" : "MISSING (unaligned I/O)");
 }
 
 /* ---- The boot PROM: its partition (idf.py flash writes roms/ip12prom.bin),
@@ -256,6 +272,7 @@ static bool start(void)
     }
     ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_cache, .sram = s_sram, .nvram = s_nvram,
                           .log = machine_log, .serial_tx = serial_tx, .time_now = host_time };
+    sgi_storage_bus(cfg.scsi);
     if (!ip12_memory_banks(settings.ram_mb, cfg.bank_mb) || cfg.bank_mb[2] || cfg.bank_mb[0] > 8 ||
         cfg.bank_mb[1] > 8) {
         emu_set_message("The Tab5 holds two 8 MB banks: 16 MB.");
@@ -314,6 +331,77 @@ static uint32_t screen_signature(void)
 static void render_line(int y, uint16_t *dst)
 {
     term_render_line(&s_term, y, dst);
+}
+
+/* ---- The SD card's sgi/ folder: images for the four drives (Disk 1 at
+ * SCSI ID 1, Disk 2 at 2, the CD-ROM at 4, the floppy at 3); blank disks
+ * the size of SGI's, blank floppies ---- */
+
+static const char *const extensions[] = { ".img", ".iso", ".raw", ".hd", ".flp", NULL };
+static const char *const drive_names[] = { "Disk 1", "Disk 2", "CD-ROM", "Floppy" };
+static disks_size_t s_sizes[8];
+
+static bool drive_insert(int drive, const char *path)
+{
+    return sgi_storage_insert(drive, path);
+}
+
+static bool drive_accepts(int drive, const char *name)
+{
+    if (sgi_storage_kind(drive) != SGI_DRIVE_FLOPPY) {
+        return true;
+    }
+    char path[300];
+    struct stat st;
+    disks_path(path, sizeof(path), name);
+    return stat(path, &st) == 0 && (st.st_size == 737280 || st.st_size == 1474560);
+}
+
+static bool drive_takes_blank(int drive)
+{
+    return sgi_storage_kind(drive) != SGI_DRIVE_CDROM;
+}
+
+static uint32_t drive_default_size(int drive)
+{
+    return sgi_storage_kind(drive) == SGI_DRIVE_FLOPPY ? 1474560u : (uint32_t)sgi_blank_sizes[0].bytes;
+}
+
+static bool drive_create(const char *path, uint32_t bytes)
+{
+    return sgi_storage_create(path, bytes);
+}
+
+static disks_config_t disks = {
+    .folder = "sgi",
+    .extensions = extensions,
+    .description = "Disk, CD-ROM and floppy images (.IMG, .ISO, .RAW, .HD, .FLP)",
+    .title = "SCSI drives",
+    .button = "Drives",
+    .nvs_namespace = "sgidisks",
+    .drives = SGI_STORAGE_DRIVES,
+    .drive_names = drive_names,
+    .new_prefix = "BLANK",
+    .new_extension = ".img",
+    .sizes = s_sizes,
+    .max_upload = 2047ull * 1024 * 1024,
+    .insert = drive_insert,
+    .eject = sgi_storage_eject,
+    .path = sgi_storage_path,
+    .write_protected = sgi_storage_write_protected,
+    .create = drive_create,
+    .accepts = drive_accepts,
+    .takes_blank = drive_takes_blank,
+    .default_size = drive_default_size,
+};
+
+static void disks_sizes(void)
+{
+    for (int i = 0; i < sgi_blank_size_count && i < 8; i++) {
+        s_sizes[i].bytes = (uint32_t)sgi_blank_sizes[i].bytes;
+        s_sizes[i].label = sgi_blank_sizes[i].label;
+    }
+    disks.size_count = sgi_blank_size_count < 8 ? sgi_blank_size_count : 8;
 }
 
 /* ---- Setup screen choices: Model (the Indigo R3000), Memory ---- */
@@ -401,10 +489,14 @@ static void status(emu_json_t *j, int section)
     }
     const sgi_model_info_t *m = sgi_model_info(settings.model);
     char text[320];
-    snprintf(text, sizeof(text), "%s (%s): %s, %u MB; boot PROM %s <span class=\"dim\">(no graphics, SCSI "
-             "targets, Ethernet or keyboard yet: TODO.md)</span>", m->name, m->board, m->cpu,
+    snprintf(text, sizeof(text), "%s (%s): %s, %u MB; boot PROM %s <span class=\"dim\">(no graphics, network "
+             "or keyboard yet: TODO.md)</span>", m->name, m->board, m->cpu,
              (unsigned)settings.ram_mb, !s_prom_ok ? "none" : s_prom_known ? s_prom_known->banner : "not known");
     emu_json_row(j, "System", text);
+    for (int d = 0; d < SGI_STORAGE_DRIVES; d++) {
+        sgi_storage_status(d, text, sizeof(text));
+        emu_json_row(j, sgi_storage_drive_name(d), text);
+    }
     if (s_running) {
         const mips_t *c = &s_mach->cpu;
         snprintf(text, sizeof(text), "PC %08X, Status %08X; %u.%02u million instructions a second, %llu resets, "
@@ -474,6 +566,7 @@ static const emu_machine_t machine = {
     .choices = choices,
     .choice_count = CHOICES,
     .choice_names = choice_names,
+    .disks = &disks,
     .status = status,
     .console_info = console_info,
     .console_command = console_command,
@@ -483,5 +576,6 @@ static const emu_machine_t machine = {
 
 void app_main(void)
 {
+    disks_sizes();
     emu_run(&machine);
 }

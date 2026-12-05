@@ -13,6 +13,9 @@
  *   SGI_IO=<lo>-<hi>   physical accesses outside memory and the PROM between
  *                      those addresses logged (hex)
  *   SGI_EXC=1          every exception logged (code, EPC, BadVAddr)
+ *   SGI_EXCSTOP=<code>[:<pc>]   stop at the first exception with that code
+ *                      (4 AdEL, 5 AdES, 6 IBE, 7 DBE, 10 RI ...), at that EPC
+ *                      if given (the ring and the state); code 99: any
  *   SGI_NVRAM=<file>   the NVRAM's 256 bytes, read at the start (if there)
  *                      and written at the end (default: a new one each run)
  *   SGI_NVRAM_ERASED=1 a new NVRAM erased (all ones), as a new 93CS56: the
@@ -23,12 +26,20 @@
  *                      blocks, read only) or floppy (removable); the image
  *                      read and written in place (cdrom: read only)
  *   SGI_SCSI_TRACE=1   each CDB and the WD33C93A's interrupts logged
+ *   SGI_DIS=<va>:<n>   n instructions from va (kseg0/kseg1) disassembled at the
+ *                      end (code IRIX loaded)
+ *   SGI_STDIN=1        stdin typed into serial port 1 as it comes (a script
+ *                      can answer the prompts); the run ends at EOF + 1 s
+ *                      of machine time, or at [milliseconds] if given
+ *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
+ *                      (about twice as fast)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
  */
 #define _FILE_OFFSET_BITS 64
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +61,8 @@ static int s_scsi_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static long s_trace_from, s_trace_n;
 static uint32_t s_stop_pc;
 static bool s_stop_set, s_stopped, s_exc;
+static int s_excstop = -1;
+static uint32_t s_excstop_pc;
 static uint64_t s_count, s_exc_seen;
 
 #define RING_MAX 4096
@@ -175,10 +188,20 @@ static void show(uint64_t n, uint32_t pc, uint32_t insn)
 
 static void hook(mips_t *cpu)
 {
-    if (s_exc && cpu->exceptions != s_exc_seen) {
+    if ((s_exc || s_excstop >= 0) && cpu->exceptions != s_exc_seen) {
         s_exc_seen = cpu->exceptions;
-        printf("exception %u: EPC %08X Cause %08X Status %08X BadVAddr %08X\n", cpu->last_exc, (unsigned)cpu->epc,
-               (unsigned)cpu->cause, (unsigned)cpu->status, (unsigned)cpu->badvaddr);
+        if (s_exc) {
+            printf("exception %u: EPC %08X Cause %08X Status %08X BadVAddr %08X\n", cpu->last_exc, (unsigned)cpu->epc,
+                   (unsigned)cpu->cause, (unsigned)cpu->status, (unsigned)cpu->badvaddr);
+        }
+        if (((int)cpu->last_exc == s_excstop || s_excstop == 99) && (!s_excstop_pc || cpu->epc == s_excstop_pc)) {
+            printf("exception %u: EPC %08X Cause %08X Status %08X BadVAddr %08X\n", cpu->last_exc, (unsigned)cpu->epc,
+                   (unsigned)cpu->cause, (unsigned)cpu->status, (unsigned)cpu->badvaddr);
+            s_stopped = true;
+            s_m.stop = true;
+            mips_end_run(cpu);
+            return;
+        }
     }
     uint32_t insn = insn_at(cpu->pc);
     s_ring[s_count % RING_MAX].pc = cpu->pc;
@@ -257,6 +280,11 @@ int main(int argc, char **argv)
         s_stop_set = true;
     }
     s_exc = getenv("SGI_EXC") != NULL;
+    if ((e = getenv("SGI_EXCSTOP"))) {
+        char *colon;
+        s_excstop = (int)strtol(e, &colon, 10);
+        s_excstop_pc = *colon == ':' ? (uint32_t)strtoul(colon + 1, NULL, 16) : 0;
+    }
     parse_type(getenv("SGI_TYPE"));
     const char *nvram_file = getenv("SGI_NVRAM");
     /* a new NVRAM each run unless SGI_NVRAM has one (Ethernet 08:00:69:C0:FF:EE for tests) */
@@ -299,7 +327,12 @@ int main(int argc, char **argv)
     s_cache = calloc(1, ip12_cache_bytes());
     cfg.cache_mem = s_cache;
     ip12_init(&s_m, &cfg);
-    s_m.cpu.hook = hook;
+    s_m.cpu.hook = getenv("SGI_FAST") ? NULL : hook;
+    bool from_stdin = getenv("SGI_STDIN") != NULL;
+    static uint8_t inq[65536];
+    size_t inq_head = 0, inq_tail = 0;
+    bool in_eof = false;
+    uint64_t eof_at = 0;
     s_m.scsi_trace = getenv("SGI_SCSI_TRACE") != NULL;
     if ((e = getenv("SGI_IO"))) {
         char *dash;
@@ -312,8 +345,34 @@ int main(int argc, char **argv)
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     uint64_t end = (uint64_t)(ms * 1000.0 * s_m.clk_us);
+    if (from_stdin && argc <= 2) {
+        end = UINT64_MAX;
+    }
     while (s_m.cpu.clk < end && !s_stopped) {
         uint64_t to = end;
+        if (from_stdin) {                               /* stdin into port 1, as its receiver takes it */
+            struct pollfd pfd = { .fd = 0, .events = POLLIN };
+            while (!in_eof && inq_tail - inq_head < sizeof(inq) / 2 && poll(&pfd, 1, 0) > 0) {
+                uint8_t b[4096];
+                ssize_t n = read(0, b, sizeof(b));
+                if (n <= 0) {
+                    in_eof = true;
+                    eof_at = s_m.cpu.clk + 1000ull * 1000 * s_m.clk_us;
+                    break;
+                }
+                for (ssize_t i = 0; i < n; i++) {
+                    inq[inq_tail++ % sizeof(inq)] = b[i] == '\n' ? '\r' : b[i];
+                }
+            }
+            while (inq_head != inq_tail && ip12_serial_input(&s_m, IP12_PORT1, inq[inq_head % sizeof(inq)])) {
+                inq_head++;
+            }
+            if (in_eof && inq_head == inq_tail && s_m.cpu.clk >= eof_at) {
+                break;
+            }
+            uint64_t slice = s_m.cpu.clk + 10ull * 1000 * s_m.clk_us;     /* 10 ms of machine time */
+            to = slice < to ? slice : to;
+        }
         if (s_type_next < s_type_n) {
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
             if (at <= s_m.cpu.clk) {
@@ -323,13 +382,21 @@ int main(int argc, char **argv)
                 s_type_next++;
                 continue;
             }
-            to = at < end ? at : end;
+            to = at < to ? at : to;
         }
         ip12_run(&s_m, to);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     printf("\n");
     ring();
+    if ((e = getenv("SGI_DIS"))) {
+        char *colon;
+        uint32_t va = (uint32_t)strtoul(e, &colon, 16) & ~3u;
+        int n = *colon == ':' ? atoi(colon + 1) : 32;
+        for (int i = 0; i < n; i++, va += 4) {
+            show(0, va, insn_at(va));
+        }
+    }
     state((double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
     if (nvram_file && (f = fopen(nvram_file, "wb"))) {
         for (int i = 0; i < IP12_NVRAM_WORDS; i++) {
