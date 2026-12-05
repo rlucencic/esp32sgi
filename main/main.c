@@ -44,7 +44,7 @@ static const char *TAG = "main";
 
 static uint8_t *s_bank[2];
 static ip12_t *s_mach;
-static void *s_cache;
+static void *s_icache, *s_dcache;      /* apart: two 64 KB blocks fit where one of 128 doesn't */
 static uint32_t *s_sram;
 static bool s_running;
 static uint32_t s_frame_rem;
@@ -62,30 +62,33 @@ static void reserve_memory(void)
     for (int i = 0; i < 2; i++) {
         s_bank[i] = heap_caps_malloc(8u << 20, MALLOC_CAP_SPIRAM);
     }
-    bool mach_int, cache_int;
+    bool mach_int, ic_int, dc_int;
     s_mach = internal_first(sizeof(*s_mach), &mach_int);
-    s_cache = internal_first(ip12_cache_bytes(), &cache_int);
+    s_icache = internal_first(ip12_icache_bytes(), &ic_int);
+    s_dcache = internal_first(ip12_dcache_bytes(), &dc_int);
     s_sram = heap_caps_malloc(IP12_SRAM_WORDS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the caches (%u KB) in %s, DSP SRAM %s",
+    ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the I- and D-cache (%u + %u KB) in %s and %s, "
+             "DSP SRAM %s; internal RAM left %u KB",
              s_bank[0] ? "ok" : "MISSING", s_bank[1] ? "ok" : "MISSING", (unsigned)(sizeof(*s_mach) >> 10),
-             mach_int ? "internal RAM" : "PSRAM", (unsigned)(ip12_cache_bytes() >> 10),
-             cache_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING");
+             mach_int ? "internal RAM" : "PSRAM", (unsigned)(ip12_icache_bytes() >> 10),
+             (unsigned)(ip12_dcache_bytes() >> 10), ic_int ? "internal RAM" : "PSRAM",
+             dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
 }
 
 /* ---- The SCSI drives (sgi_storage.h): images in the SD card's sgi/
- * folder, read and written in place through a bounce buffer aligned to the
- * cache line in DMA-capable internal RAM (the SD card then takes whole runs
- * of sectors: esp32ami's lesson) ---- */
+ * folder, read and written in place through a bounce buffer in PSRAM
+ * aligned to the L2 cache line, as esp32emu's own SD transfers (the SD card
+ * then takes whole runs of sectors: esp32ami's lesson; internal RAM is the
+ * runtime's, above) ---- */
 
 #define BOUNCE_BYTES    (16 * 1024)
 
 static void storage(bool sd_card)
 {
     (void)sd_card;
-    uint8_t *bounce = heap_caps_aligned_alloc(128, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!bounce) {
-        bounce = heap_caps_aligned_alloc(128, BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
-    }
+    sgi_storage_place(heap_caps_malloc(sgi_storage_state_bytes(), MALLOC_CAP_SPIRAM));
+    uint8_t *bounce = heap_caps_aligned_alloc(128, BOUNCE_BYTES, MALLOC_CAP_SPIRAM);
     sgi_storage_init(bounce, bounce ? BOUNCE_BYTES : 0);
     ESP_LOGI(TAG, "SCSI image buffer %s", bounce ? "ok" : "MISSING (unaligned I/O)");
 }
@@ -262,7 +265,7 @@ static void machine_log(void *ctx, const char *text)
 static bool start(void)
 {
     const sgi_model_info_t *m = sgi_model_info(settings.model);
-    if (!s_mach || !s_cache || !s_sram || !s_bank[0] || !s_bank[1]) {
+    if (!s_mach || !s_icache || !s_dcache || !s_sram || !s_bank[0] || !s_bank[1]) {
         emu_set_message("Not enough memory for the workstation: see the log.");
         return false;
     }
@@ -271,7 +274,7 @@ static bool start(void)
         emu_set_message("No IRIS Indigo boot PROM in the prom_ip12 partition: roms/README.md.");
         return false;
     }
-    ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_cache, .sram = s_sram, .nvram = s_nvram,
+    ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_icache, .dcache_mem = s_dcache, .sram = s_sram, .nvram = s_nvram,
                           .log = machine_log, .serial_tx = serial_tx, .time_now = host_time };
     sgi_storage_bus(cfg.scsi);
     if (!ip12_memory_banks(settings.ram_mb, cfg.bank_mb) || cfg.bank_mb[2] || cfg.bank_mb[0] > 8 ||

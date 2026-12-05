@@ -83,6 +83,21 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 ## Lessons
 
+- **Internal RAM is the runtime's too, and its DMA-capable part above
+  all** (2026-12-05, the Tab5): with the CPU's 128 KB of caches, the SCSI
+  code and a 16 KB disk buffer there, the emulation task couldn't be made
+  at Start (3 KB left: "running", no frames, the setup corner dead), and
+  then the presenter found no 20 KB strip of DMA-capable RAM and drew
+  through PSRAM, its traffic slowing the machine from 70% to 3%. Now: the
+  runtime takes its strip at power-on, the drives' state and buffer live
+  in PSRAM, the SCSI chip and esp32emu's scsi aren't `noflash`, the I- and
+  D-cache are two blocks. Watch the boot log's "internal RAM left" and
+  "presenter: N strips" (a warning if none).
+- **Work on the console's or the web server's task needs small stacks**:
+  a disk's insert runs there (4 and 6 KB), and /unix's lookup with ~3 KB
+  of block buffers under the SD card's FAT code overflowed the console's
+  ("Stack protection fault") and hung the web server: buffers on the heap.
+
 - **On the Tab5 the hot code must not run from PSRAM**: the app runs from
   PSRAM through the caches (`CONFIG_SPIRAM_XIP_FROM_PSRAM`), and the
   emulated RAM in PSRAM streams through the same L2: esp32sun's SPARC ran

@@ -101,6 +101,16 @@ uint32_t mips_cache_bytes(const mips_model_t *model)
     return (cache_words(model->icache_kb) + cache_words(model->dcache_kb)) * 8;
 }
 
+uint32_t mips_icache_bytes(const mips_model_t *model)
+{
+    return cache_words(model->icache_kb) * 8;
+}
+
+uint32_t mips_dcache_bytes(const mips_model_t *model)
+{
+    return cache_words(model->dcache_kb) * 8;
+}
+
 static void setup_cache(mips_cache_t *c, uint32_t words, uint32_t block, uint32_t **mem)
 {
     if (!words) {
@@ -121,15 +131,21 @@ static void setup_cache(mips_cache_t *c, uint32_t words, uint32_t block, uint32_
 
 void mips_init(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *cache_mem)
 {
+    mips_init_split(m, model, bus, cache_mem, cache_mem ? (uint8_t *)cache_mem + mips_icache_bytes(model) : NULL);
+}
+
+void mips_init_split(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *icache_mem,
+                     void *dcache_mem)
+{
     memset(m, 0, sizeof(*m));
     m->model = *model;
     if (!m->model.fpu) {
         m->model.fcr0 = 0;
     }
     m->bus = *bus;
-    uint32_t *mem = cache_mem;
-    setup_cache(&m->ic, cache_words(model->icache_kb), block_words(model->iblock), &mem);
-    setup_cache(&m->dc, cache_words(model->dcache_kb), block_words(model->dblock), &mem);
+    uint32_t *imem = icache_mem, *dmem = dcache_mem;
+    setup_cache(&m->ic, cache_words(model->icache_kb), block_words(model->iblock), &imem);
+    setup_cache(&m->dc, cache_words(model->dcache_kb), block_words(model->dblock), &dmem);
     /* The TLB's power-on state is random ([R30xx] ch. 7); entries that
        match nothing (VPNs in kseg0, never translated) stand for one without
        duplicates */

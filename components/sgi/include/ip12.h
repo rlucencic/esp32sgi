@@ -59,6 +59,8 @@ typedef struct {
     uint8_t *bank_ram[IP12_BANKS];  /* their memory (bank_mb MB each, big-endian) */
     const uint8_t *prom;            /* the boot PROM, 256 KB, big-endian (sgi_prom_normalize()) */
     void *cache_mem;                /* the CPU's caches: ip12_cache_bytes() of them, 4-aligned */
+    void *dcache_mem;               /* or apart: cache_mem the I-cache's ip12_icache_bytes(), this the
+                                       D-cache's ip12_dcache_bytes() (NULL: both in cache_mem) */
     uint32_t *sram;                 /* the DSP's SRAM: IP12_SRAM_WORDS words (24 bits used) */
     uint16_t *nvram;                /* the NVRAM's 128 words (the host keeps them: ip12_nvram_new()) */
     /* The SCSI bus's targets by ID (the host attaches drives and media to
@@ -136,6 +138,8 @@ typedef struct ip12 {
 
 /* The bytes the CPU's caches take */
 uint32_t ip12_cache_bytes(void);
+uint32_t ip12_icache_bytes(void);
+uint32_t ip12_dcache_bytes(void);
 /* A new NVRAM: the PROM's own defaults (what it writes when it finds the
  * checksum wrong), but the console on serial port 1 (no graphics yet), an
  * Ethernet address (SGI's are 08:00:69:xx:xx:xx), the checksum; the words

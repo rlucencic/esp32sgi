@@ -363,8 +363,18 @@ the miniroot, inst installs the default selections, and IRIX 5.3 boots
 from the disk to its login prompt in 16 MB: uname, hinv, df, a floppy
 image read through smfd, a clean shutdown (docs/irix-install.md,
 tools/irix_install.py; the image in ~/Development/sgi-dl/2026-12-05/
-installed/, not in git). Built for the Tab5, not flashed (the main
-session has the board).
+installed/, not in git). **On the Tab5** (2026-12-05): the image uploaded
+to the SD card's `sgi/` (1.05 GB in 13 min over WiFi), in Disk 1; the
+PROM's SCSI diagnostic passes, Start System, IRIX 5.3 to `IRIS login:`
+~10 min later, root's login, `uname -a` (IRIX IRIS 5.3 11091810 IP12
+mips), `df -k` (960914 KB, 708631 available), the web page's free space
+(as df) and "IRIX: 8644 KB of 16384 KB free", `halt`: "Okay to power off".
+At 5-7% of real time with the CPU's caches in PSRAM; the I- and D-cache
+apart since (two 64 KB blocks find internal RAM where one of 128 KB
+doesn't): its speed under IRIX being measured. Three board faults found
+on the way (CLAUDE.md's lessons): the insert's /unix lookup overflowing
+the console's stack, the emulation task never made (internal RAM gone),
+the presenter drawing through PSRAM (the machine at 3%).
 - [x] SCSI controller.
 - [x] Disk images.
 - [x] CD-ROM images.

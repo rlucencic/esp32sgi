@@ -174,6 +174,14 @@ uint32_t mips_cache_bytes(const mips_model_t *model);
  * of them (NULL if that is 0)
  */
 void mips_init(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *cache_mem);
+/* The same with each cache's memory apart (mips_icache_bytes() and
+ * mips_dcache_bytes()): two blocks find room where one twice their size
+ * doesn't (the Tab5's internal RAM)
+ */
+uint32_t mips_icache_bytes(const mips_model_t *model);
+uint32_t mips_dcache_bytes(const mips_model_t *model);
+void mips_init_split(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *icache_mem,
+                     void *dcache_mem);
 /* The reset exception: PC 0xBFC00000, EPC the PC it interrupted, kernel
  * mode, interrupts off, BEV, SwC 0, TS 0, Random 63; the rest kept
  */

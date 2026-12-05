@@ -1073,6 +1073,16 @@ uint32_t ip12_cache_bytes(void)
     return mips_cache_bytes(&s_cpu);
 }
 
+uint32_t ip12_icache_bytes(void)
+{
+    return mips_icache_bytes(&s_cpu);
+}
+
+uint32_t ip12_dcache_bytes(void)
+{
+    return mips_dcache_bytes(&s_cpu);
+}
+
 uint8_t ip12_nvram_checksum(const uint16_t nvram[IP12_NVRAM_WORDS])
 {
     uint8_t c = 0xA5;
@@ -1138,7 +1148,11 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
     m->info = sgi_model_info(SGI_INDIGO_R3000);
     m->clk_us = m->info->cpu_hz / 1000000;
     const mips_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
-    mips_init(&m->cpu, &s_cpu, &bus, cfg->cache_mem);
+    if (cfg->dcache_mem) {
+        mips_init_split(&m->cpu, &s_cpu, &bus, cfg->cache_mem, cfg->dcache_mem);
+    } else {
+        mips_init(&m->cpu, &s_cpu, &bus, cfg->cache_mem);
+    }
     /* the 8254: counter 2 from a 1 MHz clock, its OUT clocking counters 0 and 1 */
     const pit8254_clock_t clocks[3] = {
         { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = m->clk_us },
