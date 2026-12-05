@@ -79,33 +79,55 @@ cache, R3010 FPU on board; sgistuff's page says an R3000A at 30 MHz,
   [LX arch/mips/include/asm/cpu.h]); FPU FCR0 Imp 3 = R3010 (0 = no FPU)
   [R30xx ch. 8; NB mips/include/cpuregs.h], so 0x0340 is likely.
 - MIPS I: 32 32-bit registers, HI/LO, a branch delay slot, a load delay
-  slot (the next instruction does not see the loaded value), no
-  LL/SC/64-bit [R30xx ch. 1-2].
-- CP0 registers [R3051 table 5.2]: 0 Index, 1 Random, 2 EntryLo, 4 Context,
-  8 BadVAddr, 10 EntryHi, 12 Status, 13 Cause, 14 EPC, 15 PRId; the rest
-  reserved.
-- TLB [R3051 ch. 4]: 64 fully associative entries, 4 KB pages; EntryHi
+  slot (the next instruction does not see the loaded value; `mfc0`, `mfc1`
+  and `cfc1` have the same one-instruction delay, while `lwl`/`lwr` bypass
+  an immediately preceding load to the same `rt` [R30xx ch. 13, App. A]; a
+  completed load or `mfc0` still writes back if the instruction in its
+  delay slot faults, as in [R30xx §6]'s fast UTLB refill handler), no
+  LL/SC/64-bit [R30xx ch. 1-2]. `bltzal`/`bgezal` write `$31 = PC + 8`
+  whether taken or not [R30xx App. A]; `jr`/`jalr` to an unaligned target
+  run the delay slot and fault `AdEL` on the target fetch [R30xx App. A JR;
+  R4K App. A JALR]; `RI` is raised only on undefined major opcodes and
+  `SPECIAL` minor opcodes [R3051 table 2.10, §5].
+- CP0 registers [R3051 table 5.2]: 0 Index, 1 Random (read-only, resets to
+  63, decrements each clock through 63..8), 2 EntryLo (7:0 read 0, ignored
+  on write [R30xx §6]), 4 Context (31:21 PTEBase R/W, 20:2 BadVPN R, 1:0
+  0), 8 BadVAddr (R), 10 EntryHi (5:0 0), 12 Status, 13 Cause, 14 EPC, 15
+  PRId; the rest reserved.
+- TLB [R3051 ch. 4, §5]: 64 fully associative entries, 4 KB pages; EntryHi
   31:12 VPN, 11:6 PID; EntryLo 31:12 PFN, 11 N (uncached), 10 D (writable),
   9 V, 8 G; Random (13:8) picks among entries 8-63, never 0-7 (for wired
   entries); Index bit 31 P (probe failed), 13:8 index; Context 31:21 PTEBase,
   20:2 BadVPN. kuseg 0-2 GB and kseg2 mapped, kseg0 0x80000000 cached and
-  kseg1 0xA0000000 uncached both onto physical 0-512 MB.
-- Status [R3051 fig. 5.4]: 31:28 CU3-0, 25 RE, 22 BEV, 21 TS, 20 PE, 19 CM,
-  18 PZ, 17 SwC, 16 IsC, 15:8 IM, 5:0 KUo IEo KUp IEp KUc IEc (an exception
-  pushes the KU/IE pair stack, RFE pops it). Reset: KUc, IEc, SwC 0, BEV 1;
-  TS 0 on TLB parts; the rest undefined (IsC too: boot code must clear it)
-  [R3051 §5; R30xx ch. 3].
-- Cause: 31 BD, 29:28 CE, 15:10 IP (the six hardware lines), 9:8 software
+  kseg1 0xA0000000 uncached both onto physical 0-512 MB. `AdEL`/`AdES`
+  outranks TLB faults and sets only `BadVAddr` (`EntryHi` and `Context`
+  untouched) [R3051 table 5.6, §5]; a kuseg miss with no matching entry
+  uses the UTLB miss vector, whereas a matching entry with `V = 0` uses the
+  general vector [R3051 §5]. Multiple TLB matches set `Status.TS` (cleared
+  only by reset) [R3051 §4].
+- Status [R3051 fig. 5.4]: 31:28 CU3-0, 25 RE, 22 BEV, 21 TS (R), 20 PE
+  (write 1 clears [R30xx ch. 5, 7]), 19 CM (R: 1 = miss while isolated, 0 =
+  hit [R3051 §5; R30xx ch. 5]), 18 PZ, 17 SwC, 16 IsC, 15:8 IM, 5:0 KUo
+  IEo KUp IEp KUc IEc (KU = 0 kernel, 1 user [R3051 §5]; an exception
+  pushes the KU/IE pair stack and clears KUc/IEc, RFE pops it). Reset: KUc,
+  IEc, SwC 0, BEV 1; TS 0 on TLB parts; the rest undefined (IsC too: boot
+  code must clear it) [R3051 §5; R30xx ch. 3, 7].
+- Cause: 31 BD (set whenever the faulting or interrupted instruction is in
+  a branch/jump delay slot, taken or not, with `EPC` at the branch [R3051
+  §5]), 29:28 CE, 15:10 IP (the six hardware lines), 9:8 software
   (writable), 6:2 ExcCode: 0 Int, 1 Mod, 2 TLBL, 3 TLBS, 4 AdEL, 5 AdES, 6
   IBE, 7 DBE, 8 Sys, 9 Bp, 10 RI, 11 CpU, 12 Ov [R3051 table 5.3].
 - Vectors [R3051 tables 5.4-5.5]: reset 0xBFC00000; BEV 0: UTLB miss
   0x80000000, general 0x80000080; BEV 1: 0xBFC00100 and 0xBFC00180.
 - Caches: direct mapped, write-through (writes go through a write buffer:
-  `wbflush` reads an uncached location) [R30xx ch. 5]; IsC 1: loads and
-  stores touch only the D-cache, a partial-word store invalidates the line;
-  SwC 1 swaps I- and D-cache so software can invalidate I-cache lines;
-  sizes are found by probing (CM shows a miss while isolated) [R30xx ch. 3,
-  5]. Indigo 32 KB each [SGI12; MAME].
+  `wbflush` reads an uncached location, or `bc0f` polls `CpCond0` [R30xx
+  ch. 5, 9]); discrete R3000A external SRAM caches have a 1-word tag/valid
+  per word (up to 64K entries = 256 KB [R3000A p. 8], unlike the R3051's
+  4-word I-cache lines); IsC 1: loads and stores touch only the D-cache, a
+  partial-word store invalidates the entry; SwC 1 swaps I- and D-cache so
+  software can write and invalidate I-cache entries; sizes and tags are
+  found by probing (`Status.CM` = 1 on a tag/valid miss while isolated, 0
+  on a hit) [R30xx ch. 5; R3051 ch. 3, 5]. Indigo 32 KB each [SGI12; MAME].
 - Reset-time mode bits (sampled from the interrupt pins: block refill sizes,
   instruction streaming, store partial, bus drive, ...) [R3000A table 3]:
   on the IP12 the PIC's MODE register shows them (below).
@@ -1065,6 +1087,17 @@ IP12:
 - R3000A PRId: [R3051] 0x0230 (Imp 2) and Linux Imp 0x02, Indigo `hinv`
   "Revision 3.0"; [R30xx] gives the R3000A Imp 3 (Linux: Imp 3 = R6000).
   Taken: 0x0230.
+- [R30xx] errata (checked 2026-12-05 against [R3051] and [R4K]): ch. 3 p.
+  3-6 inverts `Status.KUc` ("1 for kernel, 0 for user"; ch. 7 p. 7-1 and
+  [R3051 §5] have the real 0 = kernel, 1 = user) and `Status.CM` ("set if
+  the cache contained data"; ch. 5 `_size_cache`/probing and [R3051 §5]
+  have 1 = miss, 0 = hit); App. A `JALR` p. A-30 prose says an unaligned
+  target faults before the delay slot, contradicting its own pseudocode,
+  `JR` p. A-31 and [R4K App. A p. A-79] (it faults on target fetch after
+  the delay slot); App. A's summary table (pp. A-80-82) mislabels `SLTI`/
+  `SLTIU` (ops 10, 11) as `subi`/`subiu`, prints `COP0`/`COP1` in octal
+  (24, 25 for 16, 17) and swaps `LWC1` (49) with `SWC1` (57) — use [R3051
+  table 2.10] and the individual instruction pages instead.
 - PIC SYSID: FPU bit "exists" (NetBSD) vs "1 = absent" (MAME); VME RMW bit
   4 (NetBSD) vs 5 (MAME).
 - SCSI chip on the Indigo: WD33C93A (MAME) vs 33C93B (sgistuff); its clock

@@ -42,9 +42,13 @@ Phase 1 is done:
 - the boot PROM found and put in big-endian order (MAME's dumps have
   their 16-bit words swapped), and named by MAME's dumps' CRC-32s.
 
-There is no CPU yet. No PROM dump is on this machine: it is SGI's
-copyright. Ask the user before downloading one; `hardware.md` says where
-dumps and IRIX media are.
+There is no CPU yet (`components/mips` not started). On 2026-12-05 the R3000/
+R3010 manuals (`[R30xx]`, `[R3051]`, `[R3000A]`, `[R4K]`) were checked and
+the `[R30xx]` errata and R3000A cache/delay-slot/TLB details recorded in
+`docs/hardware.md`, and the Unicorn test oracle venv (`~/.venvs/unicorn`,
+Unicorn 2.1.4) was set up on the Linux PC. No PROM dump is on this machine:
+it is SGI's copyright. Ask the user before downloading one; `hardware.md`
+says where dumps and IRIX media are.
 
 ## Phase 2: the MIPS CPU (`components/mips`)
 
@@ -89,7 +93,8 @@ dumps and IRIX media are.
     CP0 get their own assembled programs;
   - plant a few bugs to check the tests catch them (esp32sun did).
 
-  A Unicorn venv: `python3 -m venv ~/.venvs/unicorn && ~/.venvs/unicorn/bin/pip install unicorn`.
+  A Unicorn venv is already installed on the Linux PC at `~/.venvs/unicorn`
+  (Unicorn 2.1.4; if missing elsewhere: `python3 -m venv ~/.venvs/unicorn && ~/.venvs/unicorn/bin/pip install unicorn`).
 - **Speed matters later:** a 33 MHz R3000 runs about 25 million
   instructions a second at best. esp32sun's SPARC interpreter manages 8-9%
   of a 20 MHz machine on the P4, so the Indigo will need a translating
