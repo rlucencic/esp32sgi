@@ -49,9 +49,21 @@ static uint32_t *s_sram;
 static bool s_running;
 static uint32_t s_frame_rem;
 
+/* Internal RAM the runtime takes after power-on on the Tab5 (WiFi,
+ * Bluetooth, the display, its tasks, the presenter's strips): ~166 KB
+ * measured (249 KB free at power-on, 83 KB at Start). With both caches
+ * (128 KB) internal it ran out: the machine at 3% (2026-12-05). So a block
+ * goes into internal RAM only if this much stays free: the I-cache does,
+ * the D-cache then doesn't
+ */
+#define RUNTIME_INTERNAL    (180 * 1024)
+
 static void *internal_first(size_t bytes, bool *internal)
 {
-    void *p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void *p = NULL;
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= bytes + RUNTIME_INTERNAL) {
+        p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     *internal = p != NULL;
     return p ? p : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
 }
