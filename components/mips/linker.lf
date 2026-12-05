@@ -1,0 +1,7 @@
+# The interpreter in internal RAM: on the Tab5 code runs from PSRAM through
+# the caches, and the emulated RAM (PSRAM too) streaming through them throws
+# it out (esp32sun's SPARC ran at 2% instead of 18-20% that way, 2026-12-05)
+[mapping:mips]
+archive: libmips.a
+entries:
+    mips (noflash)
