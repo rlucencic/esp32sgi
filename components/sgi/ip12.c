@@ -163,11 +163,22 @@ static void update_irq(ip12_t *m)
 
 /* ---- Time and events: the SCCs' characters, the timers' edges ---- */
 
+static inline uint64_t now_us(const ip12_t *m)
+{
+    return m->cpu.clk / m->clk_us;
+}
+
+static void scc_after(ip12_t *m);
+
 static void plan_events(ip12_t *m)
 {
     uint64_t t = wd33c93_next_event(&m->scsi);
+    uint64_t k = sgikbd_next_event(&m->kbd);            /* (auto-repeat) */
+    if (k != UINT64_MAX && k * m->clk_us < t) {
+        t = k * m->clk_us;
+    }
     for (int i = 0; i < 2; i++) {
-        uint64_t s = z8530_next_event(&m->scc[i]);
+        uint64_t s = escc_next_event(&m->scc[i]);
         t = s < t ? s : t;
         if (!m->timer[i]) {                             /* (a latched timer: its edges change nothing) */
             uint64_t r = pit8254_next_rise(&m->pit, i, m->cpu.clk);
@@ -200,10 +211,12 @@ static void events(ip12_t *m)
         wd33c93_sync(&m->scsi, m->cpu.clk);
     }
     for (int i = 0; i < 2; i++) {
-        if (z8530_next_event(&m->scc[i]) <= m->cpu.clk) {
-            z8530_sync(&m->scc[i], m->cpu.clk);
+        if (escc_next_event(&m->scc[i]) <= m->cpu.clk) {
+            escc_sync(&m->scc[i], m->cpu.clk);
         }
     }
+    sgikbd_sync(&m->kbd, now_us(m));
+    scc_after(m);
     if (timers(m)) {
         update_irq(m);
     }
@@ -428,11 +441,15 @@ static void int2_write(ip12_t *m, int reg, uint32_t pa, uint8_t v)
 }
 
 /* ---- The SCCs (0x1FB80D00, 0x1FB80D10): +3 channel B's control, +7 its
- * data, +0xB A's control, +0xF A's data ---- */
+ * data, +0xB A's control, +0xF A's data. Z85130 ESCCs (escc.h): the PROM's
+ * DUART test (its "Keyboard/Mouse diagnostic", 0xBFC05020) checks for one
+ * through WR7' and runs the mouse's channel in local loopback; IRIX's
+ * sduart driver fills the transmit FIFO when it finds one. The keyboard on
+ * SCC 0's channel A, the mouse on B (sgikbd.h) ---- */
 
 static void scc_irq(ip12_t *m)
 {
-    bool on = m->scc[0].irq || m->scc[1].irq;
+    bool on = m->scc[0].z.irq || m->scc[1].z.irq;
     m->local0 = (uint8_t)((m->local0 & ~0x20) | (on ? 0x20 : 0));   /* local 0 bit 5: both DUARTs */
     update_irq(m);
 }
@@ -451,19 +468,47 @@ static void scsi_irq(void *ctx, bool on)
     update_irq(m);
 }
 
+/* A character out on a line, its last bit sent (from inside the chip: the
+ * keyboard takes it, nothing calls back into the SCC here)
+ */
+static void scc_tx(ip12_t *m, int line, uint8_t byte)
+{
+    if (line == IP12_KEYBOARD) {
+        sgikbd_control(&m->kbd, byte, now_us(m));      /* (the mouse's line carries nothing back) */
+    }
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, line, byte);
+    }
+}
+
 static void scc0_tx(void *ctx, int channel, uint8_t byte)
 {
-    ip12_t *m = ctx;
-    if (m->cfg.serial_tx) {
-        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_A ? IP12_KEYBOARD : IP12_MOUSE, byte);
-    }
+    scc_tx(ctx, channel == Z8530_A ? IP12_KEYBOARD : IP12_MOUSE, byte);
 }
 
 static void scc1_tx(void *ctx, int channel, uint8_t byte)
 {
-    ip12_t *m = ctx;
-    if (m->cfg.serial_tx) {
-        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_B ? IP12_PORT1 : IP12_PORT2, byte);
+    scc_tx(ctx, channel == Z8530_B ? IP12_PORT1 : IP12_PORT2, byte);
+}
+
+/* The keyboard's bytes and the mouse's next block onto their lines. A
+ * receiver that isn't listening loses what the keyboard sends (as on the
+ * line); the mouse holds its motion until its line is free and listened to
+ */
+static void scc_after(ip12_t *m)
+{
+    escc_t *e = &m->scc[0];
+    uint8_t b;
+    while (sgikbd_pop(&m->kbd, &b)) {
+        if (escc_listening(e, Z8530_A)) {
+            escc_receive(e, Z8530_A, b, m->cpu.clk);
+        }
+    }
+    uint8_t block[5];
+    if (escc_listening(e, Z8530_B) && escc_rx_idle(e, Z8530_B) && sgims_block(&m->mouse, block)) {
+        for (int i = 0; i < 5; i++) {
+            escc_receive(e, Z8530_B, block[i], m->cpu.clk);
+        }
     }
 }
 
@@ -477,7 +522,7 @@ bool ip12_serial_input(ip12_t *m, int line, uint8_t byte)
 {
     int scc, ch;
     line_of(line, &scc, &ch);
-    bool ok = z8530_receive(&m->scc[scc], ch, byte, m->cpu.clk);
+    bool ok = escc_receive(&m->scc[scc], ch, byte, m->cpu.clk);
     plan_events(m);
     return ok;
 }
@@ -486,7 +531,21 @@ void ip12_serial_break(ip12_t *m, int line, bool on)
 {
     int scc, ch;
     line_of(line, &scc, &ch);
-    z8530_set_lines(&m->scc[scc], ch, true, true, on, m->cpu.clk);
+    escc_set_lines(&m->scc[scc], ch, true, true, on, m->cpu.clk);
+    plan_events(m);
+}
+
+void ip12_key(ip12_t *m, int code, bool down)
+{
+    sgikbd_key(&m->kbd, code, down, now_us(m));
+    scc_after(m);
+    plan_events(m);
+}
+
+void ip12_mouse(ip12_t *m, int dx, int dy, uint8_t buttons)
+{
+    sgims_move(&m->mouse, dx, dy, buttons);
+    scc_after(m);
     plan_events(m);
 }
 
@@ -817,8 +876,8 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
         return absent;
     }
     if (off >= 0xD00 && off < 0xD20) {
-        z8530_t *s = &m->scc[(off >> 4) & 1];
-        uint8_t b = z8530_read(s, (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, m->cpu.clk);
+        uint8_t b = escc_read(&m->scc[(off >> 4) & 1], (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, m->cpu.clk);
+        scc_after(m);
         soon(m);
         *v = byte_lanes(b, size);
         return 0;
@@ -906,7 +965,8 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         return;
     }
     if (off >= 0xD00 && off < 0xD20) {
-        z8530_write(&m->scc[(off >> 4) & 1], (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, (uint8_t)v, m->cpu.clk);
+        escc_write(&m->scc[(off >> 4) & 1], (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, (uint8_t)v, m->cpu.clk);
+        scc_after(m);
         soon(m);
         return;
     }
@@ -1162,9 +1222,11 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
        an exact time constant from it) */
     z8530_config_t scc = { .pclk = 10000000, .rtxc = 3686400, .time_hz = m->info->cpu_hz, .ctx = m,
                            .tx = scc0_tx, .irq = scc0_irq };
-    z8530_init(&m->scc[0], &scc);
+    escc_init(&m->scc[0], &scc);
     scc.tx = scc1_tx;
-    z8530_init(&m->scc[1], &scc);
+    escc_init(&m->scc[1], &scc);
+    sgikbd_init(&m->kbd, 0);                            /* (DIP switch 0: the US layout, ours) */
+    sgims_init(&m->mouse);
     wd33c93_config_t scsi = { .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = scsi_irq,
                               .dma = scsi_dma, .trace_cdb = scsi_trace_cdb, .trace_int = scsi_trace_int };
     memcpy(scsi.bus, cfg->scsi, sizeof(scsi.bus));
@@ -1204,8 +1266,8 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     m->enet_pending = false;
     m->enet_tx_status = m->enet_rx_status = 0;
     m->enet_frame = 0;
-    z8530_reset(&m->scc[0], m->cpu.clk);
-    z8530_reset(&m->scc[1], m->cpu.clk);
+    escc_reset(&m->scc[0], m->cpu.clk);
+    escc_reset(&m->scc[1], m->cpu.clk);
     m->local0 = m->local1 = 0;
     memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
     memset(m->mdac, 0, sizeof(m->mdac));

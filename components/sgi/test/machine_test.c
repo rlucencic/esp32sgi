@@ -205,7 +205,8 @@ static void real_prom(const char *path)
     check(strstr(s_out, "IP12 33 MHz, with FPU") != NULL, "hinv: the CPU board (the 8254's clock, the FPU)");
     check(strstr(s_out, "SCSI device/cable diagnostic") == NULL, "the SCSI diagnostic passes with a disk");
     check(strstr(s_out, "SCSI Disk: dksc(0,1)") != NULL, "hinv: the disk at ID 1");
-    printf("prom   %d checks, %d failed\n", 7, s_failed - before);
+    check(strstr(s_out, "Keyboard/Mouse diagnostic") == NULL, "the DUART test passes (the ESCCs, the mouse channel's loopback)");
+    printf("prom   %d checks, %d failed\n", 8, s_failed - before);
     if (s_failed != before) {
         printf("--- its output:\n%s\n---\n", s_out);
     }

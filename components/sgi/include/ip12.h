@@ -6,8 +6,7 @@
  * banks, the CPU control, mode and system ID registers, the parity and bus
  * error registers), the board revision register, INT2 and its 8254
  * (pit8254.h), HPC1.5's registers as far as the PROM uses them, its PBUS's
- * Z85C30s (esp32emu's z8530.h: the serial ports, the keyboard and mouse
- * lines), the DP8573A clock (dp8573.h) and the 93CS56 NVRAM (eeprom93cs56.h)
+ * Z85130 ESCCs (escc.h: the serial ports, the keyboard and mouse lines), the DP8573A clock (dp8573.h) and the 93CS56 NVRAM (eeprom93cs56.h)
  * on HPC1.5's serial EEPROM lines, the boot PROM at 0x1FC00000, From
  * docs/hardware.md's IP12 part (NetBSD's sgimips as documentation, the
  * chips' data sheets); every decision the sources leave open is written
@@ -22,6 +21,9 @@
  *
  * The Seeq 8003 Ethernet chip (seeq8003.h) with HPC1.5's Ethernet channels,
  * on a segment with no other station (frames leave, none come in).
+ *
+ * The Z85130 ESCCs (escc.h: esp32emu's Z8530 and what the ESCC adds); the
+ * keyboard and the mouse (sgikbd.h) on the first one's channels A and B.
  *
  * Not emulated yet (each answers as absent hardware: a read is a bus error,
  * a write the PIC's bus error interrupt; the first access logged): graphics
@@ -38,9 +40,10 @@
 #include "pit8254.h"
 #include "dp8573.h"
 #include "eeprom93cs56.h"
-#include "z8530.h"
+#include "escc.h"
 #include "wd33c93.h"
 #include "seeq8003.h"
+#include "sgikbd.h"
 #include "sgi.h"
 
 #define IP12_BANKS          4       /* the PIC decodes four; an Indigo has sockets for three */
@@ -120,7 +123,9 @@ typedef struct ip12 {
     uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */
     eeprom93cs56_t eeprom;
     dp8573_t rtc;
-    z8530_t scc[2];                 /* 0: the keyboard and mouse (0x1FB80D00), 1: the serial ports */
+    escc_t scc[2];                  /* 0: the keyboard and mouse (0x1FB80D00), 1: the serial ports */
+    sgikbd_t kbd;
+    sgims_t mouse;
     wd33c93_t scsi;                 /* the WD33C93A (0x1FB80120: A0 is address bit 2) */
     seeq8003_t seeq;                /* the Ethernet chip (0x1FB80100: register n at +4n) */
     bool enet_pending;              /* HPC1.5's Ethernet interrupt (0x3C bit 1) */
@@ -163,6 +168,14 @@ void ip12_run(ip12_t *m, uint64_t until);
 bool ip12_serial_input(ip12_t *m, int line, uint8_t byte);
 /* A break on a serial line (on: held at space) */
 void ip12_serial_break(ip12_t *m, int line, bool on);
+/* A key on the Indigo's keyboard (its code: sgikbd_from_hid()) pressed or
+ * released
+ */
+void ip12_key(ip12_t *m, int code, bool down);
+/* The mouse moved (dx right, dy down) and its buttons (1 left, 2 right, 4
+ * middle)
+ */
+void ip12_mouse(ip12_t *m, int dx, int dy, uint8_t buttons);
 /* Whether the NVRAM was written since the last call (the host saves it) */
 bool ip12_nvram_changed(ip12_t *m);
 /* The console LED (HPC1.5's aux bit 0) */

@@ -281,6 +281,16 @@ static void state(double secs)
            "LED %d, resets %llu\n", (unsigned)s_m.cpuctrl, (unsigned)s_m.memcfg[0], (unsigned)s_m.memcfg[1],
            s_m.local0, s_m.local0_mask, s_m.local1, s_m.local1_mask, s_m.timer[0], s_m.timer[1], s_m.bus_error,
            ip12_led(&s_m), (unsigned long long)s_m.resets);
+    for (int n = 0; n < 2; n++) {
+        for (int ch = 0; ch < 2; ch++) {
+            const z8530_channel_t *z = &s_m.scc[n].z.ch[ch];
+            printf("SCC %d%c: WR1 %02X WR3 %02X WR5 %02X WR14 %02X WR7' %02X; rx queue %u, FIFO %d, next %lld; tx %s%s, "
+                   "FIFO %d, IP %d armed %d\n", n, ch == Z8530_A ? 'A' : 'B', z->wr[1], z->wr[3], z->wr[5], z->wr[14],
+                   s_m.scc[n].wr7p[ch], z->rx_head - z->rx_tail, z->rx_n,
+                   z->rx_next == UINT64_MAX ? -1ll : (long long)z->rx_next, z->tx_full ? "full " : "",
+                   z->tx_shifting ? "shifting" : "", s_m.scc[n].txn[ch], z->tx_ip, z->tx_armed);
+        }
+    }
     printf("%llu instructions, %llu exceptions, %.3f ms machine time, %.2f s on the host (%.1f M instructions/s)\n",
            (unsigned long long)c->insns, (unsigned long long)c->exceptions,
            (double)c->clk / s_m.clk_us / 1000.0, secs, secs > 0 ? (double)c->insns / secs / 1e6 : 0.0);

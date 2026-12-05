@@ -400,15 +400,47 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   NetBSD's tty0 on channel B, tty1 on A ("the first serial port is actually
   attached to the second channel") [NB dev/zs.c]; the PROM's `serial(0)`
   console is port 1. Both SCCs share INT2 local 0 bit 5 [MAME].
-- Keyboard (SGI's own, Mini-DIN 6 with the mouse): 600 bit/s; key codes,
-  bit 7 = key up; 0x6E sync after a DIP/config request; host bytes with bit
-  0 clear are control A (2 short beep, 4 long beep, 8 no click, 0x10
-  request config, 0x20 Num Lock LED, 0x40 Caps Lock LED, 0x80 auto-repeat),
-  with bit 0 set control B (4 Scroll Lock, 8-0x40 lights L1-L4) [NB
-  dev/zs_kbd.c; SGI12].
-- Mouse: 4800 bit/s, 5-byte packets: sync (0x80-0x87: bits 2:0 the left,
-  middle, right buttons, 0 = pressed), x1, y1, x2, y2: signed bytes, the
-  motion is x1 + x2, y1 + y2 [NB dev/zs_ms.c].
+- The DUARTs are Zilog Z85130 ESCCs, not Z8530s (2026-12-05) [PROM;
+  IRIX]: the PROM's DUART test (0xBFC05020, run at power-on as `duart -i1`:
+  its "Keyboard/Mouse diagnostic") writes WR15 0x01, WR7 0x40 (WR7' with
+  its extended read bit) and reads RR14 on SCC 0 A and SCC 1 B; anything but
+  0x40 fails the test ("Z8530 IS BEING USED INSTEAD OF Z85130", printed in
+  verbose mode only). Then, on channel 1 (SCC 0 B, the mouse's), it sends
+  nine bytes (FF 55 33 0F F0 CC AA 00 01) at each of nine rates (38400 down
+  to 300; time constants from 3.672 MHz) in local loopback (WR14 bit 4) and
+  reads each back by interrupt (WR1 0x10, WR9 0x08, INT2 local 0 bit 5)
+  [PROM]. IRIX 5.3's sduart driver does the same WR7' check (WR7' 0x60),
+  then fills the ESCC's four-byte transmit FIFO on each interrupt (WR7' bit
+  5: the interrupt when the FIFO is empty): a Z8530 with one buffer lost
+  three characters in four [IRIX, traced 2026-12-05]. What the ESCC adds
+  [ESCC]: WR7' through WR15 bit 0, its extended read (WR7' bit 6: RR4, RR5
+  read WR4, WR5; RR9 WR3; RR11 WR10; RR14 WR7'), WR7' 0x20 after a reset,
+  the 4-byte transmit FIFO (RR0's TBE while its entry is free; the
+  interrupt when the FIFO is empty, WR7' bit 5, or as its top entry frees),
+  local loopback ("the internal transmit data is tied to the internal
+  receive data and RxD is ignored"), an 8-byte receive FIFO. Emulated in
+  `escc.c` over esp32emu's Z8530 (not the receive FIFO's depth).
+- Keyboard: IRIX 5.3's keyboard(7) is SGI's specification [IRIX:
+  /usr/share/catman/a_man/cat7/keyboard.z, read with tools/efs.py]: 600
+  baud, 8 data bits, odd parity, one stop bit; one byte per key transition,
+  bit 7 set for an upstroke; codes 0-109 (its tables; NetBSD's
+  wskbdmap_sgi.c agrees, with 0x3C BACKSPACE where it says Delete), 110
+  then the DIP switch's byte answering a configuration request; 111
+  "GERlessThan". Control bytes: bit 0 clear, control A (bits 1 short beep
+  0.2 s, 2 long beep 1 s, 3 click disable, 4 return the configuration, 5
+  ds1 NUM LOCK, 6 ds2 CAPS LOCK, 7 enable auto-repeat: after 0.65 s, 28 a
+  second, not for keys marked "!!"); bit 0 set, control B (1 complement ds1
+  and ds2, 2 ds3 SCROLL LOCK, 3-6 ds4-ds7, the lights L1-L4). A Key Tronic
+  design: an 8031, its 8 KB ROM (MAME's "17159 key_tronic"), the DIP switch
+  read and returned, not used by the keyboard [MAME kbd.cpp]. The PROM's
+  probe (0xBFC10214, for the graphics console): sends 0x10, wants 110 and a
+  byte below 16 (the layout; 0xAA instead marks an older keyboard), then
+  sends 0x11, 0x21, 0x41, 0x01 (the lights) and 0x82 (auto-repeat, a short
+  beep); a break on the keyboard's line prints "Warning: keyboard cable
+  problem" [PROM]. The emulator's DIP switch: 0 (ours: the US layout).
+- Mouse: IRIX 5.3's mouse(7) [IRIX]: 4800 baud, 8N1; a five-byte block on
+  any change of position or buttons: sync 10000LMR (0 pressed), X1, Y1, X2,
+  Y2, signed, positive right and up [NB dev/zs_ms.c agrees].
 
 ## Clock and NVRAM (IP12)
 

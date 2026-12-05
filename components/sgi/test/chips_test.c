@@ -11,7 +11,11 @@
  * a DMA channel that stops and resumes, a short data phase terminated and
  * resumed, polled I/O through the data register, Select-With-ATN and
  * Transfer Info in every phase, Negate ACK and the bus going free, the data
- * phase direction check).
+ * phase direction check), the Z85130 ESCC over esp32emu's Z8530 (WR7' and
+ * its extended reads, the transmit FIFO and its two interrupt modes, local
+ * loopback), the keyboard (keyboard(7)'s control bytes, the configuration
+ * answer, key codes, auto-repeat, HID usages) and the mouse (mouse(7)'s
+ * blocks).
  *
  *   build/chips_test
  */
@@ -21,6 +25,8 @@
 #include "dp8573.h"
 #include "eeprom93cs56.h"
 #include "wd33c93.h"
+#include "escc.h"
+#include "sgikbd.h"
 
 static int s_failed, s_checks;
 
@@ -660,6 +666,257 @@ static void test_wd_bus(void)
     CHECK("WD bus: ... then the command phase's REQ (0x8A)", wd_wait(&w, &t, t + 1000), 0x8A);
 }
 
+/* ---- The Z85130 ESCC (escc.h), time in microseconds ---- */
+
+static escc_t s_escc;
+static uint8_t s_sent[2][32];
+static int s_nsent[2];
+static uint64_t s_sent_at[2][32];
+static uint64_t s_escc_now;
+static bool s_escc_irq;
+
+static void escc_tx(void *ctx, int ch, uint8_t b)
+{
+    (void)ctx;
+    if (s_nsent[ch] < 32) {
+        s_sent_at[ch][s_nsent[ch]] = s_escc_now;
+        s_sent[ch][s_nsent[ch]++] = b;
+    }
+}
+
+static void escc_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_escc_irq = on;
+}
+
+static void wreg(int ch, int reg, uint8_t v, uint64_t t)
+{
+    escc_write(&s_escc, ch, false, (uint8_t)(reg & 7) | (reg & 8 ? 0x08 : 0), t);
+    escc_write(&s_escc, ch, false, v, t);
+}
+
+static uint8_t rreg(int ch, int reg, uint64_t t)
+{
+    if (reg) {
+        escc_write(&s_escc, ch, false, (uint8_t)(reg & 7) | (reg & 8 ? 0x08 : 0), t);
+    }
+    return escc_read(&s_escc, ch, false, t);
+}
+
+static void sync_to(uint64_t t)
+{
+    while (escc_next_event(&s_escc) <= t) {
+        s_escc_now = escc_next_event(&s_escc);
+        escc_sync(&s_escc, s_escc_now);
+    }
+    s_escc_now = t;
+    escc_sync(&s_escc, t);
+}
+
+/* 9600 baud, 8N1 from the baud rate generator on RTxC's 3.6864 MHz: a
+ * character is 10 bits, 1041.67 us
+ */
+static void async_9600(int ch)
+{
+    wreg(ch, 4, 0x44, 0);
+    wreg(ch, 3, 0xC1, 0);
+    wreg(ch, 5, 0x68, 0);
+    wreg(ch, 11, 0x50, 0);
+    wreg(ch, 12, 10, 0);
+    wreg(ch, 13, 0, 0);
+    wreg(ch, 14, 0x01, 0);
+}
+
+#define CHAR_US 1042
+
+static void test_escc(void)
+{
+    const z8530_config_t cfg = { .pclk = 10000000, .rtxc = 3686400, .time_hz = 1000000, .tx = escc_tx, .irq = escc_irq };
+    escc_init(&s_escc, &cfg);
+    /* WR7' and the extended reads (the PROM's test: WR15 1, WR7 0x40, RR14) */
+    CHECK("ESCC: RR14 without the extended read (the Z8530's RR10 image)", rreg(Z8530_A, 14, 0), 0);
+    CHECK("ESCC: WR7' after a reset", s_escc.wr7p[Z8530_A], 0x20);
+    wreg(Z8530_A, 7, 0x7E, 0);                          /* (WR15 bit 0 clear: the SDLC flag, not WR7') */
+    CHECK("ESCC: WR7 without WR15 bit 0 leaves WR7'", s_escc.wr7p[Z8530_A], 0x20);
+    wreg(Z8530_A, 15, 0x01, 0);
+    wreg(Z8530_A, 7, 0x40, 0);
+    CHECK("ESCC: RR14 reads WR7' (extended read)", rreg(Z8530_A, 14, 0), 0x40);
+    wreg(Z8530_A, 4, 0x45, 0);
+    wreg(Z8530_A, 3, 0xC0, 0);
+    wreg(Z8530_A, 10, 0x80, 0);
+    CHECK("ESCC: RR4 reads WR4", rreg(Z8530_A, 4, 0), 0x45);
+    CHECK("ESCC: RR9 reads WR3", rreg(Z8530_A, 9, 0), 0xC0);
+    CHECK("ESCC: RR11 reads WR10", rreg(Z8530_A, 11, 0), 0x80);
+    CHECK("ESCC: channel B's WR7' apart", s_escc.wr7p[Z8530_B], 0x20);
+    wreg(Z8530_A, 9, 0xC0, 0);                          /* hardware reset */
+    CHECK("ESCC: WR7' back to 0x20 by a reset", s_escc.wr7p[Z8530_A], 0x20);
+
+    /* the transmit FIFO: the shift register and four entries; a fifth write is lost */
+    async_9600(Z8530_A);
+    s_nsent[0] = 0;
+    for (int i = 0; i < 6; i++) {
+        if (i == 4) {
+            CHECK("ESCC: TBE with one entry free", rreg(Z8530_A, 0, 0) & 0x04, 0x04);
+        }
+        escc_write(&s_escc, Z8530_A, true, (uint8_t)('a' + i), 0);
+    }
+    CHECK("ESCC: TBE clear with the FIFO full", rreg(Z8530_A, 0, 0) & 0x04, 0);
+    CHECK("ESCC: All Sent clear while the FIFO holds any", rreg(Z8530_A, 1, 0) & 0x01, 0);
+    sync_to(10 * CHAR_US);
+    CHECK("ESCC: five characters sent (the sixth lost)", s_nsent[0], 5);
+    CHECK("ESCC: in order", s_sent[0][0] == 'a' && s_sent[0][4] == 'e', 1);
+    CHECK("ESCC: the first a character's time after its write", s_sent_at[0][0], 1042);
+    CHECK("ESCC: the fifth five later", s_sent_at[0][4] >= 5200 && s_sent_at[0][4] <= 5210, 1);
+    CHECK("ESCC: All Sent at the end", rreg(Z8530_A, 1, 0) & 0x01, 1);
+
+    /* the transmit interrupt: WR7' bit 5 (set by the reset) when the FIFO is
+       empty, i.e. as the last character starts; clear, as each entry frees */
+    wreg(Z8530_A, 1, 0x02, 20000);
+    wreg(Z8530_A, 9, 0x08, 20000);
+    s_escc_now = 20000;
+    for (int i = 0; i < 4; i++) {
+        escc_write(&s_escc, Z8530_A, true, (uint8_t)('0' + i), 20000);
+    }
+    sync_to(20000 + 2 * CHAR_US + 500);
+    CHECK("ESCC: no TBE interrupt while the FIFO holds any (bit 5)", s_escc_irq, 0);
+    sync_to(20000 + 3 * CHAR_US + 10);
+    CHECK("ESCC: the TBE interrupt once the FIFO is empty (bit 5)", s_escc_irq, 1);
+    sync_to(40000);
+    wreg(Z8530_A, 0, 0x28, 40000);                      /* reset Tx IP */
+    CHECK("ESCC: the interrupt answered", s_escc_irq, 0);
+    wreg(Z8530_A, 15, 0x01, 40000);
+    wreg(Z8530_A, 7, 0x00, 40000);                      /* WR7' bit 5 clear */
+    wreg(Z8530_A, 15, 0x00, 40000);
+    for (int i = 0; i < 4; i++) {
+        escc_write(&s_escc, Z8530_A, true, (uint8_t)('0' + i), 40000);
+    }
+    CHECK("ESCC: no interrupt right after the writes", s_escc_irq, 0);
+    sync_to(40000 + CHAR_US + 10);
+    CHECK("ESCC: the TBE interrupt as an entry frees (bit 5 clear)", s_escc_irq, 1);
+
+    /* local loopback: the character back in its own receiver, not on the line;
+       RxD ignored */
+    escc_reset(&s_escc, 60000);
+    async_9600(Z8530_B);
+    wreg(Z8530_B, 14, 0x11, 60000);
+    s_nsent[1] = 0;
+    s_escc_now = 60000;
+    escc_write(&s_escc, Z8530_B, true, 0x55, 60000);
+    CHECK("ESCC loopback: the line's character ignored (accepted)", escc_receive(&s_escc, Z8530_B, 0x99, 60000), 1);
+    sync_to(60000 + 3 * CHAR_US);
+    CHECK("ESCC loopback: nothing on the line", s_nsent[1], 0);
+    CHECK("ESCC loopback: received", rreg(Z8530_B, 0, s_escc_now) & 0x01, 1);
+    CHECK("ESCC loopback: the character sent", escc_read(&s_escc, Z8530_B, true, s_escc_now), 0x55);
+    CHECK("ESCC loopback: only it", rreg(Z8530_B, 0, s_escc_now) & 0x01, 0);
+    wreg(Z8530_B, 14, 0x01, s_escc_now);
+    escc_write(&s_escc, Z8530_B, true, 0x66, s_escc_now);
+    sync_to(s_escc_now + 2 * CHAR_US);
+    CHECK("ESCC: out of loopback, on the line", s_nsent[1] == 1 && s_sent[1][0] == 0x66, 1);
+}
+
+/* ---- The keyboard and the mouse (sgikbd.h), keyboard(7) and mouse(7) ---- */
+
+static int kbd_bytes(sgikbd_t *k, uint8_t *out, int max)
+{
+    int n = 0;
+    uint8_t b;
+    while (n < max && sgikbd_pop(k, &b)) {
+        out[n++] = b;
+    }
+    return n;
+}
+
+static void test_kbd(void)
+{
+    sgikbd_t k;
+    uint8_t b[16];
+    sgikbd_init(&k, 0x05);
+    CHECK("keyboard: silent at power-up", kbd_bytes(&k, b, 16), 0);
+    sgikbd_control(&k, 0x10, 0);
+    CHECK("keyboard: the configuration answer's length", kbd_bytes(&k, b, 16), 2);
+    CHECK("keyboard: 110 first", b[0], 110);
+    CHECK("keyboard: then the DIP switch", b[1], 0x05);
+    sgikbd_control(&k, 0x60, 0);
+    CHECK("keyboard: control A's lights (NUM, CAPS)", k.lights, 0x03);
+    sgikbd_control(&k, 0x05, 0);
+    CHECK("keyboard: control B's SCROLL LOCK", k.lights, 0x07);
+    sgikbd_control(&k, 0x43, 0);
+    CHECK("keyboard: control B complements ds1 and ds2, sets L3 (ds6)", k.lights, 0x40);
+    sgikbd_control(&k, 0x08, 0);
+    CHECK("keyboard: click disabled", k.click, 0);
+    CHECK("keyboard: control A turned NUM and CAPS off", k.lights & 0x03, 0);
+    sgikbd_control(&k, 0x02, 0);
+    sgikbd_control(&k, 0x04, 0);
+    CHECK("keyboard: a short and a long beep", k.beeps, 2);
+    CHECK("keyboard: the long one's end", k.beep_until, 1000000);
+    /* keys: the code down, the code | 0x80 up, nothing twice */
+    sgikbd_key(&k, 10, true, 0);
+    sgikbd_key(&k, 10, true, 0);
+    sgikbd_key(&k, 10, false, 0);
+    CHECK("keyboard: down and up", kbd_bytes(&k, b, 16), 2);
+    CHECK("keyboard: A down (10)", b[0], 10);
+    CHECK("keyboard: A up (10 | 0x80)", b[1], 0x8A);
+    /* auto-repeat: after 0.65 s, 28 a second, the last key; not for "!!" keys */
+    sgikbd_control(&k, 0x80, 0);
+    sgikbd_key(&k, 10, true, 0);
+    kbd_bytes(&k, b, 16);
+    sgikbd_sync(&k, 649999);
+    CHECK("keyboard: no repeat before 0.65 s", kbd_bytes(&k, b, 16), 0);
+    sgikbd_sync(&k, 650000);
+    CHECK("keyboard: the first repeat at 0.65 s", kbd_bytes(&k, b, 16), 1);
+    CHECK("keyboard: it's the key's down code", b[0], 10);
+    sgikbd_sync(&k, 650000 + 35714 * 2);
+    CHECK("keyboard: then 28 a second", kbd_bytes(&k, b, 16), 2);
+    sgikbd_key(&k, 10, false, 800000);
+    sgikbd_sync(&k, 2000000);
+    CHECK("keyboard: released: no more repeats", kbd_bytes(&k, b, 16), 1);
+    sgikbd_key(&k, 5, true, 2000000);                   /* left shift: "!!" */
+    sgikbd_sync(&k, 4000000);
+    CHECK("keyboard: shift doesn't repeat", kbd_bytes(&k, b, 16), 1);
+    sgikbd_control(&k, 0x00, 4000000);
+    sgikbd_key(&k, 11, true, 4000000);
+    sgikbd_sync(&k, 6000000);
+    CHECK("keyboard: auto-repeat off", kbd_bytes(&k, b, 16), 1);
+    /* HID usages at their places */
+    CHECK("HID a", sgikbd_from_hid(0x04), 10);
+    CHECK("HID 1", sgikbd_from_hid(0x1E), 7);
+    CHECK("HID Return", sgikbd_from_hid(0x28), 50);
+    CHECK("HID Backspace", sgikbd_from_hid(0x2A), 60);
+    CHECK("HID Delete", sgikbd_from_hid(0x4C), 61);
+    CHECK("HID F12", sgikbd_from_hid(0x45), 97);
+    CHECK("HID pad 5", sgikbd_from_hid(0x5D), 68);
+    CHECK("HID left shift", sgikbd_from_hid(0xE1), 5);
+    CHECK("HID right Alt", sgikbd_from_hid(0xE6), 84);
+    CHECK("HID left GUI: no key", sgikbd_from_hid(0xE3), -1);
+    CHECK("HID 0x03: no key", sgikbd_from_hid(0x03), -1);
+
+    /* the mouse: 10000LMR (0 pressed), X1 Y1 X2 Y2, right and up positive */
+    sgims_t m;
+    sgims_init(&m);
+    CHECK("mouse: nothing to send at first", sgims_block(&m, b), 0);
+    sgims_move(&m, 3, 2, 1);
+    CHECK("mouse: a block", sgims_block(&m, b), 1);
+    CHECK("mouse: sync, left pressed", b[0], 0x83);
+    CHECK("mouse: X1", (int8_t)b[1], 3);
+    CHECK("mouse: Y1 up positive", (int8_t)b[2], -2);
+    CHECK("mouse: X2, Y2", b[3] | b[4], 0);
+    CHECK("mouse: then nothing", sgims_block(&m, b), 0);
+    sgims_move(&m, 200, 0, 1);
+    sgims_block(&m, b);
+    CHECK("mouse: X1 + X2 carry 200", (int8_t)b[1] + (int8_t)b[3], 200);
+    sgims_move(&m, -300, 0, 2);
+    sgims_block(&m, b);
+    CHECK("mouse: right pressed", b[0], 0x86);
+    CHECK("mouse: -254 in one block", (int8_t)b[1] + (int8_t)b[3], -254);
+    CHECK("mouse: the rest in the next", sgims_block(&m, b) && (int8_t)b[1] == -46, 1);
+    sgims_move(&m, 0, 0, 4);
+    sgims_block(&m, b);
+    CHECK("mouse: middle pressed", b[0], 0x85);
+    sgims_move(&m, 0, 0, 4);
+    CHECK("mouse: no change, no block", sgims_block(&m, b), 0);
+}
+
 int main(void)
 {
     test_pit();
@@ -667,6 +924,8 @@ int main(void)
     test_eeprom();
     test_wd();
     test_wd_bus();
+    test_escc();
+    test_kbd();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }
