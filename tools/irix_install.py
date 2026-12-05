@@ -12,8 +12,15 @@ as one would at the Indigo's serial console:
   4. the restart: IRIX from the disk to its login prompt (the serial
      console), then root's shell, then a clean shutdown.
 
+  --stage gfx (with LG1, on an installed disk): the miniroot again, the
+     subsystems whose files depend on the graphics board installed once
+     more (eoe1.sw.unix: the lg1 kernel module and gfxinit; eoe1.sw.gfx_lib:
+     LG1's libraries; x_eoe.sw.Server: Xsgi and its LG1 DDX; x_eoe.sw.eoe:
+     the windowsystem switch), which a first install on a machine without
+     graphics left out (their files carry mach(GFXBOARD=LIGHT ...)).
+
     tools/irix_install.py --cd IRIX.img --disk disk.img [--ram 16] [--blank 1.05G]
-                          [--stage fx|inst|boot|all] [--log out.log]
+                          [--stage fx|inst|boot|gfx|all] [--log out.log]
 
 --blank makes the disk first (zeros; SGI's ST11200N: 2059139 blocks, or
 426M: the ST1480N's 823608). The disk image is written in place. Steps and
@@ -34,12 +41,22 @@ def blank(path, size):
         f.truncate(size)
 
 
+def to_menu(m):
+    """Power-on to the PROM's menu: a failed diagnostic waits for a key;
+    passed (the keyboard answering, a disk), the PROM starts the system and
+    Esc stops it"""
+    i, _ = m.expect([r"Press any key to continue", r"press <Esc>", r"Option\? "], timeout=900)
+    if i == 0:
+        m.send("\n")
+    elif i == 1:
+        m.send("\x1b")
+    if i != 2:
+        m.expect(r"Option\? ")
+
+
 def to_monitor(m):
-    """Power-on to the PROM's command monitor (the diagnostics report the
-    missing keyboard: a key goes on)"""
-    m.expect(r"Press any key to continue", timeout=900)
-    m.send("\n")
-    m.expect(r"Option\? ")
+    """Power-on to the PROM's command monitor"""
+    to_menu(m)
     m.send("5\n")
     m.expect(r">> ")
 
@@ -119,10 +136,37 @@ def stage_inst(m, skip_rqs=True):
     inst_quit(m, skip_rqs)
 
 
+GFX_SUBSYSTEMS = "eoe1.sw.unix eoe1.sw.gfx_lib x_eoe.sw.Server x_eoe.sw.eoe"
+
+
+def stage_gfx(m, skip_rqs=True):
+    """From the PROM's menu: the miniroot on an installed disk (its
+    filesystem kept), the graphics-dependent subsystems installed again"""
+    m.send("2\n")
+    m.expect(r"press <enter>", timeout=900)
+    m.send("\n")
+    answer(m, [(r"Make new file system on /dev/dsk/dks0d1s0 \[yes/no/sh/help\]: ", "no\n"),
+               (r"more\? \(h=help\)", " ")], [r"Inst> "])
+    m.send("sh hinv\n")
+    m.expect(r"Graphics board: LG1", timeout=600)
+    m.expect(r"Inst> ", timeout=600)
+    m.send("install %s\n" % GFX_SUBSYSTEMS)
+    answer(m, [(r"more\? \(h=help\)", " ")], [r"Inst> "], timeout=36000)
+    m.send("go\n")
+    i = answer(m, [(r"more\? \(h=help\)", " ")],
+               [r"Installations and removals were successful", r"ERROR[^\n]*conflicts", r"[Nn]ot enough",
+                r"Inst> "])
+    if i != 0:
+        m.drain(5)
+        raise RuntimeError("inst stopped: %s" % ["", "conflicts", "space", "an unexpected prompt"][i])
+    m.expect(r"Inst> ", timeout=36000)
+    inst_quit(m, skip_rqs)
+
+
 def stage_boot(m, skip_rqs=True, commands=("uname -a", "hinv")):
     """IRIX from the disk to its login prompt on the serial console, root's
     shell, then a clean shutdown"""
-    table = [(r"Press any key to continue", "\n"), (r"Option\? ", "1\n")]
+    table = [(r"Press any key to continue", "\n"), (r"Option\? ", "1\n")]   # (or it starts by itself)
     # an installation not finished: the miniroot comes back to finish it
     while answer(m, table, [r"login: ", r"Inst> "], timeout=36000) == 1:
         inst_quit(m, skip_rqs)
@@ -141,21 +185,25 @@ def main():
     ap.add_argument("--disk", required=True)
     ap.add_argument("--ram", type=int, default=16)
     ap.add_argument("--blank", choices=sorted(SIZES))
-    ap.add_argument("--stage", default="all", choices=["fx", "inst", "boot", "all"])
+    ap.add_argument("--stage", default="all", choices=["fx", "inst", "boot", "gfx", "all"])
     ap.add_argument("--log", default=None)
     ap.add_argument("--nvram", default=None)
     a = ap.parse_args()
     if a.blank:
         blank(a.disk, SIZES[a.blank])
     log = a.log or a.disk + ".log"
-    m = Machine({1: "disk:" + a.disk, 4: "cdrom:" + a.cd}, ram_mb=a.ram, log=log, nvram=a.nvram)
+    env = {"SGI_GFX": "1"} if a.stage == "gfx" else None
+    m = Machine({1: "disk:" + a.disk, 4: "cdrom:" + a.cd}, ram_mb=a.ram, log=log, nvram=a.nvram, env=env)
     try:
-        if a.stage in ("fx", "all"):
+        if a.stage == "gfx":
+            to_menu(m)
+            stage_gfx(m, skip_rqs=a.ram <= 16)
+            print("\n[graphics subsystems installed after %.0f s on the host]" % m.elapsed())
+            stage_boot(m, skip_rqs=a.ram <= 16, commands=("hinv", "ls -l /usr/bin/X11/Xsgi /usr/gfx"))
+        elif a.stage in ("fx", "all"):
             stage_fx(m)
         elif a.stage == "inst":
-            to_monitor(m)
-            m.send("exit\n")
-            m.expect(r"Option\? ")
+            to_menu(m)
         if a.stage in ("inst", "all"):
             stage_inst(m, skip_rqs=a.ram <= 16)
             print("\n[inst done after %.0f s on the host]" % m.elapsed())

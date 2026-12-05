@@ -9,11 +9,13 @@
  * and the console, the SCSI drives on images in the SD card's sgi/ folder,
  * status.
  *
- * Where it stands (TODO.md): the PROM runs on serial port 1 (its console
- * when there's no graphics, which isn't emulated yet: LG1 is phase 6). The
- * screen shows a terminal on that port (esp32emu's components/term: what a
- * real Indigo without a graphics board would be talking to), the keyboard
- * typing into it.
+ * Where it stands (TODO.md): with LG1 graphics (the setup's Graphics row)
+ * the screen shows its 1024 x 768 picture, the keyboard and the mouse (the
+ * touch screen as a touchpad) are the Indigo's own and the PROM's console
+ * is graphics; without, the screen is a terminal on serial port 1
+ * (esp32emu's components/term: what an Indigo without graphics talks to)
+ * and the keyboard types into it. The console's V shows the other one; the
+ * keys go to what's shown.
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -44,6 +46,9 @@ static const char *TAG = "main";
 
 static uint8_t *s_bank[2];
 static ip12_t *s_mach;
+static lg1_t *s_gfx;                   /* LG1 and its memory, in PSRAM (1 MB of video RAM, the VC1's 32 KB) */
+static uint8_t *s_gfx_mem;
+static bool s_show_gfx;                /* the screen shows LG1's picture (else the terminal); keys follow */
 static void *s_icache, *s_dcache;      /* apart: two 64 KB blocks fit where one of 128 doesn't */
 static uint32_t *s_sram;
 static bool s_running;
@@ -79,12 +84,14 @@ static void reserve_memory(void)
     s_icache = internal_first(ip12_icache_bytes(), &ic_int);
     s_dcache = internal_first(ip12_dcache_bytes(), &dc_int);
     s_sram = heap_caps_malloc(IP12_SRAM_WORDS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
+    s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the I- and D-cache (%u + %u KB) in %s and %s, "
-             "DSP SRAM %s; internal RAM left %u KB",
+             "DSP SRAM %s, LG1 %s; internal RAM left %u KB",
              s_bank[0] ? "ok" : "MISSING", s_bank[1] ? "ok" : "MISSING", (unsigned)(sizeof(*s_mach) >> 10),
              mach_int ? "internal RAM" : "PSRAM", (unsigned)(ip12_icache_bytes() >> 10),
              (unsigned)(ip12_dcache_bytes() >> 10), ic_int ? "internal RAM" : "PSRAM",
-             dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING",
+             dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING", s_gfx && s_gfx_mem ? "ok" : "MISSING",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
 }
 
@@ -171,6 +178,29 @@ static void nvram_save(void)
     }
 }
 
+/* The console in the NVRAM follows the Graphics choice, as `setenv console`
+ * would: LG1 makes a serial console ('d', 's') graphics ('g'), no graphics
+ * makes a graphics console serial; an NVRAM whose checksum is wrong is left
+ * to the PROM (it writes its own defaults)
+ */
+static void nvram_console(bool gfx)
+{
+    uint8_t c = (uint8_t)(s_nvram[14] >> 8), want = c;
+    if ((uint8_t)s_nvram[24] != ip12_nvram_checksum(s_nvram)) {
+        return;
+    }
+    if (gfx && (c == 'd' || c == 's')) {
+        want = 'g';
+    } else if (!gfx && (c == 'g' || c == 'G')) {
+        want = 'd';
+    }
+    if (want != c) {
+        s_nvram[14] = (uint16_t)(want << 8 | (s_nvram[14] & 0xFF));
+        s_nvram[24] = (uint16_t)((s_nvram[24] & 0xFF00) | ip12_nvram_checksum(s_nvram));
+        ESP_LOGI(TAG, "the NVRAM's console: %c (the Graphics choice)", want);
+    }
+}
+
 static int64_t host_time(void *ctx)
 {
     (void)ctx;
@@ -225,14 +255,90 @@ static void type_text(const char *text)
     }
 }
 
-/* The keyboard (Bluetooth, USB, the Tab5's): keys as the terminal on port 1
- * sends them (term_key(): a US layout). Not the Indigo's own keyboard,
- * which isn't emulated yet: the PROM reports it missing
+/* ---- The Indigo's keyboard and mouse (with LG1 shown): events from the
+ * runtime's tasks queued here, given to the machine between frames; text
+ * for the console's T as key strokes, one a frame (the keyboard's line
+ * carries one byte in 16.7 ms at 600 baud) ---- */
+
+static pthread_mutex_t s_in_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int16_t s_keys[256];            /* key codes, 0x100 set: released */
+static unsigned s_keys_head, s_keys_tail;
+static int s_mouse_dx, s_mouse_dy;
+static uint8_t s_mouse_buttons;
+static bool s_mouse_moved;
+
+static void key_push(int code, bool down)
+{
+    pthread_mutex_lock(&s_in_mutex);
+    if (s_keys_head - s_keys_tail < sizeof(s_keys) / sizeof(s_keys[0])) {
+        s_keys[s_keys_head++ % (sizeof(s_keys) / sizeof(s_keys[0]))] = (int16_t)(code | (down ? 0 : 0x100));
+    }
+    pthread_mutex_unlock(&s_in_mutex);
+}
+
+/* Typed text as the keys a US keyboard types it with */
+static void key_text(const char *text)
+{
+    for (; *text; text++) {
+        bool shift;
+        int code = sgikbd_from_ascii(*text == '\n' ? '\r' : (unsigned char)*text, &shift);
+        if (code < 0) {
+            continue;
+        }
+        if (shift) {
+            key_push(5, true);
+        }
+        key_push(code, true);
+        key_push(code, false);
+        if (shift) {
+            key_push(5, false);
+        }
+    }
+}
+
+static void input_drain(void)
+{
+    pthread_mutex_lock(&s_in_mutex);
+    if (s_keys_tail != s_keys_head) {                  /* one key stroke a frame */
+        int k = s_keys[s_keys_tail++ % (sizeof(s_keys) / sizeof(s_keys[0]))];
+        ip12_key(s_mach, k & 0xFF, !(k & 0x100));
+    }
+    if (s_mouse_moved) {
+        ip12_mouse(s_mach, s_mouse_dx, s_mouse_dy, s_mouse_buttons);
+        s_mouse_dx = s_mouse_dy = 0;
+        s_mouse_moved = false;
+    }
+    pthread_mutex_unlock(&s_in_mutex);
+}
+
+/* The keys held on the Indigo's keyboard let go (the view changed) */
+static void keys_release(void)
+{
+    if (!s_running) {
+        return;
+    }
+    for (int c = 0; c < SGIKBD_KEYS; c++) {
+        if (sgikbd_held(&s_mach->kbd, c)) {
+            key_push(c, false);
+        }
+    }
+}
+
+/* The keyboard (Bluetooth, USB, the Tab5's): with LG1 shown, the Indigo's
+ * own (HID usages at SGI's places); else keys as the terminal on port 1
+ * sends them (term_key(): a US layout)
  */
 static uint8_t s_mods;
 
 static void hid_key(uint8_t usage, bool pressed)
 {
+    if (s_show_gfx) {
+        int code = sgikbd_from_hid(usage);
+        if (code >= 0) {
+            key_push(code, pressed);
+        }
+        return;
+    }
     if (usage >= 0xE0 && usage <= 0xE7) {
         s_mods = (uint8_t)(pressed ? s_mods | (1u << (usage - 0xE0)) : s_mods & ~(1u << (usage - 0xE0)));
         return;
@@ -241,6 +347,30 @@ static void hid_key(uint8_t usage, bool pressed)
     int n = pressed ? term_key(usage, (s_mods & 0x22) != 0, (s_mods & 0x11) != 0, out) : 0;
     if (n) {
         type_bytes(out, n);
+    }
+}
+
+/* The mouse (Bluetooth, USB) and the touch screen as a touchpad: the
+ * Indigo's mouse, a picture pixel a count
+ */
+static void hid_mouse(int dx, int dy, uint8_t buttons)
+{
+    pthread_mutex_lock(&s_in_mutex);
+    s_mouse_dx += dx;
+    s_mouse_dy += dy;
+    s_mouse_buttons = buttons;
+    s_mouse_moved = true;
+    pthread_mutex_unlock(&s_in_mutex);
+}
+
+/* The view: LG1's picture or the terminal (no LG1: the terminal) */
+static void show(bool gfx)
+{
+    gfx = gfx && settings.gfx && s_running;
+    if (gfx != s_show_gfx) {
+        keys_release();
+        s_mods = 0;
+        s_show_gfx = gfx;
     }
 }
 
@@ -259,6 +389,9 @@ static bool typing(void)
     pthread_mutex_lock(&s_type_mutex);
     bool busy = s_type_head != s_type_tail;
     pthread_mutex_unlock(&s_type_mutex);
+    pthread_mutex_lock(&s_in_mutex);
+    busy = busy || s_keys_head != s_keys_tail;
+    pthread_mutex_unlock(&s_in_mutex);
     if (!busy && s_running) {
         const z8530_channel_t *c = &s_mach->scc[1].z.ch[Z8530_B];
         busy = c->rx_head != c->rx_tail || c->rx_n > 0;
@@ -277,7 +410,7 @@ static void machine_log(void *ctx, const char *text)
 static bool start(void)
 {
     const sgi_model_info_t *m = sgi_model_info(settings.model);
-    if (!s_mach || !s_icache || !s_dcache || !s_sram || !s_bank[0] || !s_bank[1]) {
+    if (!s_mach || !s_icache || !s_dcache || !s_sram || !s_bank[0] || !s_bank[1] || !s_gfx || !s_gfx_mem) {
         emu_set_message("Not enough memory for the workstation: see the log.");
         return false;
     }
@@ -301,10 +434,17 @@ static bool start(void)
         }
     }
     nvram_load();
+    nvram_console(settings.gfx != 0);
+    if (settings.gfx) {
+        lg1_init(s_gfx, s_gfx_mem, machine_log, NULL);
+        cfg.gfx = s_gfx;
+    }
     term_init(&s_term, 1024, 768, 0xC618, 0x0000);
     ip12_init(s_mach, &cfg);
     s_frame_rem = 0;
     s_running = true;
+    s_show_gfx = false;
+    show(true);
     ESP_LOGI(TAG, "%s, %u MB", m->name, (unsigned)settings.ram_mb);
     return true;
 }
@@ -326,12 +466,13 @@ static void run_frame(void)
     uint64_t clocks = (hz + s_frame_rem) / 60;
     s_frame_rem = (hz + s_frame_rem) % 60;
     type_drain();
+    input_drain();
     sgi_storage_poll((uint64_t)esp_timer_get_time());
     ip12_run(s_mach, s_mach->cpu.clk + clocks);
 }
 
-/* LG1's screen, 1024 x 768 at 60 Hz: the terminal on serial port 1 (no
- * graphics yet), its 80 x 34 cells
+/* 1024 x 768 at 60 Hz: LG1's picture, or the terminal on serial port 1 in
+ * as many pixels (its 80 x 34 cells)
  */
 static void screen_mode(emu_screen_t *mode)
 {
@@ -342,12 +483,24 @@ static void screen_mode(emu_screen_t *mode)
 
 static uint32_t screen_signature(void)
 {
-    return term_signature(&s_term);
+    return s_show_gfx ? lg1_signature(s_gfx) : term_signature(&s_term) ^ 0x9E3779B9u;
 }
 
 static void render_line(int y, uint16_t *dst)
 {
-    term_render_line(&s_term, y, dst);
+    if (s_show_gfx) {
+        lg1_render_line(s_gfx, y, dst);
+    } else {
+        term_render_line(&s_term, y, dst);
+    }
+}
+
+/* LG1's rows by their changes (the presenter draws only those); the
+ * terminal's all at once
+ */
+static uint32_t line_key(int y)
+{
+    return s_show_gfx ? lg1_line_key(s_gfx, y) : term_signature(&s_term) ^ 0x9E3779B9u;
 }
 
 /* ---- The SD card's sgi/ folder: images for the four drives (Disk 1 at
@@ -423,10 +576,24 @@ static void disks_sizes(void)
 
 /* ---- Setup screen choices: Model (the Indigo R3000), Memory ---- */
 
-enum { CHOICE_MODEL, CHOICE_MEMORY, CHOICES };
+enum { CHOICE_MODEL, CHOICE_MEMORY, CHOICE_GRAPHICS, CHOICES };
 
 static const char *const model_names[] = { "Indigo R3000", "" };
 static const char *const default_names[] = { "-", "" };
+static const char *const graphics_names[] = { "None\nserial terminal", "LG1\n1024 x 768, 8 bits", "" };
+
+static int graphics_get(void)
+{
+    return settings.gfx;
+}
+
+static void graphics_set(int i)
+{
+    if (i >= 0 && i <= 1 && i != settings.gfx) {
+        settings.gfx = (uint8_t)i;
+        settings_save();
+    }
+}
 
 static int model_get(void)
 {
@@ -482,6 +649,7 @@ static const char *const *choice_names(int i)
 static const emu_choice_t choices[CHOICES] = {
     { "Model", model_names, model_get, model_set, false },
     { "Memory", default_names, memory_get, memory_set, false },
+    { "Graphics", graphics_names, graphics_get, graphics_set, false },
 };
 
 /* ---- Status ---- */
@@ -525,10 +693,25 @@ static void status(emu_json_t *j, int section)
     }
     const sgi_model_info_t *m = sgi_model_info(settings.model);
     char text[320];
-    snprintf(text, sizeof(text), "%s (%s): %s, %u MB; boot PROM %s <span class=\"dim\">(no graphics, network "
-             "or keyboard yet: TODO.md)</span>", m->name, m->board, m->cpu,
-             (unsigned)settings.ram_mb, !s_prom_ok ? "none" : s_prom_known ? s_prom_known->banner : "not known");
+    snprintf(text, sizeof(text), "%s (%s): %s, %u MB, %s; boot PROM %s <span class=\"dim\">(no network or sound "
+             "yet: TODO.md)</span>", m->name, m->board, m->cpu, (unsigned)settings.ram_mb,
+             settings.gfx ? "LG1 graphics" : "no graphics",
+             !s_prom_ok ? "none" : s_prom_known ? s_prom_known->banner : "not known");
     emu_json_row(j, "System", text);
+    if (s_running && settings.gfx) {
+        snprintf(text, sizeof(text), "LG1: video %s, %u REX commands, %u pixels drawn; showing %s",
+                 lg1_video_on(s_gfx) ? "on" : "off", (unsigned)s_gfx->draws, (unsigned)s_gfx->pixels,
+                 s_show_gfx ? "its picture" : "the serial terminal (V)");
+        emu_json_row(j, "Graphics", text);
+    }
+    if (s_running) {
+        const sgikbd_t *k = &s_mach->kbd;
+        snprintf(text, sizeof(text), "lights %s%s%s, auto-repeat %s, click %s, %u beeps; keys go to %s",
+                 (k->lights & 1) ? "NUM " : "", (k->lights & 2) ? "CAPS " : "", (k->lights & 4) ? "SCROLL " : "",
+                 k->autorepeat ? "on" : "off", k->click ? "on" : "off", (unsigned)k->beeps,
+                 s_show_gfx ? "the Indigo's keyboard" : "serial port 1");
+        emu_json_row(j, "Keyboard", text);
+    }
     uint32_t free_kb, total_kb, user_kb;
     if (s_running && sgi_storage_irix_memory(s_mach, &free_kb, &total_kb, &user_kb)) {
         snprintf(text, sizeof(text), "IRIX: %u KB of %u KB free <span class=\"dim\">(its kernel's freemem; "
@@ -553,8 +736,12 @@ static void console_info(char *buf, size_t len)
              (unsigned)(s_mips_x100 % 100), s_running ? (unsigned long long)s_mach->resets : 0ull);
 }
 
-/*   T <text>   typed into serial port 1 (\n Return)
+/*   T <text>   typed into what's shown (\n Return): serial port 1, or the
+ *              Indigo's keyboard with LG1's picture shown
  *   Y          what serial port 1 printed last (up to 4 KB)
+ *   V [g|t]    show LG1's picture or the terminal (no argument: the other)
+ *   K <code> 0|1   a key on the Indigo's keyboard (its code) up or down
+ *   M <dx> <dy> <buttons>   the mouse (1 left, 2 right, 4 middle)
  */
 static bool console_command(const char *line)
 {
@@ -574,8 +761,35 @@ static bool console_command(const char *line)
             }
         }
         text[n] = 0;
-        type_text(text);
+        if (s_show_gfx) {
+            key_text(text);
+        } else {
+            type_text(text);
+        }
         return true;
+    }
+    if (line[0] == 'V' && (line[1] == 0 || line[1] == ' ')) {
+        const char *a = line + 1;
+        while (*a == ' ') {
+            a++;
+        }
+        show(*a ? *a == 'g' : !s_show_gfx);
+        emu_console_printf("showing %s\n", s_show_gfx ? "LG1's picture" : "the terminal on serial port 1");
+        return true;
+    }
+    if (line[0] == 'K' && line[1] == ' ') {
+        int code, down;
+        if (sscanf(line + 2, "%i %d", &code, &down) == 2) {
+            key_push(code & 0x7F, down != 0);
+            return true;
+        }
+    }
+    if (line[0] == 'M' && line[1] == ' ') {
+        int dx, dy, b;
+        if (sscanf(line + 2, "%d %d %d", &dx, &dy, &b) == 3) {
+            hid_mouse(dx, dy, (uint8_t)b);
+            return true;
+        }
     }
     if (!strcmp(line, "Y")) {
         unsigned n = s_tty_pos < sizeof(s_tty_ring) ? s_tty_pos : (unsigned)sizeof(s_tty_ring);
@@ -601,7 +815,10 @@ static const emu_machine_t machine = {
     .screen_mode = screen_mode,
     .screen_signature = screen_signature,
     .render_line = render_line,
+    .line_key = line_key,
     .hid_key = hid_key,
+    .hid_mouse = hid_mouse,
+    .touchpad = hid_mouse,
     .choices = choices,
     .choice_count = CHOICES,
     .choice_names = choice_names,

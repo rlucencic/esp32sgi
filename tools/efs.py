@@ -27,7 +27,7 @@ class Efs:
             raise SystemExit('no SGI volume header')
         root = struct.unpack('>h', vh[4:6])[0] if part is None else part
         nblks, first, ptype = struct.unpack('>III', vh[312 + 12 * root:324 + 12 * root])
-        if ptype != 7:
+        if ptype not in (5, 7):                 # (CDs mark their EFS as SysV, 5)
             raise SystemExit('partition %d is type %d, not EFS (7)' % (root, ptype))
         self.base = first * BB
         sb = self.rd(1, BB)
