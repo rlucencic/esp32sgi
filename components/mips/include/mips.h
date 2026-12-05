@@ -1,0 +1,202 @@
+#pragma once
+
+/*
+ * A MIPS CPU, interpreted, platform independent: MIPS I with the R3000A's
+ * system coprocessor (CP0: its 64-entry TLB, the KU/IE stack, RFE, cache
+ * isolation and swapping) and the R3010A's floating point (CP1), the IRIS
+ * Indigo R3000's (IP12) pair. Written from the IDT R30xx Family Software
+ * Reference Manual (1994), the IDT79R3051 Family Hardware User's Manual
+ * (1991) and the IDT R3000A/R3010A data sheets; their errata in
+ * docs/hardware.md. MIPS III (the R4000) can be a later model of the same
+ * core: the registers here are 32 bits, as the Tab5's RISC-V is.
+ *
+ * It knows nothing of the machine around it: every access goes through the
+ * bus callbacks with a physical address (after the segments and the TLB),
+ * the six interrupt inputs and the coprocessor condition inputs come in
+ * through mips_set_irq() and mips_set_cpcond(). A failed fetch or read is
+ * the bus error exception (IBE, DBE); a store can't take one on the R3000
+ * (its write buffer: [R30xx] table 3.2), so the machine reports a failed
+ * write itself (the IP12's PIC raises an interrupt).
+ *
+ * The caches are modelled as the hardware has them: direct mapped, a tag
+ * and valid bit and the data per word, write-through, refilled from memory
+ * on a miss, served from on a hit; IsC (isolation) and SwC (swap) as the
+ * manuals describe (docs/plan.md has why). A cached fetch or load that hits
+ * makes no bus access.
+ *
+ * Time is the CPU's clocks (mips_t.clk): one an instruction, MULT/DIV's
+ * results interlocked (12 and 36 clocks), the FPU's latencies, plus what
+ * the bus callbacks add for wait states and cache refills.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Cause.ExcCode */
+enum {
+    MIPS_EXC_INT = 0,
+    MIPS_EXC_MOD = 1,                   /* TLB modification (a store to a page without D) */
+    MIPS_EXC_TLBL = 2,                  /* TLB miss or invalid entry: fetch or load */
+    MIPS_EXC_TLBS = 3,                  /* ... store */
+    MIPS_EXC_ADEL = 4,                  /* address error: fetch or load */
+    MIPS_EXC_ADES = 5,                  /* ... store */
+    MIPS_EXC_IBE = 6,                   /* bus error: fetch */
+    MIPS_EXC_DBE = 7,                   /* ... load */
+    MIPS_EXC_SYS = 8,
+    MIPS_EXC_BP = 9,
+    MIPS_EXC_RI = 10,                   /* reserved instruction */
+    MIPS_EXC_CPU = 11,                  /* coprocessor unusable */
+    MIPS_EXC_OV = 12,                   /* arithmetic overflow */
+};
+
+/* Status (SR) */
+#define MIPS_SR_IEC     0x00000001u
+#define MIPS_SR_KUC     0x00000002u     /* 1: user mode */
+#define MIPS_SR_IM      0x0000FF00u
+#define MIPS_SR_ISC     0x00010000u     /* isolate the D-cache */
+#define MIPS_SR_SWC     0x00020000u     /* swap the caches */
+#define MIPS_SR_PZ      0x00040000u
+#define MIPS_SR_CM      0x00080000u     /* the last isolated load missed */
+#define MIPS_SR_PE      0x00100000u
+#define MIPS_SR_TS      0x00200000u     /* TLB shutdown */
+#define MIPS_SR_BEV     0x00400000u     /* boot exception vectors */
+#define MIPS_SR_RE      0x02000000u
+#define MIPS_SR_CU0     0x10000000u     /* ... CU3 0x80000000 */
+#define MIPS_SR_CU1     0x20000000u
+
+/* Cause */
+#define MIPS_CAUSE_BD   0x80000000u
+#define MIPS_CAUSE_CE   0x30000000u
+#define MIPS_CAUSE_IP   0x0000FF00u     /* 15:10 the six inputs, 9:8 software */
+
+/* The TLB */
+#define MIPS_TLB_ENTRIES    64
+#define MIPS_TLB_WIRED      8           /* Random never picks entries 0-7 */
+#define MIPS_LO_N       0x00000800u     /* non-cacheable */
+#define MIPS_LO_D       0x00000400u     /* dirty: writable */
+#define MIPS_LO_V       0x00000200u     /* valid */
+#define MIPS_LO_G       0x00000100u     /* global: any ASID */
+
+/* FCR31 (the R3010's control/status register) */
+#define MIPS_FCR31_RM       0x00000003u
+#define MIPS_FCR31_FLAGS    0x0000007Cu
+#define MIPS_FCR31_ENABLES  0x00000F80u
+#define MIPS_FCR31_CAUSE    0x0001F000u
+#define MIPS_FCR31_UNIMP    0x00020000u     /* "unimplemented operation": the software emulator's */
+#define MIPS_FCR31_C        0x00800000u     /* the compare result: bc1t/bc1f (CpCond1) */
+
+/* The model: what differs between implementations and systems */
+typedef struct {
+    uint32_t prid;                      /* PRId: the R3000A's 0x0230 */
+    int icache_kb, dcache_kb;           /* 0: none; the Indigo's 32 and 32 */
+    int iblock, dblock;                 /* words a miss refills (1, 4, 8, 16, 32: the R3000A's
+                                           reset options; 0 is 1) */
+    bool fpu;                           /* an R3010 on coprocessor 1 */
+    uint32_t fcr0;                      /* its FCR0 (Imp 3; 0 with no FPU) */
+    int fpu_irq;                        /* the interrupt input its interrupt drives (the IP12's 0) */
+} mips_model_t;
+
+/* The machine's side. Addresses are physical, values big-endian numbers of
+ * `size` bytes from that address within one word (1, 2 or 4; stores also
+ * 3: SWL and SWR's three-byte stores). A non-zero return from fetch or read
+ * is a bus error. The callbacks may add wait states to mips_t.clk.
+ */
+typedef struct {
+    void *ctx;
+    int (*fetch)(void *ctx, uint32_t pa, uint32_t *insn);
+    int (*read)(void *ctx, uint32_t pa, int size, uint32_t *value);
+    void (*write)(void *ctx, uint32_t pa, int size, uint32_t value);
+} mips_bus_t;
+
+/* A cache: per word its physical address | 1 while valid (0 invalid) and
+ * its data
+ */
+typedef struct {
+    uint32_t *tag;
+    uint32_t *data;
+    uint32_t mask;                      /* words - 1 (no cache: tag NULL) */
+    uint32_t block;                     /* refill words */
+} mips_cache_t;
+
+typedef struct mips {
+    uint32_t r[32];                     /* r[0] stays 0 */
+    uint32_t hi, lo;
+    uint32_t pc;                        /* the next instruction */
+    uint32_t npc;                       /* the one after it (a branch's target in its delay slot) */
+    bool delay;                         /* pc is a delay slot (the instruction before was a branch
+                                           or jump, taken or not) */
+    /* The load delay: a load (or MFC0, MFC1, CFC1) writes its register after
+       the next instruction has read its operands; the next instruction's
+       own write to it wins. ld_reg 0: none in flight */
+    uint8_t ld_reg, nld_reg;
+    uint32_t ld_val, nld_val;
+    uint64_t clk;                       /* the CPU's clocks since power-on */
+    uint64_t until;                     /* mips_run()'s end (mips_end_run() makes it now) */
+    uint64_t hilo_ready;                /* the clock MULT/DIV's results are there */
+    uint64_t fpu_ready;                 /* ... and the FPU's last operation's */
+
+    /* CP0 */
+    uint32_t index, entrylo, entryhi, context, badvaddr, status, cause, epc;
+    uint64_t random_epoch;              /* the clock Random was 63 */
+    uint8_t irq;                        /* the six interrupt inputs (bit n: Int n), levels */
+    uint8_t cpcond;                     /* the CpCond0-3 inputs (bit n) */
+    struct { uint32_t hi, lo; } tlb[MIPS_TLB_ENTRIES];
+    int8_t tlb_hint[2];                 /* the last entry an instruction fetch / a data access
+                                           matched (-1: none; forgotten when the TLB or ASID changes) */
+
+    mips_cache_t ic, dc;                /* the I- and D-cache */
+    mips_cache_t *icur, *dcur;          /* the ones fetches and data use (swapped by SwC) */
+
+    /* CP1: the R3010. 32 32-bit registers; a double in an even/odd pair, the
+       even one its low word */
+    uint32_t fpr[32];
+    uint32_t fcr31;
+    uint8_t fpu_line;                   /* its interrupt output (bit model.fpu_irq of the inputs) */
+
+    mips_model_t model;
+    mips_bus_t bus;
+
+    uint64_t insns;                     /* instructions executed */
+    uint64_t exceptions;                /* exceptions taken */
+    uint8_t last_exc;                   /* the last one's ExcCode */
+    bool exc_taken;                     /* (the instruction under way took one) */
+    /* A hook before each instruction (NULL: none): traces, breakpoints */
+    void (*hook)(struct mips *m);
+} mips_t;
+
+/* The bytes the caches need (the machine provides them, aligned to 4) */
+uint32_t mips_cache_bytes(const mips_model_t *model);
+/* Power-on: registers 0, the caches invalid, TLB entries that match nothing
+ * (VPNs in kseg0), then the reset exception. cache_mem: mips_cache_bytes()
+ * of them (NULL if that is 0)
+ */
+void mips_init(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *cache_mem);
+/* The reset exception: PC 0xBFC00000, EPC the PC it interrupted, kernel
+ * mode, interrupts off, BEV, SwC 0, TS 0, Random 63; the rest kept
+ */
+void mips_reset(mips_t *m);
+/* Runs until clk reaches `until` (or mips_end_run()); returns the
+ * instructions run
+ */
+uint64_t mips_run(mips_t *m, uint64_t until);
+/* From a bus callback: mips_run() returns after the instruction under way */
+static inline void mips_end_run(mips_t *m) { m->until = 0; }
+/* One instruction (or the exception it, or an interrupt, makes) */
+void mips_step(mips_t *m);
+
+/* The interrupt inputs Int0-5 as a mask (levels; bit n Int n) */
+void mips_set_irq(mips_t *m, uint8_t lines);
+/* A coprocessor condition input CpCond0-3 (CpCond1 is the FPU's C with an FPU) */
+void mips_set_cpcond(mips_t *m, int n, bool level);
+
+static inline uint32_t mips_reg(const mips_t *m, int r) { return m->r[r & 31]; }
+void mips_set_reg(mips_t *m, int r, uint32_t v);
+/* CP0 register n as MFC0 reads it, as MTC0 writes it */
+uint32_t mips_cp0_read(mips_t *m, int n);
+void mips_cp0_write(mips_t *m, int n, uint32_t v);
+/* Random's value now (63 down to 8, one a clock) */
+uint32_t mips_random(const mips_t *m);
+
+/* An instruction as text (LLVM's assembler syntax; branch targets as
+ * addresses from pc), into buf; returns buf
+ */
+char *mips_disasm(uint32_t insn, uint32_t pc, char *buf, int len);

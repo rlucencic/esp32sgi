@@ -1,0 +1,26 @@
+#pragma once
+
+/* What mips.c shares with mips_fpu.c */
+#include "mips.h"
+
+/* Takes an exception: the load in flight completes, EPC/BD from the
+ * instruction under way, the KU/IE stack pushed, PC to the vector (the UTLB
+ * miss vector or the general one)
+ */
+void mips_exception(mips_t *m, int code, bool utlb);
+
+/* The interrupt inputs as Cause.IP shows them (bits 15:10), the FPU's
+ * output included
+ */
+static inline uint32_t mips_ip_lines(const mips_t *m)
+{
+    uint32_t lines = m->irq | (uint32_t)m->fpu_line << (m->model.fpu_irq & 7);
+    return (lines & 0x3F) << 10;
+}
+
+/* The R3010 (mips_fpu.c): COP1's moves and operations with CU1 set and an
+ * FPU fitted (BC1 and LWC1/SWC1 are mips.c's)
+ */
+void mips_fpu_cop1(mips_t *m, uint32_t insn);
+/* Its interrupt output from FCR31 (an enabled cause or UnImp) */
+void mips_fpu_update_line(mips_t *m);
