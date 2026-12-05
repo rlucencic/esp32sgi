@@ -546,7 +546,16 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   `indigo` set (with the window system turned off, LG1 being incomplete)
   [MAME ip12.cpp].
 
-## Where the IP12 PROM and IRIX are (listed, not downloaded)
+## Where the IP12 PROM and IRIX are
+
+(Downloaded 2026-12-05, outside git: MAME's `indigo` set; the Jul 9 Rev C
+dump in the CPU's byte order from nekochan's PROM archive
+(vdheijden-messerli.net/sgistuff/nekochan/prom/, which also keeps IP20 and
+IP24 PROMs); IRIX 5.3 and 4.0.5H CD images from bitsavers
+`bits/SGI/mips/cd/irix_set2`. 5.3's volume directory: sgilabel, io4prom,
+mr, sash.IP4/5/6/7/9, sashARCS, sashIP12, sashIP17. 4.0.5H's: sgilabel,
+ide.IP22, mr, sash.IP5/7/9, sashARCS, sashIP17; its label: "Indigo²
+RealityEngine with MCO, Crimson Extreme & Challenge M only".)
 
 - PROM: MAME's `indigo` and `pi4d35` sets above (MAME publishes only names
   and checksums; the images are Silicon Graphics' copyright and circulate

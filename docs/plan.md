@@ -206,7 +206,13 @@ hinv); SYSID saying no FPU (t_pic, the PROM's hinv).
   2026-12-05 to `~/Development/sgi-dl/2026-12-05/prom/` (the user's call);
   never in git; Rev C in `roms/ip12prom.bin` (gitignored).
 - **IRIX** (never open source): MAME's software list and archive.org items
-  (hardware.md lists them; not downloaded).
+  (hardware.md lists them). Downloaded 2026-12-05 to
+  `~/Development/sgi-dl/2026-12-05/irix/` from bitsavers (the user's
+  pointer, forums.sgi.sh): IRIX 5.3 (813-0119-006, Nov 1994), whose
+  volume header has `sashIP12`, the IP12's standalone shell: phase 5's
+  target; and 4.0.5H (812-0064-018), which its label limits to the Indigo²
+  RealityEngine, Crimson Extreme and Challenge M (no IP12 sash): not the
+  IP12's. Never in git.
 - **Documentation**: no IP12 chip specification (PIC, HPC1.5, INT2, LG1)
   is public; NetBSD's sgimips (BSD) documents them, MAME (BSD-3-Clause) and
   the PROM's behaviour confirm. The Indy's chips have SGI's own specs.
