@@ -52,16 +52,17 @@
 /* The WD33C93A's CLK: 20 MHz (NetBSD, all HPCs; MAME says 10: docs/hardware.md) */
 #define SCSI_HZ         20000000u
 
-/* The clock's year counter: IRIX on the IP12 counts from 1940 (NetBSD's
- * clockvar.h)
+/* The clock's year counter: IRIX 5.3 reads it as years since 1970 (with
+ * 1940, NetBSD's clockvar.h base, its miniroot showed 2026's counter 86 as
+ * 2056, wrapped to 1920: 2026-12-05); NetBSD would read 2026's 56 as 1996
  */
-#define RTC_YEAR_BASE   1940
+#define RTC_YEAR_BASE   1970
 
 /* Absent devices, their first access logged */
 enum {
     DEV_LOCAL, DEV_VME, DEV_GFX, DEV_GIO, DEV_GIO_HPC, DEV_PIC, DEV_HPC, DEV_SEEQ, DEV_SCSI, DEV_DSP,
     DEV_SCC2, DEV_MDAC, DEV_PBUS, DEV_INT2, DEV_SRAM, DEV_PROM_HIGH, DEV_HIGH, DEV_DMA, DEV_WATCHDOG,
-    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR,
+    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR, DEV_LPT,
 };
 
 static const char *const s_dev_names[] = {
@@ -77,6 +78,8 @@ static const char *const s_dev_names[] = {
     "the PIC's watchdog (its period isn't known)",
     "HPC1.5's SCSI DMA to or from an address with no memory (writes dropped, reads all ones)",
     "HPC1.5's SCSI DMA running the other way than the WD33C93A's data phase (it waits)",
+    "the parallel port's external registers (0x1FB80130-13F, NetBSD's HPC1_LPT_DEVREGS at 0x132: latches, no "
+    "printer)",
 };
 
 static void logf_(ip12_t *m, const char *fmt, unsigned a, unsigned b)
@@ -790,6 +793,11 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
         *v = byte_lanes(b, size);
         return 0;
     }
+    if (off >= 0x130 && off < 0x140) {                  /* the parallel port's external registers: latches */
+        note(m, DEV_LPT, pa, false);
+        *v = byte_lanes(m->lpt[off & 15], size);
+        return 0;
+    }
     if (off < 0x180) {
         note(m, DEV_HPC, pa, false);
         return 1;
@@ -872,6 +880,11 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
     if (off >= 0x120 && off < 0x128) {
         wd33c93_write(&m->scsi, (off >> 2) & 1, (uint8_t)v, m->cpu.clk);
         soon(m);
+        return;
+    }
+    if (off >= 0x130 && off < 0x140) {
+        note(m, DEV_LPT, pa, true);
+        m->lpt[off & 15] = (uint8_t)v;
         return;
     }
     if (off < 0x180) {
@@ -1182,6 +1195,7 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     m->local0 = m->local1 = 0;
     memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
     memset(m->mdac, 0, sizeof(m->mdac));
+    memset(m->lpt, 0, sizeof(m->lpt));
     if (kind == IP12_RESET_POWER) {
         memset(m->cfg.sram, 0, IP12_SRAM_WORDS * sizeof(uint32_t));
     }

@@ -45,6 +45,19 @@ static uint8_t mci(scsi_phase_t p)
     }
 }
 
+/* The phase the target requests. A SCSI-2 target stays in (or goes to)
+ * MESSAGE OUT while the initiator asserts ATN; esp32emu's targets go to
+ * COMMAND after IDENTIFY whatever ATN says (scsi.h has no ATN line), so a
+ * target waiting for its command while we assert ATN is taken as still in
+ * MESSAGE OUT: the rest of the messages (the PROM's SDTR after its
+ * Identify) go to it, scsi_message_out() taking them in any phase
+ */
+static scsi_phase_t bus_phase(const wd33c93_t *w)
+{
+    scsi_phase_t p = w->t->phase;
+    return w->atn && p == SCSI_PHASE_COMMAND ? SCSI_PHASE_MSG_OUT : p;
+}
+
 static uint64_t us(const wd33c93_t *w, uint64_t n)
 {
     return n * (w->cfg.time_hz / 1000000u);
@@ -176,7 +189,7 @@ static void idle_bus(wd33c93_t *w, uint64_t at)
         w->done_at = at;
     } else if (!w->req_seen) {
         w->req_seen = true;
-        w->done_status = (uint8_t)(0x88 | mci(w->t->phase));
+        w->done_status = (uint8_t)(0x88 | mci(bus_phase(w)));
         w->done_at = at;
     }
 }
@@ -340,7 +353,7 @@ static void sat(wd33c93_t *w)
     scsi_target_t *t = w->t;
     for (;;) {
         uint8_t cp = w->reg[R_PHASE];
-        scsi_phase_t ph = t->phase;
+        scsi_phase_t ph = bus_phase(w);
         if (cp == 0x60) {                               /* resumed after Command Complete */
             drop(w);
             raise(w, 0x16);
@@ -465,7 +478,7 @@ static void xfer(wd33c93_t *w)
         break;
     case SCSI_PHASE_COMMAND:
     case SCSI_PHASE_MSG_OUT:                            /* the processor's bytes through the data register */
-        while (w->count && t->phase == ph) {
+        while (w->count && bus_phase(w) == ph) {
             if (w->wait != WD_WAIT_WRITE || w->dbr) {
                 w->dbr = true;
                 w->wait = WD_WAIT_WRITE;
@@ -518,7 +531,7 @@ static void xfer(wd33c93_t *w)
         drop(w);
         raise(w, 0x41);
     } else {
-        raise(w, (uint8_t)((w->count == 0 ? 0x18 : 0x48) | mci(t->phase)));
+        raise(w, (uint8_t)((w->count == 0 ? 0x18 : 0x48) | mci(bus_phase(w))));
     }
 }
 
@@ -612,7 +625,7 @@ static void command(wd33c93_t *w, uint8_t cmd, uint64_t now)
             w->done_at = now + us(w, ABORT_SEL_US);
         } else if (w->cmd != C_NONE && w->connected) {  /* a transfer stopped where it is */
             w->fifo_n = 0;
-            raise(w, (uint8_t)(0x28 | mci(w->t->phase)));
+            raise(w, (uint8_t)(0x28 | mci(bus_phase(w))));
         }
         break;
     case C_ATN:
@@ -712,7 +725,7 @@ static void command(wd33c93_t *w, uint8_t cmd, uint64_t now)
         w->req_seen = false;
         w->dbr = false;
         w->wait = WD_WAIT_NONE;
-        w->xphase = w->t->phase;
+        w->xphase = bus_phase(w);
         if (w->xphase == SCSI_PHASE_FREE) {
             drop(w);
             raise(w, 0x41);

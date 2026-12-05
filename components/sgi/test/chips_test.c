@@ -638,6 +638,26 @@ static void test_wd_bus(void)
     CHECK("WD bus: ... then the bus free (0x85)", wd_wait(&w, &t, t + 1000), 0x85);
     CHECK("WD bus: ... disconnected: Transfer Info refused (0x40)",
           (wd_set(&w, 0x18, 0x20, t), wd_wait(&w, &t, t + 1000)), 0x40);
+
+    /* the PROM's synchronous negotiation: Identify and SDTR in one Transfer
+       Info with ATN held (the target stays in Message Out), MESSAGE REJECT */
+    t += 10;
+    wd_set(&w, 0x15, 1, t);
+    wd_set(&w, 0x18, 0x06, t);
+    CHECK("WD bus: SDTR: 0x11", wd_wait(&w, &t, t + 1000), 0x11);
+    CHECK("WD bus: ... 0x8E", wd_wait(&w, &t, t + 1000), 0x8E);
+    wd_tc(&w, 6, t);
+    wd_set(&w, 0x18, 0x20, t);
+    static const uint8_t sdtr[6] = { 0x80, 0x01, 0x03, 0x01, 50, 8 };
+    for (int i = 0; i < 6; i++) {
+        wd_set(&w, 0x19, sdtr[i], t);
+    }
+    CHECK("WD bus: ... all six bytes, then Message In (0x1F)", wd_wait(&w, &t, t + 1000), 0x1F);
+    wd_set(&w, 0x18, 0xA0, t);
+    CHECK("WD bus: ... paused (0x20)", wd_wait(&w, &t, t + 1000), 0x20);
+    CHECK("WD bus: ... MESSAGE REJECT", wd_reg(&w, 0x19, t), 0x07);
+    wd_set(&w, 0x18, 0x03, t);
+    CHECK("WD bus: ... then the command phase's REQ (0x8A)", wd_wait(&w, &t, t + 1000), 0x8A);
 }
 
 int main(void)

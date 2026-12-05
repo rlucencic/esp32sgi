@@ -115,6 +115,7 @@ typedef struct ip12 {
     uint32_t hpc_regs[64];          /* its DMA channels' registers (0x00-0xFF; the SCSI channel's 0x88-0x97 move data) */
     uint32_t hpc_dsp[16];           /* the DSP interface's (0x180-0x1BB: kept, no DSP) */
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F: latches) */
+    uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */
     eeprom93cs56_t eeprom;
     dp8573_t rtc;
     z8530_t scc[2];                 /* 0: the keyboard and mouse (0x1FB80D00), 1: the serial ports */
