@@ -1,0 +1,404 @@
+/*
+ * The IP12's chips on their own, against their data sheets: the 8254 (its
+ * modes' counts and OUT, a cascade, latches and read-back, BCD, formats, a
+ * count changed while counting), the DP8573A (counting and rollovers, the
+ * stopped clock, the time save RAM, the periodic flags, a new clock's
+ * oscillator fail flag), the 93CS56 (its Microwire instructions, write
+ * enable, the busy/ready status, page writes, the protect register), the
+ * WD33C93A (reset statuses, the selection timeout's time, LCI, the address
+ * register's counting, Translate Address).
+ *
+ *   build/chips_test
+ */
+#include <stdio.h>
+#include <string.h>
+#include "pit8254.h"
+#include "dp8573.h"
+#include "eeprom93cs56.h"
+#include "wd33c93.h"
+
+static int s_failed, s_checks;
+
+static void check_(bool ok, const char *what, long got, long want)
+{
+    s_checks++;
+    if (!ok) {
+        s_failed++;
+        printf("  FAILED: %s: got %ld (0x%lX), want %ld (0x%lX)\n", what, got, got, want, want);
+    }
+}
+
+#define CHECK(what, got, want) do { long g_ = (long)(got), w_ = (long)(want); check_(g_ == w_, what, g_, w_); } while (0)
+
+/* ---- 8254 ---- */
+
+static pit8254_t s_pit;
+
+/* A counter's count through the latch command, two-byte format */
+static unsigned latched(int c, uint64_t t)
+{
+    pit8254_write(&s_pit, 3, (uint8_t)(c << 6), t);
+    unsigned lo = pit8254_read(&s_pit, c, t);
+    return lo | (unsigned)pit8254_read(&s_pit, c, t) << 8;
+}
+
+static void program(int c, int mode, unsigned n, uint64_t t)
+{
+    pit8254_write(&s_pit, 3, (uint8_t)(c << 6 | 0x30 | mode << 1), t);
+    pit8254_write(&s_pit, c, (uint8_t)n, t);
+    pit8254_write(&s_pit, c, (uint8_t)(n >> 8), t);
+}
+
+static void test_pit(void)
+{
+    /* counter 2: a pulse every 10 units; 0 and 1 from its OUT */
+    const pit8254_clock_t clk[3] = { { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = 10 } };
+    pit8254_init(&s_pit, clk);
+
+    /* mode 2, 5: loaded at the next pulse (10), 5 4 3 2 1 (OUT low), 5 ... */
+    program(2, 2, 5, 3);
+    CHECK("mode 2: OUT high after the control word", pit8254_out(&s_pit, 2, 5), 1);
+    CHECK("mode 2: the count at its load", latched(2, 10), 5);
+    CHECK("mode 2: one pulse later", latched(2, 25), 4);
+    CHECK("mode 2: at 1", latched(2, 50), 1);
+    CHECK("mode 2: OUT low at 1", pit8254_out(&s_pit, 2, 55), 0);
+    CHECK("mode 2: reloaded", latched(2, 60), 5);
+    CHECK("mode 2: OUT high again", pit8254_out(&s_pit, 2, 60), 1);
+    CHECK("mode 2: the next rise after 0", pit8254_next_rise(&s_pit, 2, 0), 60);
+    CHECK("mode 2: rises by 1000", pit8254_rises(&s_pit, 2, 1000), (1000 / 10 - 0) / 5);
+    /* a count written while counting: from the end of the cycle */
+    program(2, 2, 5, 3);                                /* (back to a known phase: loads at 10) */
+    pit8254_write(&s_pit, 2, 8, 33);
+    pit8254_write(&s_pit, 2, 0, 33);
+    CHECK("mode 2: a new count waits for the cycle's end", latched(2, 50), 1);
+    CHECK("mode 2: the new count from the reload", latched(2, 60), 8);
+    CHECK("mode 2: and on", latched(2, 130), 1);
+
+    /* the cascade: counter 2 by 5 (a fall every 50), counter 0 mode 2 by 3 */
+    program(2, 2, 5, 3);                                /* falls at 50, 100, 150 ... */
+    program(0, 2, 3, 3);                                /* loaded at the fall at 50: 3 2 1 3: rises at 200 */
+    CHECK("cascade: counter 0 loaded by counter 2's first fall", latched(0, 60), 3);
+    CHECK("cascade: counter 0 after two more falls", latched(0, 160), 1);
+    CHECK("cascade: counter 0's first rise", pit8254_next_rise(&s_pit, 0, 60), 200);
+    CHECK("cascade: its next", pit8254_next_rise(&s_pit, 0, 200), 350);
+
+    /* mode 0: OUT low, high N + 1 pulses after the count, stays high */
+    program(1, 0, 3, 203);                              /* counter 1: pulses (counter 2's falls) at 250, 300 ... */
+    CHECK("mode 0: OUT low", pit8254_out(&s_pit, 1, 210), 0);
+    CHECK("mode 0: still low at 1", pit8254_out(&s_pit, 1, 399), 0);
+    CHECK("mode 0: high at the terminal count, N + 1 pulses after the write", pit8254_out(&s_pit, 1, 400), 1);
+    CHECK("mode 0: the rise's time", pit8254_next_rise(&s_pit, 1, 210), 400);
+    CHECK("mode 0: no other rise", pit8254_next_rise(&s_pit, 1, 400), UINT64_MAX);
+    CHECK("mode 0: counting on past 0", latched(1, 450), 0xFFFF);
+
+    /* the latch holds while time passes; read-back status */
+    pit8254_init(&s_pit, clk);
+    program(2, 2, 100, 0);                              /* loaded at 10 */
+    pit8254_write(&s_pit, 3, 0x80, 205);                /* latch counter 2: 100 - 19 */
+    unsigned lo = pit8254_read(&s_pit, 2, 900);
+    unsigned hi = pit8254_read(&s_pit, 2, 900);
+    CHECK("latch: the count when latched", lo | hi << 8, 81);
+    pit8254_write(&s_pit, 3, 0xE8, 905);                /* read-back: count and status, counter 2 */
+    CHECK("read-back: the status first", pit8254_read(&s_pit, 2, 905), 0x80 | 0x34);
+    lo = pit8254_read(&s_pit, 2, 905);
+    hi = pit8254_read(&s_pit, 2, 905);
+    CHECK("read-back: then the count", lo | hi << 8, 100 - 89 % 100);
+    pit8254_write(&s_pit, 3, 0xB4, 910);                /* a control word: null count until loaded */
+    pit8254_write(&s_pit, 2, 50, 910);
+    pit8254_write(&s_pit, 2, 0, 910);
+    pit8254_write(&s_pit, 3, 0xE8 | 0x20, 912);         /* status only */
+    CHECK("read-back: null count before the load", pit8254_read(&s_pit, 2, 912) & 0x40, 0x40);
+    pit8254_write(&s_pit, 3, 0xE8 | 0x20, 925);
+    CHECK("read-back: none after", pit8254_read(&s_pit, 2, 925) & 0x40, 0);
+
+    /* BCD, LSB-only and MSB-only formats, mode 3 */
+    pit8254_write(&s_pit, 3, 0xB5, 1000);               /* counter 2, mode 2, BCD */
+    pit8254_write(&s_pit, 2, 0x10, 1000);
+    pit8254_write(&s_pit, 2, 0x00, 1000);               /* 10 in BCD */
+    CHECK("BCD: 10", latched(2, 1010), 0x0010);
+    CHECK("BCD: 9", latched(2, 1020), 0x0009);
+    pit8254_write(&s_pit, 3, 0x94, 1100);               /* LSB only, mode 2: 7 */
+    pit8254_write(&s_pit, 2, 7, 1100);
+    pit8254_write(&s_pit, 3, 0x80, 1110);
+    CHECK("LSB only: the count", pit8254_read(&s_pit, 2, 1110), 7);
+    pit8254_write(&s_pit, 3, 0xA4, 1200);               /* MSB only: 0x0200 */
+    pit8254_write(&s_pit, 2, 2, 1200);
+    pit8254_write(&s_pit, 3, 0x80, 1210);
+    CHECK("MSB only: the count's high byte", pit8254_read(&s_pit, 2, 1210), 2);
+    program(2, 3, 4, 1300);                             /* square wave by 4: high 2, low 2 */
+    CHECK("mode 3: high", pit8254_out(&s_pit, 2, 1315), 1);
+    CHECK("mode 3: low at half", pit8254_out(&s_pit, 2, 1330), 0);
+    CHECK("mode 3: high again", pit8254_out(&s_pit, 2, 1350), 1);
+    CHECK("mode 3: rises every 4 pulses", pit8254_rises(&s_pit, 2, 1310 + 400) - pit8254_rises(&s_pit, 2, 1310), 10);
+    program(2, 3, 5, 1400);                             /* odd: high 3, low 2 */
+    CHECK("mode 3, odd: high for 3", pit8254_out(&s_pit, 2, 1430), 1);
+    CHECK("mode 3, odd: low after", pit8254_out(&s_pit, 2, 1440), 0);
+}
+
+/* ---- DP8573A ---- */
+
+static void test_rtc(void)
+{
+    dp8573_t c;
+    const uint64_t hz = 1000;                           /* (a millisecond a unit) */
+    dp8573_init(&c, hz, 1796515199, 1940, 0);           /* 2026-12-05 23:59:59 UTC, a Saturday */
+    CHECK("clock: seconds", dp8573_read(&c, 6, 0), 0x59);
+    CHECK("clock: hours", dp8573_read(&c, 8, 0), 0x23);
+    CHECK("clock: day", dp8573_read(&c, 9, 0), 0x05);
+    CHECK("clock: month", dp8573_read(&c, 10, 0), 0x12);
+    CHECK("clock: year (from 1940)", dp8573_read(&c, 11, 0), 0x86);
+    CHECK("clock: day of week (Sunday 1)", dp8573_read(&c, 14, 0), 7);
+    dp8573_read(&c, 3, 0);                              /* (the flags cleared) */
+    CHECK("clock: a second on: midnight", dp8573_read(&c, 8, 1000), 0x00);
+    CHECK("clock: the next day", dp8573_read(&c, 9, 1000), 0x06);
+    CHECK("clock: Sunday", dp8573_read(&c, 14, 1000), 1);
+    CHECK("clock: the periodic flags set (min, 10 s, s, 100 ms, 10 ms, 1 ms)", dp8573_read(&c, 3, 1000) & 0x3F, 0x3F);
+    CHECK("clock: and cleared by the read", dp8573_read(&c, 3, 1000) & 0x3F, 0);
+    CHECK("clock: hundredths", dp8573_read(&c, 5, 1250), 0x25);
+    /* stop, set, start */
+    dp8573_write(&c, 0, 0x40, 2000);                    /* RS = 1 */
+    uint8_t rtmr = dp8573_read(&c, 1, 2000);
+    dp8573_write(&c, 1, rtmr & ~0x08, 2000);            /* stopped */
+    dp8573_write(&c, 0, 0x00, 2000);
+    dp8573_write(&c, 6, 0x30, 2000);
+    CHECK("clock: stopped", dp8573_read(&c, 6, 9000), 0x30);
+    dp8573_write(&c, 0, 0x40, 9000);
+    dp8573_write(&c, 1, rtmr, 9000);
+    dp8573_write(&c, 0, 0x00, 9000);
+    CHECK("clock: started again", dp8573_read(&c, 6, 11000), 0x32);
+    /* the time save RAM: follows, then frozen */
+    dp8573_write(&c, 4, 0x80, 11000);
+    CHECK("clock: time save follows", dp8573_read(&c, 0x19, 12000), 0x33);
+    dp8573_write(&c, 4, 0x00, 12000);
+    CHECK("clock: time save frozen", dp8573_read(&c, 0x19, 20000), 0x33);
+    CHECK("clock: RAM", (dp8573_write(&c, 0x1E, 0xA5, 20000), dp8573_read(&c, 0x1E, 20000)), 0xA5);
+    /* February 29th while the leap year counter is 0 */
+    dp8573_t l;
+    dp8573_init(&l, hz, 1709251199, 1940, 0);           /* 2024-02-29 23:59:59 */
+    CHECK("clock: February 29th", dp8573_read(&l, 9, 0), 0x29);
+    CHECK("clock: then March 1st", dp8573_read(&l, 10, 1000) << 8 | dp8573_read(&l, 9, 1000), 0x0301);
+    /* a new clock: stopped, the oscillator flagged until started */
+    dp8573_t n;
+    dp8573_init(&n, hz, -1, 1940, 0);
+    CHECK("new clock: oscillator failed", dp8573_read(&n, 3, 0) & 0x40, 0x40);
+    CHECK("new clock: not counting", dp8573_read(&n, 6, 5000), 0);
+    dp8573_write(&n, 0, 0x40, 5000);
+    dp8573_write(&n, 1, 0x08, 5000);
+    dp8573_write(&n, 0, 0x00, 5000);
+    CHECK("new clock: started, the flag cleared", dp8573_read(&n, 3, 5000) & 0x40, 0);
+    CHECK("new clock: counting", dp8573_read(&n, 6, 7000), 2);
+}
+
+/* ---- 93CS56 ---- */
+
+static eeprom93cs56_t s_ee;
+static uint64_t s_t;
+static bool s_pre;
+
+static void pins(bool s, bool c, bool d)
+{
+    eeprom93cs56_pins(&s_ee, s, c, d, s_pre, true, s_t++);
+}
+
+/* An instruction: the start bit, 2 opcode bits, 8 address bits (S left high) */
+static void instr(unsigned op, unsigned addr)
+{
+    pins(false, false, false);
+    pins(true, false, false);
+    unsigned bits = 1u << 10 | op << 8 | (addr & 0xFF);
+    for (int i = 10; i >= 0; i--) {
+        bool d = (bits >> i) & 1;
+        pins(true, false, d);
+        pins(true, true, d);
+    }
+}
+
+static void data_out(uint16_t v)
+{
+    for (int i = 15; i >= 0; i--) {
+        bool d = (v >> i) & 1;
+        pins(true, false, d);
+        pins(true, true, d);
+    }
+}
+
+static unsigned read_bits(int n)
+{
+    unsigned v = 0;
+    for (int i = 0; i < n; i++) {
+        pins(true, false, false);
+        pins(true, true, false);
+        v = v << 1 | eeprom93cs56_q(&s_ee, s_t);
+    }
+    return v;
+}
+
+static unsigned ee_read(unsigned addr)
+{
+    instr(2, addr);
+    unsigned dummy = eeprom93cs56_q(&s_ee, s_t);
+    unsigned v = read_bits(16);
+    pins(false, false, false);
+    return dummy << 16 | v;
+}
+
+static void ee_end_write(void)
+{
+    pins(false, false, false);                          /* S low: the cycle starts */
+}
+
+static void test_eeprom(void)
+{
+    static uint16_t words[128];
+    for (int i = 0; i < 128; i++) {
+        words[i] = (uint16_t)(0x1100 + i);
+    }
+    eeprom93cs56_init(&s_ee, words, 50);
+    s_t = 0;
+    CHECK("93CS56: READ (the dummy 0, the word)", ee_read(5), 0x1105);
+    instr(1, 5);                                        /* WRITE before WEN: ignored */
+    data_out(0xBEEF);
+    ee_end_write();
+    CHECK("93CS56: no write before WEN", words[5], 0x1105);
+    instr(0, 0xC0);                                     /* WEN */
+    pins(false, false, false);
+    instr(1, 5);
+    data_out(0xBEEF);
+    ee_end_write();
+    CHECK("93CS56: WRITE", words[5], 0xBEEF);
+    pins(true, false, false);
+    CHECK("93CS56: busy while S is high", eeprom93cs56_q(&s_ee, s_t), 0);
+    s_t += 60;
+    CHECK("93CS56: then ready", eeprom93cs56_q(&s_ee, s_t), 1);
+    pins(false, false, false);
+    /* sequential read: the next word follows without a dummy bit */
+    instr(2, 5);
+    read_bits(16);
+    CHECK("93CS56: sequential read's next word", read_bits(16), 0x1106);
+    pins(false, false, false);
+    /* PAWRITE: four words, A1-A0 counting */
+    instr(3, 0x22);
+    data_out(0xA0A0);
+    data_out(0xA1A1);
+    data_out(0xA2A2);
+    data_out(0xA3A3);
+    ee_end_write();
+    s_t += 60;
+    CHECK("93CS56: PAWRITE's third word wraps to the page's start", words[0x20], 0xA2A2);
+    CHECK("93CS56: PAWRITE's first word", words[0x22], 0xA0A0);
+    /* the protect register: PRREAD (all ones, flag 1: cleared) */
+    s_pre = true;
+    instr(2, 0);
+    eeprom93cs56_q(&s_ee, s_t);
+    CHECK("93CS56: PRREAD", read_bits(9), 0x1FF);
+    pins(false, false, false);
+    instr(0, 0xC0);                                     /* PREN */
+    pins(false, false, false);
+    instr(1, 0x40);                                     /* PRWRITE: 0x40 up protected */
+    ee_end_write();
+    s_t += 60;
+    s_pre = false;
+    instr(1, 0x41);
+    data_out(0x1234);
+    ee_end_write();
+    s_t += 60;
+    CHECK("93CS56: a protected word unchanged", words[0x41], 0x1141);
+    instr(1, 0x3F);
+    data_out(0x1234);
+    ee_end_write();
+    s_t += 60;
+    CHECK("93CS56: below the protected area written", words[0x3F], 0x1234);
+    instr(0, 0x00);                                     /* WDS */
+    pins(false, false, false);
+    instr(1, 0x10);
+    data_out(0x5555);
+    ee_end_write();
+    CHECK("93CS56: no write after WDS", words[0x10], 0x1110);
+}
+
+/* ---- WD33C93A ---- */
+
+static int s_wd_irqs;
+
+static void wd_irq(void *ctx, bool on)
+{
+    (void)ctx;
+    s_wd_irqs += on;
+}
+
+static uint8_t wd_reg(wd33c93_t *w, uint8_t r, uint64_t t)
+{
+    wd33c93_write(w, 0, r, t);
+    return wd33c93_read(w, 1, t);
+}
+
+static void wd_set(wd33c93_t *w, uint8_t r, uint8_t v, uint64_t t)
+{
+    wd33c93_write(w, 0, r, t);
+    wd33c93_write(w, 1, v, t);
+}
+
+static void test_wd(void)
+{
+    wd33c93_t w;
+    const wd33c93_config_t cfg = { .clock_hz = 20000000, .time_hz = 1000000, .irq = wd_irq };
+    wd33c93_init(&w, &cfg);
+    wd33c93_reset(&w, 0);
+    CHECK("WD: INT after the hardware reset", wd33c93_read(&w, 0, 0) & 0x80, 0x80);
+    CHECK("WD: its status 0x00", wd_reg(&w, 0x17, 0), 0x00);
+    CHECK("WD: INT cleared by the status read", wd33c93_read(&w, 0, 0) & 0x80, 0);
+    /* the address register counts on (and the read of 0x17 left it at 0x18) */
+    wd_set(&w, 0x03, 0x11, 1);
+    wd33c93_write(&w, 1, 0x22, 1);                      /* register 4 */
+    CHECK("WD: the address counts on", wd_reg(&w, 0x04, 1), 0x22);
+    /* Reset with advanced features */
+    wd_set(&w, 0x00, 0x08, 10);
+    wd_set(&w, 0x18, 0x00, 10);
+    CHECK("WD: CIP while the command runs", wd33c93_read(&w, 0, 11) & 0x10, 0x10);
+    wd33c93_sync(&w, 100);
+    CHECK("WD: Reset with EAF: 0x01", wd_reg(&w, 0x17, 100), 0x01);
+    CHECK("WD: registers 01-16 cleared", wd_reg(&w, 0x03, 100), 0);
+    /* a selection nobody answers: timeout register x 80 / 20 MHz ms */
+    wd_set(&w, 0x02, 25, 200);                          /* 100 ms */
+    wd_set(&w, 0x15, 3, 200);
+    wd_set(&w, 0x18, 0x07, 200);
+    CHECK("WD: BSY while selecting", wd33c93_read(&w, 0, 300) & 0x20, 0x20);
+    CHECK("WD: when the timeout comes", wd33c93_next_event(&w), 200 + 100000);
+    wd_set(&w, 0x18, 0x07, 1000);                       /* a command while BSY: ignored */
+    CHECK("WD: LCI", wd33c93_read(&w, 0, 1000) & 0x40, 0x40);
+    wd33c93_sync(&w, 100200);
+    CHECK("WD: INT at the timeout", wd33c93_read(&w, 0, 100200) & 0x80, 0x80);
+    CHECK("WD: status 0x42", wd_reg(&w, 0x17, 100200), 0x42);
+    /* a command while INT is pending: LCI; an initiator's command disconnected: 0x40 */
+    wd_set(&w, 0x18, 0x04, 100300);
+    wd33c93_sync(&w, 100400);
+    wd_set(&w, 0x18, 0x00, 100400);
+    CHECK("WD: a command while INT is set: LCI", wd33c93_read(&w, 0, 100400) & 0x40, 0x40);
+    CHECK("WD: Disconnect while disconnected: 0x40", wd_reg(&w, 0x17, 100400), 0x40);
+    /* Translate Address: 17 sectors, 4 heads, 100 cylinders; block 1000 */
+    wd_set(&w, 0x03, 17, 100500);
+    wd_set(&w, 0x04, 4, 100500);
+    wd_set(&w, 0x05, 0, 100500);
+    wd_set(&w, 0x06, 100, 100500);
+    wd_set(&w, 0x07, 0, 100500);
+    wd_set(&w, 0x08, 0, 100500);
+    wd_set(&w, 0x09, 0x03, 100500);
+    wd_set(&w, 0x0A, 0xE8, 100500);
+    wd_set(&w, 0x18, 0x18, 100500);
+    wd33c93_sync(&w, 100600);
+    CHECK("WD: Translate Address's status", wd_reg(&w, 0x17, 100600), 0x15);
+    CHECK("WD: its sector", wd_reg(&w, 0x0B, 100600), 1000 % 17);
+    CHECK("WD: its head", wd_reg(&w, 0x0C, 100600), 1000 / 17 % 4);
+    CHECK("WD: its cylinder", wd_reg(&w, 0x0E, 100600), 1000 / 68);
+    CHECK("WD: an undefined register reads all ones", wd_reg(&w, 0x1A, 100600), 0xFF);
+}
+
+int main(void)
+{
+    test_pit();
+    test_rtc();
+    test_eeprom();
+    test_wd();
+    printf("chips: %d checks, %d failed\n", s_checks, s_failed);
+    return s_failed ? 1 : 0;
+}
