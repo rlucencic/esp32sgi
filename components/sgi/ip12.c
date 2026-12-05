@@ -68,12 +68,12 @@ static const char *const s_dev_names[] = {
     "local memory no bank covers", "VME space",
     "graphics (GR2 at 0x1F000000, LG1 at 0x1F3F0000: no board, reads all ones, writes go nowhere)",
     "the GIO expansion slots", "a GIO card's HPC (0x1F900000-0x1FB7FFFF)", "a PIC address with no register",
-    "an HPC1.5 address with no register", "the Seeq 8003 Ethernet chip", "the WD33C93A SCSI chip",
+    "an HPC1.5 address with no register", "(unused)", "the WD33C93A SCSI chip",
     "the DSP56001 (its interface's registers and its SRAM are kept; it doesn't run)",
     "the third SCC (the 4D/3x's: absent on an Indigo, its PBUS cycles go nowhere)", "the headphone gain MDACs",
     "a PBUS address with nothing known there", "an INT2 address with no register", "the DSP's SRAM",
     "the boot PROM's space past 256 KB", "physical space above 0x20000000",
-    "HPC1.5's Ethernet and parallel DMA (their registers are kept, no data moves)",
+    "HPC1.5's parallel port DMA (its registers are kept, no data moves)",
     "the PIC's watchdog (its period isn't known)",
     "HPC1.5's SCSI DMA to or from an address with no memory (writes dropped, reads all ones)",
     "HPC1.5's SCSI DMA running the other way than the WD33C93A's data phase (it waits)",
@@ -635,6 +635,121 @@ static void scsi_trace_int(void *ctx, uint8_t status)
     }
 }
 
+/* ---- HPC1.5's Ethernet channels and the Seeq 8003 (NetBSD's if_sq.c and
+ * hpcreg.h for HPC1): transmit 0x0C the current buffer, 0x10 the next
+ * descriptor, 0x14 the byte count, 0x20 the current descriptor, 0x24/0x28
+ * the current and previous first buffers, 0x34 its control (22 active,
+ * 23:16 the Seeq's transmit status); receive 0x38 its control (14 active,
+ * 15:8 the receive status), 0x48 the byte count, 0x4C the buffer, 0x50 the
+ * next descriptor, 0x54 the current one; 0x3C the Ethernet control (0
+ * resets the chip and the channels, 1 the interrupt pending, written 1 to
+ * clear; 2 and 3 kept: NetBSD calls 2 external loopback, MAME "normal").
+ * Transmit descriptors: the byte count (13 bits; 31 the end of a packet, 15
+ * an interrupt when done), the buffer (31 the end of the chain), the next
+ * descriptor; the channel leaves the next descriptor register at the first
+ * one it hasn't done. The segment has no other station (ours, until a host
+ * network comes: TODO.md): a frame goes out with no collision, none comes
+ * in. The interrupt: INT2's local 0 bit 3 ---- */
+
+#define HPC_ENX_CBUF    (0x0C >> 2)
+#define HPC_ENX_NDBP    (0x10 >> 2)
+#define HPC_ENX_BC      (0x14 >> 2)
+#define HPC_ENX_CDP     (0x20 >> 2)
+#define HPC_ENX_CTL     (0x34 >> 2)
+#define HPC_ENR_CTL     (0x38 >> 2)
+#define HPC_EN_RESET    (0x3C >> 2)
+#define ENX_ACTIVE      0x00400000u
+#define ENR_ACTIVE      0x00004000u
+#define HDD_EOP         0x80000000u
+#define HDD_INTR        0x00008000u
+
+static void enet_irq(ip12_t *m)
+{
+    if (seeq8003_int(&m->seeq)) {
+        m->enet_pending = true;
+    }
+    uint8_t l0 = (uint8_t)((m->local0 & ~0x08) | (m->enet_pending ? 0x08 : 0));
+    if (l0 != m->local0) {
+        m->local0 = l0;
+        update_irq(m);
+    }
+}
+
+static void enet_transmit(ip12_t *m)
+{
+    uint32_t *r = m->hpc_regs;
+    for (int guard = 0; (r[HPC_ENX_CTL] & ENX_ACTIVE) && guard < 4096; guard++) {
+        uint32_t d = r[HPC_ENX_NDBP] & 0x0FFFFFFFu;
+        uint32_t ctl = phys_word(m, d), buf = phys_word(m, d + 4), next = phys_word(m, d + 8);
+        uint32_t n = ctl & 0x1FFF;
+        r[HPC_ENX_CDP] = d;
+        r[HPC_ENX_CBUF] = (buf & HDD_EOX) | ((buf + n) & 0x0FFFFFFFu);
+        r[HPC_ENX_BC] = 0;
+        r[HPC_ENX_NDBP] = next & 0x0FFFFFFFu;
+        m->enet_frame += n;
+        if (ctl & HDD_EOP) {                            /* the frame out on the wire */
+            seeq8003_frame_sent(&m->seeq, SEEQ_TXSTAT_GOOD);
+            m->enet_tx_status = SEEQ_TXSTAT_GOOD;
+            m->enet_frames++;
+            m->enet_frame = 0;
+        }
+        if (ctl & HDD_INTR) {
+            m->enet_pending = true;
+        }
+        if (buf & HDD_EOX) {
+            r[HPC_ENX_CTL] &= ~ENX_ACTIVE;
+        }
+    }
+    enet_irq(m);
+}
+
+static uint32_t enet_read(ip12_t *m, uint32_t reg)
+{
+    uint32_t *r = m->hpc_regs;
+    switch (reg) {
+    case HPC_ENX_CTL:
+        return (r[reg] & ENX_ACTIVE) | (uint32_t)m->enet_tx_status << 16;
+    case HPC_ENR_CTL:
+        return (r[reg] & ENR_ACTIVE) | (uint32_t)m->enet_rx_status << 8;
+    case HPC_EN_RESET:
+        return (r[reg] & 0x0C) | (m->enet_pending ? 0x02 : 0) | (r[reg] & 0x01);
+    default:
+        return r[reg];
+    }
+}
+
+static void enet_write(ip12_t *m, uint32_t reg, uint32_t v)
+{
+    uint32_t *r = m->hpc_regs;
+    switch (reg) {
+    case HPC_ENX_CTL:
+        r[reg] = v & ENX_ACTIVE;
+        if (v & ENX_ACTIVE) {
+            enet_transmit(m);
+        }
+        return;
+    case HPC_ENR_CTL:
+        r[reg] = v & ENR_ACTIVE;                        /* (armed: no frame comes) */
+        return;
+    case HPC_EN_RESET:
+        if (v & 0x01) {                                 /* the chip and both channels */
+            seeq8003_reset(&m->seeq);
+            r[HPC_ENX_CTL] = r[HPC_ENR_CTL] = 0;
+            m->enet_tx_status = m->enet_rx_status = 0;
+            m->enet_frame = 0;
+        }
+        if (v & 0x02) {
+            m->enet_pending = false;
+        }
+        r[reg] = v & 0x0D;
+        enet_irq(m);
+        return;
+    default:
+        r[reg] = v;
+        return;
+    }
+}
+
 /* ---- HPC1.5 (0x1FB80000) and its PBUS ---- */
 
 /* The aux register's EEPROM lines: 0 PRE (and the console LED), 1 CS, 2
@@ -660,12 +775,14 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
             *v = lanes_get(0x40u | (m->hpc_endian & 0x3F), pa, size);   /* 7:6 revision 1: HPC1.5 */
             return 0;
         }
-        *v = lanes_get(m->hpc_regs[off >> 2], pa, size);
+        *v = lanes_get(off < 0x58 ? enet_read(m, off >> 2) : m->hpc_regs[off >> 2], pa, size);
         return 0;
     }
-    if (off < 0x120) {
-        note(m, DEV_SEEQ, pa, false);
-        return 1;
+    if (off < 0x120) {                                  /* the Seeq 8003: register n at 0x100 + 4n */
+        uint8_t b = seeq8003_read(&m->seeq, (int)((off >> 2) & 7));
+        enet_irq(m);
+        *v = byte_lanes(b, size);
+        return 0;
     }
     if (off >= 0x120 && off < 0x128) {                  /* the WD33C93A: A0 = address bit 2 */
         uint8_t b = wd33c93_read(&m->scsi, (off >> 2) & 1, m->cpu.clk);
@@ -738,17 +855,18 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
             soon(m);
             return;
         }
+        if (off < 0x58) {                               /* the Ethernet channels */
+            enet_write(m, off >> 2, nv);
+            return;
+        }
         *r = nv;
-        /* a DMA channel started: Ethernet TX (0x34 bit 22), RX (0x38 bit 14),
-           parallel (0xB4): nothing moves yet */
-        if (((off & ~3u) == 0x34 && (*r & 0x400000)) || ((off & ~3u) == 0x38 && (*r & 0x4000)) ||
-            ((off & ~3u) == 0xB4 && (*r & 0x80))) {
+        if ((off & ~3u) == 0xB4 && (*r & 0x80)) {       /* the parallel port's channel started: nothing moves */
             note(m, DEV_DMA, pa, true);
         }
         return;
     }
     if (off < 0x120) {
-        write_error(m, DEV_SEEQ, pa);
+        seeq8003_write(&m->seeq, (int)((off >> 2) & 7), (uint8_t)v);
         return;
     }
     if (off >= 0x120 && off < 0x128) {
@@ -1055,6 +1173,10 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     m->hpc_endian = 0;
     memset(m->hpc_regs, 0, sizeof(m->hpc_regs));
     aux_write(m, 0);
+    seeq8003_reset(&m->seeq);
+    m->enet_pending = false;
+    m->enet_tx_status = m->enet_rx_status = 0;
+    m->enet_frame = 0;
     z8530_reset(&m->scc[0], m->cpu.clk);
     z8530_reset(&m->scc[1], m->cpu.clk);
     m->local0 = m->local1 = 0;

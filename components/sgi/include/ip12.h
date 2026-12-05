@@ -20,11 +20,13 @@
  * the DSP's SRAM (as memory: the DSP56001 doesn't run, so the PROM finds no
  * audio processor).
  *
+ * The Seeq 8003 Ethernet chip (seeq8003.h) with HPC1.5's Ethernet channels,
+ * on a segment with no other station (frames leave, none come in).
+ *
  * Not emulated yet (each answers as absent hardware: a read is a bus error,
- * a write the PIC's bus error interrupt; the first access logged): the Seeq
- * 8003 Ethernet chip, graphics (LG1 / GR2) and GIO cards, VME. HPC1.5's
- * Ethernet and parallel DMA channels and DSP interface keep their registers
- * but move no data; the
+ * a write the PIC's bus error interrupt; the first access logged): graphics
+ * (LG1 / GR2) and GIO cards, VME. HPC1.5's parallel DMA channel and DSP
+ * interface keep their registers but move no data; the
  * headphone gain MDACs are latches with nothing behind.
  *
  * Time: the CPU's clocks (mips_t.clk) since power-on, 33 MHz.
@@ -38,6 +40,7 @@
 #include "eeprom93cs56.h"
 #include "z8530.h"
 #include "wd33c93.h"
+#include "seeq8003.h"
 #include "sgi.h"
 
 #define IP12_BANKS          4       /* the PIC decodes four; an Indigo has sockets for three */
@@ -116,6 +119,11 @@ typedef struct ip12 {
     dp8573_t rtc;
     z8530_t scc[2];                 /* 0: the keyboard and mouse (0x1FB80D00), 1: the serial ports */
     wd33c93_t scsi;                 /* the WD33C93A (0x1FB80120: A0 is address bit 2) */
+    seeq8003_t seeq;                /* the Ethernet chip (0x1FB80100: register n at +4n) */
+    bool enet_pending;              /* HPC1.5's Ethernet interrupt (0x3C bit 1) */
+    uint8_t enet_tx_status, enet_rx_status;     /* the Seeq's last statuses as the HPC latched them */
+    uint32_t enet_frame;            /* the frame going out: its bytes so far */
+    uint32_t enet_frames;           /* frames sent */
     uint64_t next_event;
     bool reset_pending;
     bool stop;                      /* set with mips_end_run(): ip12_run() returns (a breakpoint) */
