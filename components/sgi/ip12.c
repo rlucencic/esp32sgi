@@ -23,6 +23,7 @@
 #define WAIT_PROM       12
 #define WAIT_PIC        4
 #define WAIT_HPC        8
+#define WAIT_GFX        8               /* LG1 over GIO (ours) */
 
 /* The PIC's mode register (read only): the R3000A's reset modes, its bits
  * active low as the PROM reads them (refill words = 4 << (~MODE & 3) for
@@ -67,7 +68,7 @@ enum {
 
 static const char *const s_dev_names[] = {
     "local memory no bank covers", "VME space",
-    "graphics (GR2 at 0x1F000000, LG1 at 0x1F3F0000: no board, reads all ones, writes go nowhere)",
+    "graphics with no board there (GR2 at 0x1F000000, LG1's heads at 0x1F3F0000, 0x1F3F8000): reads all ones, writes go nowhere",
     "the GIO expansion slots", "a GIO card's HPC (0x1F900000-0x1FB7FFFF)", "a PIC address with no register",
     "an HPC1.5 address with no register", "(unused)", "the WD33C93A SCSI chip",
     "the DSP56001 (its interface's registers and its SRAM are kept; it doesn't run)",
@@ -155,7 +156,7 @@ static void update_irq(ip12_t *m)
 {
     uint8_t map = 0;                                    /* (VME's requests: none on an Indigo) */
     uint8_t l0 = (uint8_t)(m->local0 | ((map & m->map_mask0) ? 0x80 : 0));
-    uint8_t l1 = (uint8_t)(m->local1 | ((map & m->map_mask1) ? 0x08 : 0));
+    uint8_t l1 = (uint8_t)(m->local1 | ((map & m->map_mask1) ? 0x08 : 0) | (m->vr_pending ? 0x80 : 0));
     uint8_t lines = (uint8_t)(((l0 & m->local0_mask) ? 0x02 : 0) | ((l1 & m->local1_mask) ? 0x04 : 0) |
                               (m->timer[0] ? 0x08 : 0) | (m->timer[1] ? 0x10 : 0) | (m->bus_error ? 0x20 : 0));
     mips_set_irq(&m->cpu, lines);
@@ -176,6 +177,9 @@ static void plan_events(ip12_t *m)
     uint64_t k = sgikbd_next_event(&m->kbd);            /* (auto-repeat) */
     if (k != UINT64_MAX && k * m->clk_us < t) {
         t = k * m->clk_us;
+    }
+    if (m->cfg.gfx && m->next_vblank < t) {
+        t = m->next_vblank;
     }
     for (int i = 0; i < 2; i++) {
         uint64_t s = escc_next_event(&m->scc[i]);
@@ -217,6 +221,15 @@ static void events(ip12_t *m)
     }
     sgikbd_sync(&m->kbd, now_us(m));
     scc_after(m);
+    if (m->cfg.gfx && m->cpu.clk >= m->next_vblank) {  /* LG1's vertical retrace, 60 a second (ours: the
+                                                           VC1's timing isn't read) */
+        lg1_vblank(m->cfg.gfx);
+        m->next_vblank += m->info->cpu_hz / 60;
+        if (!(m->int2_config & 0x08)) {
+            m->vr_pending = true;
+            update_irq(m);
+        }
+    }
     if (timers(m)) {
         update_irq(m);
     }
@@ -390,7 +403,7 @@ static uint8_t int2_read(ip12_t *m, int reg, uint32_t pa, bool *absent)
     switch (reg) {
     case 0: return m->local0;
     case 1: return m->local0_mask;
-    case 2: return m->local1;
+    case 2: return (uint8_t)(m->local1 | (m->vr_pending ? 0x80 : 0));  /* (bit 7: LG1's retrace) */
     case 3: return m->local1_mask;
     case 4: return 0;                                   /* map status: no VME */
     case 5: return m->map_mask0;
@@ -416,7 +429,12 @@ static void int2_write(ip12_t *m, int reg, uint32_t pa, uint8_t v)
     case 3: m->local1_mask = v; break;
     case 5: m->map_mask0 = v; break;
     case 6: m->map_mask1 = v; break;
-    case 7: m->int2_config = v; break;                  /* (SCC clock and line selects, LEDs: kept) */
+    case 7:                                             /* SCC clock and line selects, LEDs: kept; bit 3 */
+        m->int2_config = v;
+        if (v & 0x08) {
+            m->vr_pending = false;                      /* clears and holds off the retrace's interrupt */
+        }
+        break;
     case 8:                                             /* timer clear: bit 0 timer 0, bit 1 timer 1 */
         for (int i = 0; i < 2; i++) {
             if (v & (1u << i)) {
@@ -1011,6 +1029,10 @@ static int io_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
     } else if (pa < 0x1F000000u || pa >= 0x20000000u) {
         note(m, pa < 0x20000000u ? DEV_VME : DEV_HIGH, pa, false);
         e = 1;
+    } else if (pa >= 0x1F3F0000u && pa < 0x1F3F8000u && m->cfg.gfx) {
+        m->cpu.clk += WAIT_GFX;
+        *v = lg1_read(m->cfg.gfx, pa & 0x7FFF, size);
+        e = 0;
     } else if (pa < 0x1F400000u) {
         /* no graphics board: the PROM probes LG1's heads unguarded (its
            exception handler panics), so an empty graphics slot can't time
@@ -1048,6 +1070,8 @@ static void io_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         write_error(m, DEV_LOCAL, pa);
     } else if (pa < 0x1F000000u || pa >= 0x20000000u) {
         write_error(m, pa < 0x20000000u ? DEV_VME : DEV_HIGH, pa);
+    } else if (pa >= 0x1F3F0000u && pa < 0x1F3F8000u && m->cfg.gfx) {
+        lg1_write(m->cfg.gfx, pa & 0x7FFF, size, v);
     } else if (pa < 0x1F400000u) {
         note(m, DEV_GFX, pa, true);                     /* (no graphics board: the write goes nowhere) */
     } else if (pa < 0x1F800000u) {
@@ -1268,6 +1292,11 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     m->enet_frame = 0;
     escc_reset(&m->scc[0], m->cpu.clk);
     escc_reset(&m->scc[1], m->cpu.clk);
+    m->vr_pending = false;
+    if (m->cfg.gfx) {
+        lg1_reset(m->cfg.gfx);                          /* (the board's reset line: ours) */
+        m->next_vblank = m->cpu.clk + m->info->cpu_hz / 60;
+    }
     m->local0 = m->local1 = 0;
     memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
     memset(m->mdac, 0, sizeof(m->mdac));

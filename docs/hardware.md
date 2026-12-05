@@ -535,6 +535,38 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   graphics): the emulator answers 0x1F000000-0x1F3FFFFF with all ones and
   drops writes while there's no graphics (ours, from that). NetBSD probes
   with badaddr [NB gio/light.c].
+- What the PROM does with LG1, traced on the emulator (2026-12-05) [PROM]:
+  - The probe (above), then CONFIGMODE read, CFGSEL 4 and a GO read of
+    WCLOCKREV (the revision, as NetBSD's rex_revision()), XYWIN 0x08000800,
+    CONFIGMODE written 0x807FE000, AUX2 0x20000000, AUX1 0; then CFGSEL 2
+    and 15 bytes through WCLOCKREV's latch (C4 00 10 24 30 40 59 60 72 80 90
+    A5 B6 D1 E0 F0 C4: a clock synthesizer's programming, ours: kept, not
+    interpreted).
+  - The VC1: its address (CFGSEL 5 high, 4 low) 0x0800, then CFGSEL 2 and
+    a timing table byte after byte (03 2D 00 00 01 00 15 02 ...): the RAM's
+    address counts on. Its registers by byte, a wider one high byte first;
+    the register test's widths (0xBFC08B00): 0x00, 0x20, 0x40, 0x42 16
+    bits, 0x22, 0x28 11, 0x24 12, 0x26, 0x27, 0x44, 0x60-0x62 8, 0x45 3;
+    the XMAP mode table (select 1) 16-bit entries. System control (select
+    6) ends 0x1D (bit 2 video on, NetBSD; bits 0, 3, 4 ours to learn).
+  - The Bt479 through the latch with CFGSEL = RS (the data book's table 1):
+    zeros to every window register and command register (RS 6 after an
+    address, RS 0), then the palette.
+  - The register test (0xBFC063F0: a write, three GO NOPs, a read compared
+    with (value & mask) << shift; 0x55555555, 0xAAAAAAAA, 0xFFFFFFFF):
+    VC1 and DAC latches 8 bits, CFGSEL 3 bits, WCLOCKREV 8 bits, XYWIN
+    0x0FFF0FFF, RWAUX2 32, AUX1 10, XSTATE 32 (with GO writes of XSTART),
+    XSTARTI and YSTARTI to XSTART, YSTART (12 bits << 15), XENDI, YENDI to
+    XENDF, YENDF (12 << 11), COLORREDI to COLORREDF (8 << 11), ZPATTERN 32.
+  - The console: block fills 0x30000329 (XSTARTI..XENDI x YSTARTI..YENDI
+    inclusive), glyphs 0x300005B9 (DRAW, BLOCK, LENGTH32, QUADMODE,
+    STOPONX, ENZPATTERN, ZOPAQUE, logic op 3) a ZPATTERN GO per row, from
+    YSTART *down* to YEND (YENDI 0: the font's rows bottom first, y 0 at
+    the top of the screen), 0x00000329 once. A light blue background, a
+    grey panel with white text, a green block cursor (the colours its).
+  - hinv lists "Graphics: LG1" only with the graphics console; with console
+    `d` the graphics diagnostic still runs. With the keyboard answering
+    and a disk, the diagnostics pass and the PROM starts the system.
 - GR2 (Express): 1280 x 1024, a GE7 geometry engine and command FIFO
   (GR2_FIFO_*), at 0x1F000000 [NB gio/grtwo.c, grtworeg.h, gio.c]; not
   covered further here.

@@ -37,6 +37,14 @@
  * SIGUSR1 prints the machine's state to stderr (the run goes on).
  *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
  *                      (about twice as fast)
+ *   SGI_GFX=1          an LG1 graphics board (its picture: SGI_SHOT)
+ *   SGI_CONSOLE=<c>    the NVRAM's console set to c (g: graphics, d: serial)
+ *   SGI_SHOT=<prefix>  the graphics' picture at the end: <prefix>.ppm;
+ *                      SGI_SHOT_EVERY=<ms> also <prefix>-<ms>.ppm that often
+ *   SGI_KTYPE=<ms>:<text>[;...]  typed on the Indigo's keyboard (US layout,
+ *                      \r Return, \e Escape), a key every 40 ms
+ *   SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>[;...]  the mouse (dy down; buttons
+ *                      1 left, 2 right, 4 middle)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
@@ -208,6 +216,155 @@ static bool attach_drive(int id, const char *spec)
     return true;
 }
 
+/* ---- The graphics' picture, the keyboard and the mouse ---- */
+
+static lg1_t *s_gfx;
+
+static void shot(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f || !s_gfx) {
+        if (f) {
+            fclose(f);
+        }
+        return;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", LG1_WIDTH, LG1_HEIGHT);
+    static uint16_t line[LG1_WIDTH];
+    static uint8_t rgb[LG1_WIDTH * 3];
+    for (int y = 0; y < LG1_HEIGHT; y++) {
+        lg1_render_line(s_gfx, y, line);
+        for (int x = 0; x < LG1_WIDTH; x++) {
+            uint16_t c = line[x];
+            rgb[3 * x] = (uint8_t)((c >> 11) << 3 | (c >> 13));
+            rgb[3 * x + 1] = (uint8_t)(((c >> 5) & 63) << 2 | ((c >> 9) & 3));
+            rgb[3 * x + 2] = (uint8_t)((c & 31) << 3 | ((c >> 2) & 7));
+        }
+        fwrite(rgb, 1, sizeof(rgb), f);
+    }
+    fclose(f);
+}
+
+/* ASCII as US keyboard usages: the usage, shifted or not */
+static int ascii_usage(int ch, bool *shift)
+{
+    static const char *const plain = "abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\b\t -=[]\\\001;'`,./";
+    static const char *const shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\b\t _+{}|\001:\"~<>?";
+    const char *p = ch ? strchr(plain, ch) : NULL;
+    *shift = false;
+    if (p) {
+        return 0x04 + (int)(p - plain);
+    }
+    p = ch ? strchr(shifted, ch) : NULL;
+    if (p) {
+        *shift = true;
+        return 0x04 + (int)(p - shifted);
+    }
+    return -1;
+}
+
+static struct { double ms; char text[256]; } s_ktype[32];
+static int s_ktype_n, s_ktype_next;
+static struct { double ms; int dx, dy, b; } s_mouse[64];
+static int s_mouse_n, s_mouse_next;
+
+static void parse_ktype(const char *spec)
+{
+    while (spec && *spec && s_ktype_n < 32) {
+        char *colon;
+        double ms = strtod(spec, &colon);
+        if (*colon != ':') {
+            break;
+        }
+        const char *p = colon + 1;
+        int n = 0;
+        while (*p && *p != ';' && n < 255) {
+            if (p[0] == '\\' && (p[1] == 'r' || p[1] == 'n')) {
+                s_ktype[s_ktype_n].text[n++] = '\r';
+                p += 2;
+            } else if (p[0] == '\\' && p[1] == 'e') {
+                s_ktype[s_ktype_n].text[n++] = 0x1B;
+                p += 2;
+            } else {
+                s_ktype[s_ktype_n].text[n++] = *p++;
+            }
+        }
+        s_ktype[s_ktype_n].text[n] = 0;
+        s_ktype[s_ktype_n++].ms = ms;
+        spec = *p == ';' ? p + 1 : NULL;
+    }
+}
+
+static void parse_mouse(const char *spec)
+{
+    while (spec && *spec && s_mouse_n < 64) {
+        double ms;
+        int dx, dy, b, used = 0;
+        if (sscanf(spec, "%lf:%d:%d:%d%n", &ms, &dx, &dy, &b, &used) != 4) {
+            break;
+        }
+        s_mouse[s_mouse_n].ms = ms;
+        s_mouse[s_mouse_n].dx = dx;
+        s_mouse[s_mouse_n].dy = dy;
+        s_mouse[s_mouse_n++].b = b;
+        spec = spec[used] == ';' ? spec + used + 1 : NULL;
+    }
+}
+
+/* The keyboard's next event at or before t: one key down or up every 20 ms */
+static const char *s_kq;
+static int s_kq_step;
+static uint64_t s_kq_at;
+
+static void keyboard_run(uint64_t now, uint64_t *next)
+{
+    if (!s_kq && s_ktype_next < s_ktype_n) {
+        uint64_t at = (uint64_t)(s_ktype[s_ktype_next].ms * 1000.0 * s_m.clk_us);
+        if (at <= now) {
+            s_kq = s_ktype[s_ktype_next++].text;
+            s_kq_step = 0;
+            s_kq_at = now;
+        } else if (at < *next) {
+            *next = at;
+        }
+    }
+    while (s_kq && s_kq_at <= now) {
+        if (!*s_kq) {
+            s_kq = NULL;
+            break;
+        }
+        bool shift;
+        int u = ascii_usage((unsigned char)*s_kq, &shift);
+        int code = u >= 0 ? sgikbd_from_hid((uint8_t)u) : -1;
+        /* steps: shift down, key down, key up, shift up */
+        switch (s_kq_step) {
+        case 0: if (shift) ip12_key(&s_m, 5, true); break;
+        case 1: if (code >= 0) ip12_key(&s_m, code, true); break;
+        case 2: if (code >= 0) ip12_key(&s_m, code, false); break;
+        default: if (shift) ip12_key(&s_m, 5, false); break;
+        }
+        if (++s_kq_step == 4) {
+            s_kq_step = 0;
+            s_kq++;
+        }
+        s_kq_at += 20000ull * s_m.clk_us;
+    }
+    if (s_kq && s_kq_at < *next) {
+        *next = s_kq_at;
+    }
+    while (s_mouse_next < s_mouse_n) {
+        uint64_t at = (uint64_t)(s_mouse[s_mouse_next].ms * 1000.0 * s_m.clk_us);
+        if (at > now) {
+            if (at < *next) {
+                *next = at;
+            }
+            break;
+        }
+        ip12_mouse(&s_m, s_mouse[s_mouse_next].dx, s_mouse[s_mouse_next].dy, (uint8_t)s_mouse[s_mouse_next].b);
+        s_mouse_next++;
+    }
+}
+
 static void logger(void *ctx, const char *text)
 {
     (void)ctx;
@@ -357,8 +514,22 @@ int main(int argc, char **argv)
         fclose(f);
     }
 
+    if ((e = getenv("SGI_CONSOLE")) && *e) {
+        s_nvram[14] = (uint16_t)((uint8_t)*e << 8 | (s_nvram[14] & 0xFF));    /* byte 28 */
+        s_nvram[24] = (uint16_t)((s_nvram[24] & 0xFF00) | ip12_nvram_checksum(s_nvram));
+    }
     ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .sram = s_sram, .log = logger, .serial_tx = serial_tx,
                           .time_now = host_time };
+    if (getenv("SGI_GFX")) {
+        s_gfx = calloc(1, sizeof(*s_gfx));
+        lg1_init(s_gfx, malloc(LG1_MEM_BYTES), logger, NULL);
+        cfg.gfx = s_gfx;
+    }
+    parse_ktype(getenv("SGI_KTYPE"));
+    parse_mouse(getenv("SGI_MOUSE"));
+    const char *shot_prefix = getenv("SGI_SHOT");
+    double shot_every = (e = getenv("SGI_SHOT_EVERY")) ? atof(e) : 0;
+    double next_shot = shot_every;
     for (int id = 1; id < 8; id++) {
         char name[16];
         snprintf(name, sizeof(name), "SGI_SCSI%d", id);
@@ -440,6 +611,18 @@ int main(int argc, char **argv)
             uint64_t slice = s_m.cpu.clk + 10ull * 1000 * s_m.clk_us;     /* 10 ms of machine time */
             to = slice < to ? slice : to;
         }
+        keyboard_run(s_m.cpu.clk, &to);
+        if (shot_prefix && shot_every > 0) {
+            uint64_t at = (uint64_t)(next_shot * 1000.0 * s_m.clk_us);
+            if (at <= s_m.cpu.clk) {
+                char path[512];
+                snprintf(path, sizeof(path), "%s-%06.0f.ppm", shot_prefix, next_shot);
+                shot(path);
+                next_shot += shot_every;
+            } else if (at < to) {
+                to = at;
+            }
+        }
         if (s_type_next < s_type_n) {
             uint64_t at = (uint64_t)(s_type[s_type_next].ms * 1000.0 * s_m.clk_us);
             if (at <= s_m.cpu.clk) {
@@ -465,6 +648,15 @@ int main(int argc, char **argv)
         }
     }
     state((double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
+    if (s_gfx) {
+        printf("LG1: %u commands, %u pixels, %u retraces, video %s, VC1 system control %02X\n", s_gfx->draws,
+               s_gfx->pixels, s_gfx->frames, lg1_video_on(s_gfx) ? "on" : "off", s_gfx->vc1_sysctl);
+        if (shot_prefix) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s.ppm", shot_prefix);
+            shot(path);
+        }
+    }
     if (nvram_file && (f = fopen(nvram_file, "wb"))) {
         for (int i = 0; i < IP12_NVRAM_WORDS; i++) {
             fputc(s_nvram[i] >> 8, f);

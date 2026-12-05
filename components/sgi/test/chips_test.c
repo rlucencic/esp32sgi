@@ -15,7 +15,10 @@
  * its extended reads, the transmit FIFO and its two interrupt modes, local
  * loopback), the keyboard (keyboard(7)'s control bytes, the configuration
  * answer, key codes, auto-repeat, HID usages) and the mouse (mouse(7)'s
- * blocks).
+ * blocks), LG1 (REX's registers as the PROM's register test reads them,
+ * the revision, the VC1's register widths and RAM, the Bt479's palette
+ * through the latch, fills, copies, glyph rows, logic ops, the write mask,
+ * the picture).
  *
  *   build/chips_test
  */
@@ -27,6 +30,8 @@
 #include "wd33c93.h"
 #include "escc.h"
 #include "sgikbd.h"
+#include "lg1.h"
+#include <stdlib.h>
 
 static int s_failed, s_checks;
 
@@ -917,6 +922,187 @@ static void test_kbd(void)
     CHECK("mouse: no change, no block", sgims_block(&m, b), 0);
 }
 
+/* ---- LG1 (lg1.h) ---- */
+
+static lg1_t s_g;
+
+static void rex_w(uint32_t off, uint32_t v)
+{
+    lg1_write(&s_g, off, 4, v);
+}
+
+static uint32_t rex_r(uint32_t off)
+{
+    return lg1_read(&s_g, off, 4);
+}
+
+/* A byte through the latch to the DAC (0x47E8) or the VC1 (0x47F0) */
+static void latch_w(uint32_t reg, int sel, uint8_t v)
+{
+    rex_w(0x47EC, (uint32_t)sel);
+    rex_w(reg, v);
+    rex_w(reg | 0x800, v);
+}
+
+static uint8_t latch_r(uint32_t reg, int sel)
+{
+    rex_w(0x47EC, (uint32_t)sel);
+    rex_r(reg | 0x800);
+    return (uint8_t)rex_r(reg);
+}
+
+static uint8_t px(int x, int y)
+{
+    return s_g.vram[y * LG1_WIDTH + x];
+}
+
+static void rect(int x0, int y0, int x1, int y1, uint8_t colour, uint32_t cmd)
+{
+    rex_w(0x0C, (uint32_t)x0);
+    rex_w(0x1C, (uint32_t)y0);
+    rex_w(0x84, (uint32_t)x1);
+    rex_w(0x88, (uint32_t)y1);
+    rex_w(0x38, colour);
+    rex_w(0x00, cmd);
+    rex_r(0x800);                                       /* GO: the command register read */
+}
+
+static void test_lg1(void)
+{
+    uint8_t *mem = malloc(LG1_MEM_BYTES);
+    lg1_init(&s_g, mem, NULL, NULL);
+    CHECK("LG1: XYWIN at reset (NetBSD's probe)", rex_r(0x47FC), 0x08000800);
+    CHECK("LG1: never busy", rex_r(0x47F8) & 1, 0);
+    /* the PROM's probe and register test: writes, three GO NOPs, a read */
+    rex_w(0x0C, 0x12345678);
+    rex_w(0x00, 0);
+    CHECK("LG1: XSTARTI 0x12345678 reads 0x033C0000 at XSTART (the PROM's probe)", rex_r(0x14), 0x033C0000);
+    rex_w(0x0C, 0xFFFFFFFF);
+    CHECK("LG1: XSTARTI keeps 12 bits", rex_r(0x14), 0xFFFu << 15);
+    rex_w(0x84, 0xAAAAAAAA);
+    CHECK("LG1: XENDI to XENDF: 12 bits << 11", rex_r(0x18), 0xAAAu << 11);
+    rex_w(0x38, 0x55555555);
+    CHECK("LG1: COLORREDI to COLORREDF: 8 bits << 11", rex_r(0x3C), 0x55u << 11);
+    rex_w(0x47EC, 0xFFFFFFFF);
+    CHECK("LG1: CFGSEL three bits", rex_r(0x47EC), 7);
+    rex_w(0x04, 0xFFFFFFFF);
+    CHECK("LG1: AUX1 ten bits", rex_r(0x04), 0x3FF);
+    rex_w(0x47FC, 0xFFFFFFFF);
+    CHECK("LG1: XYWIN 0x0FFF0FFF", rex_r(0x47FC), 0x0FFF0FFF);
+    rex_w(0x47E4, 0xA5);
+    CHECK("LG1: WCLOCK keeps its byte", rex_r(0x47E4), 0xA5);
+    rex_w(0x47EC, 4);
+    rex_r(0x4FE4);
+    CHECK("LG1: the revision after a GO read of WCLOCKREV (an LG1: below 2)", rex_r(0x47E4) & 7, 1);
+    /* the VC1: its address (select 5, 4), registers by byte, the high bytes masked */
+    latch_w(0x47F0, 5, 0x00);
+    latch_w(0x47F0, 4, 0x22);
+    latch_w(0x47F0, 0, 0xFF);
+    latch_w(0x47F0, 0, 0xFF);
+    latch_w(0x47F0, 5, 0x00);
+    latch_w(0x47F0, 4, 0x22);
+    CHECK("VC1: register 0x22 (11 bits): its high byte", latch_r(0x47F0, 0), 0x07);
+    CHECK("VC1: and its low byte (the address counts on)", latch_r(0x47F0, 0), 0xFF);
+    latch_w(0x47F0, 5, 0x08);
+    latch_w(0x47F0, 4, 0x00);
+    latch_w(0x47F0, 2, 0x12);
+    latch_w(0x47F0, 2, 0x34);
+    CHECK("VC1: its RAM, the address counting on", s_g.vc1_ram[0x800] == 0x12 && s_g.vc1_ram[0x801] == 0x34, 1);
+    latch_w(0x47F0, 6, 0x04);
+    CHECK("VC1: the video on (system control bit 2)", lg1_video_on(&s_g), 1);
+    /* the Bt479 through the latch: 8-bit mode (command register 1, CR11), colour 0x10 */
+    latch_w(0x47E8, 0, 0x83);
+    latch_w(0x47E8, 6, 0x08);
+    latch_w(0x47E8, 0, 0x10);
+    latch_w(0x47E8, 1, 0xF8);
+    latch_w(0x47E8, 1, 0x00);
+    latch_w(0x47E8, 1, 0x80);
+    CHECK("Bt479: the address counted on after blue", latch_r(0x47E8, 0), 0x11);
+    latch_w(0x47E8, 3, 0x10);
+    CHECK("Bt479: red read back", latch_r(0x47E8, 1), 0xF8);
+    CHECK("Bt479: green", latch_r(0x47E8, 1), 0x00);
+    CHECK("Bt479: blue", latch_r(0x47E8, 1), 0x80);
+    latch_w(0x47E8, 0, 0x83);
+    latch_w(0x47E8, 6, 0x00);                           /* 6-bit mode */
+    latch_w(0x47E8, 0, 0x11);
+    latch_w(0x47E8, 1, 0x3F);
+    latch_w(0x47E8, 1, 0x3F);
+    latch_w(0x47E8, 1, 0x3F);
+    CHECK("Bt479: 6-bit colours scaled to 8", s_g.palette[0x11][1], 0xFF);
+    /* a fill: (10, 5)-(19, 8) inclusive, colour 0x10 */
+    uint32_t key = lg1_line_key(&s_g, 6), key_off = lg1_line_key(&s_g, 20);
+    rect(10, 5, 19, 8, 0x10, 0x30000329);
+    CHECK("REX fill: its corner", px(10, 5), 0x10);
+    CHECK("REX fill: the far corner (inclusive)", px(19, 8), 0x10);
+    CHECK("REX fill: not beyond XEND", px(20, 6), 0);
+    CHECK("REX fill: not beyond YEND", px(12, 9), 0);
+    CHECK("REX fill: the row's key changed", lg1_line_key(&s_g, 6) != key, 1);
+    CHECK("REX fill: another row's didn't", lg1_line_key(&s_g, 20), key_off);
+    uint16_t line[LG1_WIDTH];
+    lg1_render_line(&s_g, 6, line);
+    CHECK("LG1 picture: the palette's colour (F8 00 80 as RGB565)", line[12], 0xF810);
+    /* a copy: to (40, 5) from (10, 5): XYMOVE (dx, dy) = source - destination */
+    rex_w(0x0C, 40);
+    rex_w(0x1C, 5);
+    rex_w(0x84, 49);
+    rex_w(0x88, 8);
+    rex_w(0x00, 0x30080329);
+    rex_w(0x834, (uint32_t)((-30 & 0xFFFF) << 16));
+    CHECK("REX copy: the rectangle copied", px(40, 5) == 0x10 && px(49, 8) == 0x10, 1);
+    CHECK("REX copy: no more", px(50, 5) == 0 && px(40, 9) == 0, 1);
+    /* a copy downwards: to (10, 20) from (10, 5) */
+    rex_w(0x0C, 10);
+    rex_w(0x1C, 20);
+    rex_w(0x84, 19);
+    rex_w(0x88, 23);
+    rex_w(0x00, 0x30080329);
+    rex_w(0x834, (uint32_t)(-15 & 0xFFFF));
+    CHECK("REX copy: dy's sign (the source above)", px(10, 20) == 0x10 && px(19, 23) == 0x10 && px(10, 24) == 0, 1);
+    /* overlapping copy within a row: moved right by 2 */
+    for (int i = 0; i < 4; i++) {
+        rect(100 + i, 50, 100 + i, 50, (uint8_t)(1 + i), 0x30000329);
+    }
+    rex_w(0x0C, 102);
+    rex_w(0x1C, 50);
+    rex_w(0x84, 105);
+    rex_w(0x88, 50);
+    rex_w(0x00, 0x30080329);
+    rex_w(0x834, (uint32_t)((-2 & 0xFFFF) << 16));
+    CHECK("REX copy: an overlap to the right reads the source first", px(104, 50) == 3 && px(105, 50) == 4, 1);
+    /* glyph rows: ZPATTERN with GO, MSB first, ZOPAQUE's COLORBACK, rows from
+       YSTART towards YEND (the PROM's: downwards in y), x back at XSTART */
+    rex_w(0x0C, 200);
+    rex_w(0x1C, 30);
+    rex_w(0x84, 207);
+    rex_w(0x88, 0);
+    rex_w(0x38, 5);
+    rex_w(0x5C, 9);
+    rex_w(0x800, 0);                                    /* GO NOP: the position */
+    rex_w(0x00, 0x308005B9);
+    rex_w(0x860, 0x81000000);
+    rex_w(0x860, 0x42000000);
+    CHECK("REX glyph: row 1, first bit", px(200, 30), 5);
+    CHECK("REX glyph: row 1, ZOPAQUE background", px(201, 30), 9);
+    CHECK("REX glyph: row 1, eighth bit", px(207, 30), 5);
+    CHECK("REX glyph: stops at XEND", px(208, 30), 0);
+    CHECK("REX glyph: row 2 a row lower in y", px(201, 29) == 5 && px(200, 29) == 9, 1);
+    rex_w(0x00, 0x300005A9);                            /* (no ZOPAQUE: transparent) */
+    rex_w(0x860, 0x80000000);
+    CHECK("REX glyph: transparent where clear", px(200, 28) == 5 && px(201, 28) == 0, 1);
+    /* logic op XOR (6), the write mask */
+    rect(10, 5, 10, 5, 0x11, 0x60000329);
+    CHECK("REX logic op 6: XOR", px(10, 5), 0x10 ^ 0x11);
+    rex_w(0x78, 0x0F);
+    rect(11, 5, 11, 5, 0xFF, 0x30000329);
+    CHECK("REX write mask: the low planes only", px(11, 5), 0x1F);
+    rex_w(0x78, 0xFFFF);
+    /* video off: black */
+    latch_w(0x47F0, 6, 0x00);
+    lg1_render_line(&s_g, 6, line);
+    CHECK("LG1 picture: black with the video off", line[12], 0);
+    free(mem);
+}
+
 int main(void)
 {
     test_pit();
@@ -926,6 +1112,7 @@ int main(void)
     test_wd_bus();
     test_escc();
     test_kbd();
+    test_lg1();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

@@ -57,9 +57,16 @@ static void quiet(void *ctx, const char *text)
     }
 }
 
+static lg1_t *s_gfx;                    /* LG1 for the machine (NULL: none) */
+static int s_kbd_config;                /* configuration requests sent to the keyboard */
+static uint8_t s_console = 'd';
+
 static void tx(void *ctx, int line, uint8_t byte)
 {
     (void)ctx;
+    if (line == IP12_KEYBOARD && byte == 0x10) {
+        s_kbd_config++;
+    }
     if (line == IP12_PORT1 && s_out_n + 1 < sizeof(s_out)) {
         s_out[s_out_n++] = (char)byte;
         s_out[s_out_n] = 0;
@@ -93,6 +100,10 @@ static void machine(bool with_hook)
         }
     }
     ip12_nvram_new(s_nvram, (const uint8_t[]){ 0x08, 0x00, 0x69, 0xC0, 0xFF, 0xEE });
+    s_nvram[14] = (uint16_t)(s_console << 8 | (s_nvram[14] & 0xFF));
+    s_nvram[24] = (uint16_t)((s_nvram[24] & 0xFF00) | ip12_nvram_checksum(s_nvram));
+    cfg.gfx = s_gfx;
+    s_kbd_config = 0;
     for (int i = 0; i < 8; i++) {
         scsi_init(&s_scsi[i]);
         cfg.scsi[i] = &s_scsi[i];
@@ -210,6 +221,55 @@ static void real_prom(const char *path)
     if (s_failed != before) {
         printf("--- its output:\n%s\n---\n", s_out);
     }
+
+    /* with LG1, the console still on serial port 1: the graphics diagnostic,
+       hinv's graphics */
+    static lg1_t gfx;
+    static uint8_t *gmem;
+    gmem = gmem ? gmem : malloc(LG1_MEM_BYTES);
+    lg1_init(&gfx, gmem, NULL, NULL);
+    s_gfx = &gfx;
+    machine(false);
+    for (size_t i = 0; i <= sizeof(typed) / sizeof(typed[0]); i++) {
+        double ms = i < sizeof(typed) / sizeof(typed[0]) ? typed[i].ms : 37000;
+        ip12_run(&s_m, (uint64_t)(ms * 1000.0 * s_m.clk_us));
+        if (i < sizeof(typed) / sizeof(typed[0])) {
+            for (const char *t = typed[i].text; *t; t++) {
+                ip12_serial_input(&s_m, IP12_PORT1, (uint8_t)*t);
+            }
+        }
+    }
+    before = s_failed;
+    check(strstr(s_out, "Graphics diagnostic") == NULL, "LG1: the PROM's graphics diagnostic passes");
+    check(gfx.vc1_ram[0x800] == 0x03, "LG1: the PROM loaded the VC1's timing table (its RAM at 0x800)");
+    printf("prom   LG1, serial console: 2 checks, %d failed\n", s_failed - before);
+    if (s_failed != before) {
+        printf("--- its output:\n%s\n---\n", s_out);
+    }
+
+    /* the graphics console: the PROM draws its text, asks the keyboard for
+       its configuration, takes its keys (Return at "Press any key", 5, the
+       command monitor) */
+    s_console = 'g';
+    lg1_init(&gfx, gmem, NULL, NULL);
+    machine(false);
+    ip12_run(&s_m, (uint64_t)(31000.0 * 1000.0 * s_m.clk_us));
+    uint32_t draws = gfx.draws;
+    static const int keys[] = { 50, 50 | 0x100, 29, 29 | 0x100 };   /* Return, then 5 ... */
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        ip12_key(&s_m, keys[i] & 0xFF, !(keys[i] & 0x100));
+        ip12_run(&s_m, s_m.cpu.clk + (uint64_t)(i == 1 ? 3000 : 50) * 1000 * s_m.clk_us);
+    }
+    ip12_run(&s_m, s_m.cpu.clk + 2000ull * 1000 * s_m.clk_us);
+    before = s_failed;
+    check(lg1_video_on(&gfx), "LG1 console: the video on");
+    check(draws > 100, "LG1 console: the diagnostics' text drawn");
+    check(s_kbd_config >= 1, "LG1 console: the keyboard asked for its configuration");
+    check(gfx.draws > draws + 100, "LG1 console: the menu and the command monitor drawn after the keys");
+    check(s_out_n == 0, "LG1 console: nothing on serial port 1");
+    printf("prom   LG1, graphics console: 5 checks, %d failed\n", s_failed - before);
+    s_gfx = NULL;
+    s_console = 'd';
 }
 
 int main(int argc, char **argv)

@@ -25,9 +25,12 @@
  * The Z85130 ESCCs (escc.h: esp32emu's Z8530 and what the ESCC adds); the
  * keyboard and the mouse (sgikbd.h) on the first one's channels A and B.
  *
+ * LG1 graphics (lg1.h) at 0x1F3F0000 when the host gives the machine one,
+ * its vertical retrace on INT2's local 1 bit 7.
+ *
  * Not emulated yet (each answers as absent hardware: a read is a bus error,
- * a write the PIC's bus error interrupt; the first access logged): graphics
- * (LG1 / GR2) and GIO cards, VME. HPC1.5's parallel DMA channel and DSP
+ * a write the PIC's bus error interrupt; the first access logged): GR2
+ * graphics, LG1's second head, GIO cards, VME. HPC1.5's parallel DMA channel and DSP
  * interface keep their registers but move no data; the
  * headphone gain MDACs are latches with nothing behind.
  *
@@ -44,6 +47,7 @@
 #include "wd33c93.h"
 #include "seeq8003.h"
 #include "sgikbd.h"
+#include "lg1.h"
 #include "sgi.h"
 
 #define IP12_BANKS          4       /* the PIC decodes four; an Indigo has sockets for three */
@@ -69,6 +73,8 @@ typedef struct {
     /* The SCSI bus's targets by ID (the host attaches drives and media to
        them: scsi.h); NULL: none at that ID. ID 0 is the WD33C93A's own */
     scsi_target_t *scsi[8];
+    /* LG1 graphics (lg1_init()'d by the host, its memory the host's too): NULL none */
+    lg1_t *gfx;
     /* Messages (an absent device's first access, resets): NULL none */
     void (*log)(void *ctx, const char *text);
     /* A character out of a serial line (IP12_PORT1 ...), as its last bit leaves: NULL none */
@@ -133,6 +139,8 @@ typedef struct ip12 {
     uint32_t enet_frame;            /* the frame going out: its bytes so far */
     uint32_t enet_frames;           /* frames sent */
     uint64_t next_event;
+    uint64_t next_vblank;           /* the graphics' next vertical retrace (60 Hz) */
+    bool vr_pending;                /* the retrace's interrupt latched (local 1 bit 7) */
     bool reset_pending;
     bool stop;                      /* set with mips_end_run(): ip12_run() returns (a breakpoint) */
     uint32_t logged;                /* absent devices already logged */
