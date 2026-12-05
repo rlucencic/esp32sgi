@@ -1,6 +1,7 @@
 # The SGI machines' tests (make -C components/sgi/test test):
 #   prom_test     the boot PROM's byte order and recognition
 #   chips_test    the 8254, DP8573A, 93CS56 and WD33C93A on their own
+#   storage_test  the drives on image files (sgi_storage.c)
 #   machine_test  test PROMs (t_*.S, assembled by LLVM: clang's preprocessor,
 #                 llvm-mc for MIPS I, no linker: written for 0xBFC00000) run
 #                 as the IP12's boot PROM
@@ -18,7 +19,7 @@ MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips
 HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
-all: $(BUILD)/prom_test $(BUILD)/chips_test $(BUILD)/machine_test $(PROMS)
+all: $(BUILD)/prom_test $(BUILD)/chips_test $(BUILD)/storage_test $(BUILD)/machine_test $(PROMS)
 
 $(BUILD)/prom_test: prom_test.c $(SGI)/sgi.c $(SGI)/include/sgi.h
 	@mkdir -p $(BUILD)
@@ -27,6 +28,10 @@ $(BUILD)/prom_test: prom_test.c $(SGI)/sgi.c $(SGI)/include/sgi.h
 $(BUILD)/chips_test: chips_test.c $(CHIPS) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) chips_test.c $(CHIPS) -o $@
+
+$(BUILD)/storage_test: storage_test.c $(SGI)/sgi_storage.c $(SGI)/sgi_drives.c $(SCSI)/scsi.c $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) storage_test.c $(SGI)/sgi_storage.c $(SGI)/sgi_drives.c $(SCSI)/scsi.c -o $@
 
 $(BUILD)/machine_test: machine_test.c $(MACHINE) $(HDRS)
 	@mkdir -p $(BUILD)
@@ -43,6 +48,7 @@ $(BUILD)/%.bin: %.S prom.h
 test: all
 	$(BUILD)/prom_test
 	$(BUILD)/chips_test
+	$(BUILD)/storage_test $(BUILD)
 	$(BUILD)/machine_test $(BUILD)
 
 clean:
