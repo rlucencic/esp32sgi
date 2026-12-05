@@ -231,6 +231,36 @@ DMA channel stops; a short data phase not terminated; the service
 required code without its bit 3 (chips_test); an interrupt taken before
 the next instruction's fetch (programs.py).
 
+## Graphics and input (phase 6, 2026-12-05)
+
+- **The DUARTs as ESCCs** (`escc.c`): a layer over esp32emu's Z8530
+  rather than a copy of it (the Sun uses the NMOS part): WR7', the
+  extended reads, the four-byte transmit FIFO, local loopback. Where it
+  belongs in the end: an ESCC option in esp32emu's z8530.
+- **The keyboard and mouse** (`sgikbd.c`) from IRIX's keyboard(7) and
+  mouse(7); bytes onto the SCC's lines at the line's pace (the SCC's
+  receive queue); a receiver that isn't listening loses the keyboard's
+  bytes, the mouse keeps its motion.
+- **LG1** (`lg1.c`): its state and 2 MB in the host's memory (PSRAM on the
+  Tab5: the CPU reaches it only through the bus's slow path). Every REX
+  command drawn at once (no busy time). What each register and bit does
+  came from NetBSD (the PROM's part), the PROM's register test, and IRIX's
+  kernel driver and X server (read, then traced): docs/hardware.md. The
+  picture through the VC1's display IDs to the Bt479's segments, the
+  pop-up planes and the cursor through segment 3; a line key per row (the
+  presenter redraws only changed rows; the cursor's rows as it moves).
+- **The glue**: the keys go to what the screen shows; LG1 by default; the
+  NVRAM's console follows the Graphics row.
+
+Planted bugs (2026-12-05), each caught by chips_test: no extended RR14;
+the FIFO's interrupt modes swapped; loopback characters onto the line; TBE
+from the core alone; the keyboard's up bit 0x40; the mouse's Y down
+positive; auto-repeat after 0.5 s; middle and right buttons swapped;
+XSTARTI 11 bits; rows always downwards; ZPATTERN LSB first; XYMOVE's sign;
+a copy without its row buffer; logic op 6 as OR; VC1 register 0x22
+unmasked; no board revision; the DAC counting before it stores; identical
+TLB entries as a shutdown (programs.py).
+
 ## Dependencies
 
 - **The boot PROM** (SGI's, now HPE's; never released): MAME's `indigo`
