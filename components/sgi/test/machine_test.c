@@ -17,6 +17,7 @@ static uint8_t s_prom[IP12_PROM_BYTES];
 static uint16_t s_nvram[IP12_NVRAM_WORDS];
 static uint8_t *s_bank[3];
 static void *s_cache;
+static uint32_t s_sram[IP12_SRAM_WORDS];
 static int s_failed, s_checks;
 static bool s_done;
 static char s_out[16384];
@@ -65,7 +66,8 @@ static void hook(mips_t *cpu)
 
 static void machine(bool with_hook)
 {
-    ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .log = quiet, .serial_tx = tx, .cache_mem = s_cache };
+    ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .log = quiet, .serial_tx = tx, .cache_mem = s_cache,
+                          .sram = s_sram };
     ip12_memory_banks(16, cfg.bank_mb);
     for (int i = 0; i < 3; i++) {
         if (cfg.bank_mb[i]) {
@@ -73,7 +75,7 @@ static void machine(bool with_hook)
             cfg.bank_ram[i] = s_bank[i];
         }
     }
-    ip12_nvram_new(s_nvram);
+    ip12_nvram_new(s_nvram, (const uint8_t[]){ 0x08, 0x00, 0x69, 0xC0, 0xFF, 0xEE });
     ip12_init(&s_m, &cfg);
     s_m.cpu.hook = with_hook ? hook : NULL;
     s_out_n = 0;
@@ -183,6 +185,12 @@ int main(int argc, char **argv)
     check(bank_word(0, 0x400000) == 0x11111111, "bank 0: the word at 4 MB in its host memory");
     check(bank_word(1, 0) == 0x9ABCDEF0, "bank 1: its first word, from both windows");
     check(bank_word(1, 0x7FFFFC) == 0x9ABCDEF0, "bank 1: its last word");
+    /* the NVRAM's checksum: the PROM's defaults (its console 'g', no Ethernet
+       address) carry 0x46 as the PROM wrote them */
+    uint16_t nv[IP12_NVRAM_WORDS];
+    ip12_nvram_new(nv, (const uint8_t[]){ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF });
+    nv[14] = (uint16_t)('g' << 8 | (nv[14] & 0xFF));
+    check(ip12_nvram_checksum(nv) == 0x46, "the NVRAM checksum of the PROM's defaults");
     run(dir, "pic");
     check(s_m.resets == 2, "SYSRESET: one reset after power-on");
     run(dir, "int2");

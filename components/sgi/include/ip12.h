@@ -53,6 +53,7 @@ typedef struct {
     uint8_t *bank_ram[IP12_BANKS];  /* their memory (bank_mb MB each, big-endian) */
     const uint8_t *prom;            /* the boot PROM, 256 KB, big-endian (sgi_prom_normalize()) */
     void *cache_mem;                /* the CPU's caches: ip12_cache_bytes() of them, 4-aligned */
+    uint32_t *sram;                 /* the DSP's SRAM: IP12_SRAM_WORDS words (24 bits used) */
     uint16_t *nvram;                /* the NVRAM's 128 words (the host keeps them: ip12_nvram_new()) */
     /* Messages (an absent device's first access, resets): NULL none */
     void (*log)(void *ctx, const char *text);
@@ -105,7 +106,6 @@ typedef struct ip12 {
     uint32_t hpc_regs[64];          /* its DMA channels' registers (0x00-0xFF: kept, no DMA) */
     uint32_t hpc_dsp[16];           /* the DSP interface's (0x180-0x1BB: kept, no DSP) */
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F: latches) */
-    uint32_t sram[IP12_SRAM_WORDS]; /* the DSP's SRAM (0x1FBE0000: 24 bits a word) */
     eeprom93cs56_t eeprom;
     dp8573_t rtc;
     z8530_t scc[2];                 /* 0: the keyboard and mouse (0x1FB80D00), 1: the serial ports */
@@ -120,10 +120,17 @@ typedef struct ip12 {
 
 /* The bytes the CPU's caches take */
 uint32_t ip12_cache_bytes(void);
-/* A new NVRAM: all ones, as an erased 93CS56 (the PROM finds its checksum
- * wrong and writes its defaults)
+/* A new NVRAM: the PROM's own defaults (what it writes when it finds the
+ * checksum wrong), but the console on serial port 1 (no graphics yet), an
+ * Ethernet address (SGI's are 08:00:69:xx:xx:xx), the checksum; the words
+ * the PROM doesn't use erased (all ones)
  */
-void ip12_nvram_new(uint16_t nvram[IP12_NVRAM_WORDS]);
+void ip12_nvram_new(uint16_t nvram[IP12_NVRAM_WORDS], const uint8_t ether[6]);
+/* The NVRAM's checksum as the PROM works it out (byte 49 holds it): from
+ * 0xA5, each of the first 64 words' two bytes XORed in (word 24's high byte
+ * alone: its low byte is the checksum), then a rotate left
+ */
+uint8_t ip12_nvram_checksum(const uint16_t nvram[IP12_NVRAM_WORDS]);
 
 /* The machine from its configuration, powered on */
 void ip12_init(ip12_t *m, const ip12_config_t *cfg);

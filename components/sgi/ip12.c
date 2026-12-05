@@ -564,7 +564,7 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
         return 0;
     }
     if (off >= 0x60000) {                               /* 0x1FBE0000: the DSP's SRAM, 24 bits a word */
-        *v = lanes_get(m->sram[(off >> 2) & (IP12_SRAM_WORDS - 1)], pa, size);  /* (bits 31:24 read 0: ours) */
+        *v = lanes_get(m->cfg.sram[(off >> 2) & (IP12_SRAM_WORDS - 1)], pa, size);  /* (bits 31:24 read 0: ours) */
         return 0;
     }
     note(m, off < 0x1000 ? DEV_HPC : DEV_PBUS, pa, false);
@@ -637,7 +637,7 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         return;                                         /* (the board revision: read only) */
     }
     if (off >= 0x60000) {
-        uint32_t *r = &m->sram[(off >> 2) & (IP12_SRAM_WORDS - 1)];
+        uint32_t *r = &m->cfg.sram[(off >> 2) & (IP12_SRAM_WORDS - 1)];
         *r = (size == 4 ? v : lanes_put(*r, pa, size, v)) & 0x00FFFFFFu;
         return;
     }
@@ -784,9 +784,44 @@ uint32_t ip12_cache_bytes(void)
     return mips_cache_bytes(&s_cpu);
 }
 
-void ip12_nvram_new(uint16_t nvram[IP12_NVRAM_WORDS])
+uint8_t ip12_nvram_checksum(const uint16_t nvram[IP12_NVRAM_WORDS])
 {
-    memset(nvram, 0xFF, IP12_NVRAM_WORDS * sizeof(uint16_t));
+    uint8_t c = 0xA5;
+    for (int i = 0; i < 64; i++) {
+        uint8_t hi = (uint8_t)(nvram[i] >> 8), lo = (uint8_t)nvram[i];
+        c ^= i == 24 ? hi : (uint8_t)(hi ^ lo);
+        c = (uint8_t)(c << 1 | c >> 7);
+    }
+    return c;
+}
+
+/* The layout (NetBSD's arcemu.c): bootmode 0, state 1 ('V': valid), netaddr
+ * 2, lbaud 18, rbaud 23, console 28, the colours 29-46, keydb 47, the pad 48,
+ * the checksum 49, diskless 50, nokbd 51, bootfile 52, passwd 102, volume
+ * 119, the Ethernet address 122. The values are the PROM's own defaults,
+ * read from what it writes over a bad NVRAM, but the console ('d': serial)
+ */
+void ip12_nvram_new(uint16_t nvram[IP12_NVRAM_WORDS], const uint8_t ether[6])
+{
+    uint8_t b[2 * IP12_NVRAM_WORDS];
+    memset(b, 0, 128);
+    memset(b + 128, 0xFF, sizeof(b) - 128);
+    b[0] = 'c';
+    b[1] = 'V';
+    memcpy(b + 2, "192.0.2.1", 9);
+    memcpy(b + 18, "9600", 4);
+    memcpy(b + 23, "1200", 4);
+    b[28] = 'd';
+    b[47] = 'd';
+    b[48] = 0xFF;
+    b[50] = '0';
+    memcpy(b + 52, "dksc(0,1,8)sash", 15);
+    memcpy(b + 119, "128", 3);
+    memcpy(b + 122, ether, 6);
+    for (int i = 0; i < IP12_NVRAM_WORDS; i++) {
+        nvram[i] = (uint16_t)(b[2 * i] << 8 | b[2 * i + 1]);
+    }
+    nvram[24] = (uint16_t)((nvram[24] & 0xFF00) | ip12_nvram_checksum(nvram));
 }
 
 bool ip12_memory_banks(unsigned mb, uint8_t bank_mb[IP12_BANKS])
@@ -866,7 +901,7 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
     memset(m->mdac, 0, sizeof(m->mdac));
     if (kind == IP12_RESET_POWER) {
-        memset(m->sram, 0, sizeof(m->sram));
+        memset(m->cfg.sram, 0, IP12_SRAM_WORDS * sizeof(uint32_t));
     }
     scc_irq(m);
     wd33c93_reset(&m->scsi, m->cpu.clk);               /* (the board's reset reaches its MR-) */

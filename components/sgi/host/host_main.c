@@ -15,6 +15,8 @@
  *   SGI_EXC=1          every exception logged (code, EPC, BadVAddr)
  *   SGI_NVRAM=<file>   the NVRAM's 256 bytes, read at the start (if there)
  *                      and written at the end (default: a new one each run)
+ *   SGI_NVRAM_ERASED=1 a new NVRAM erased (all ones), as a new 93CS56: the
+ *                      PROM finds its checksum wrong and writes its defaults
  *   SGI_TYPE=<ms>:<text>[;...]   typed into serial port 1 at those times
  *                      (\r or \n Return, \e Escape)
  *
@@ -32,6 +34,7 @@ static uint8_t s_prom[IP12_PROM_BYTES];
 static uint16_t s_nvram[IP12_NVRAM_WORDS];
 static uint8_t *s_bank[IP12_BANKS];
 static void *s_cache;
+static uint32_t s_sram[IP12_SRAM_WORDS];
 
 static long s_trace_from, s_trace_n;
 static uint32_t s_stop_pc;
@@ -200,7 +203,11 @@ int main(int argc, char **argv)
     s_exc = getenv("SGI_EXC") != NULL;
     parse_type(getenv("SGI_TYPE"));
     const char *nvram_file = getenv("SGI_NVRAM");
-    ip12_nvram_new(s_nvram);
+    /* a new NVRAM each run unless SGI_NVRAM has one (Ethernet 08:00:69:C0:FF:EE for tests) */
+    ip12_nvram_new(s_nvram, (const uint8_t[]){ 0x08, 0x00, 0x69, 0xC0, 0xFF, 0xEE });
+    if (getenv("SGI_NVRAM_ERASED")) {
+        memset(s_nvram, 0xFF, sizeof(s_nvram));
+    }
     if (nvram_file && (f = fopen(nvram_file, "rb"))) {
         uint8_t b[2 * IP12_NVRAM_WORDS];
         if (fread(b, 1, sizeof(b), f) == sizeof(b)) {
@@ -211,7 +218,7 @@ int main(int argc, char **argv)
         fclose(f);
     }
 
-    ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .log = logger, .serial_tx = serial_tx,
+    ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .sram = s_sram, .log = logger, .serial_tx = serial_tx,
                           .time_now = host_time };
     if (!ip12_memory_banks(mb, cfg.bank_mb)) {
         fprintf(stderr, "no Indigo has %u MB\n", mb);
