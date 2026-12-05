@@ -20,12 +20,15 @@ const sgi_model_info_t *sgi_model_info(sgi_model_t model)
 }
 
 /* MAME's IP12 dumps (docs/hardware.md): the Indigo's three; the CRC-32 of
- * each file as stored (its 16-bit words byte-swapped)
+ * each file as stored (its 16-bit words byte-swapped). Then the Jul 9 dump
+ * as nekochan's PROM archive keeps it (ip12prom.070-8088-xxx.bin, the
+ * CPU's byte order: the same bytes as MAME's once normalised)
  */
 static const sgi_prom_t s_proms[] = {
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Jul 9, 1992", 0x25CA912Fu },
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev D LG1/GR2, Mar 24, 1992", 0xEA4329EFu },
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Feb 14, 1992", 0x40EAE7A0u },
+    { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Jul 9, 1992", 0xBB2F32ABu },
 };
 
 uint32_t sgi_crc32(const uint8_t *data, size_t size)
