@@ -48,6 +48,7 @@ Sources:
 - **[WW]** https://winworldpc.com/product/irix
 - **[IA]** archive.org items, by identifier: `https://archive.org/details/<id>`
 - **[PSX]** nocash's PlayStation specifications (psx-spx; the PlayStation's CPU is an LSI R3000A licensee): https://psx-spx.consoledev.net/cpuspecifications/
+- **[PROM]** the IP12 boot PROM itself (4.0.1 Rev C, Jul 9 1992, MAME's `ip12prom.070-8088-xxx.u56`), run on the emulator (`components/sgi/host`'s SGI_IO, SGI_TRACE) and read (addresses as kseg1 PCs); 2026-12-05
 
 Not found freely: Kane and Heinrich's *MIPS RISC Architecture* (Prentice
 Hall, out of print, still copyrighted); [R30xx] covers the same ISA and
@@ -227,7 +228,37 @@ The MC's ancestor for MIPS I machines [NB dev/pic.c]. 32-bit registers at
   only one bank of 4 MB SIMMs [SGI12; MAME pic1.cpp]. The 4D/3x has four
   banks [MAME].
 - The PROM keeps its bss and stack in physical 3.5-4 MB (pages 896-1023)
-  and pages 0-1 for exceptions [NB sgimips/arcemu.c].
+  and pages 0-1 for exceptions [NB sgimips/arcemu.c]; its reset code clears
+  0xA0380000-0xA0400000 from a loop it copies to RAM [PROM].
+- What the PROM does with the PIC (4.0.1 Rev C, traced on the host
+  2026-12-05) [PROM]:
+  - SYSID bit 0: hinv prints "with FPU" only while it is 0 (0xBFC15F44):
+    set means no FPU, MAME's reading (NetBSD's name "FPU exists" is the
+    other way). The emulator: 0x80 (revision C: ours, the revision isn't
+    documented for the Indigo; the PROM enables refresh only on a nonzero
+    revision, 0xBFC002C0).
+  - MODE: hinv reads the block sizes inverted: refill words = 4 << (~MODE &
+    3) for data, (~MODE >> 2) & 3 for instructions; bit 4 streaming, bit 6
+    partial stores. No Indigo's value is documented: the emulator's 0x57
+    (16-word I, 4-word D, streaming, partial stores; ours, the CPU model the
+    same).
+  - Sizing: MEMCFG0 0x0F000F10, MEMCFG1 0x0F200F30 (four 64 MB windows), at
+    each bank's base 0x3366CC99 written, then 0 at +4 and +8 (so a floating
+    bus can't echo the pattern), read back; then 0xCC993366 at +4, +8, +16
+    MB: the first that shows up at +0 (a mirror) or doesn't read back gives
+    the bank's size (32 MB at most); the banks are then placed largest first
+    and empty ones set to 0x3F (0xBFC00730-0xBFC00BD4). So a bank's SIMMs
+    must show again through a larger window (their missing address lines)
+    and an empty bank must answer without a bus error; ours reads the
+    memory bus's last word. Then an address test over all memory.
+  - The parity/bus error state: the PROM writes the clear register
+    (0x10210) after its probes; NetBSD's bus reset writes 0x10200. The
+    emulator clears the write-timeout interrupt (Int5) on either (ours).
+  - CPU control written 0x0C00 then | 0x000E, | 0x0100 when INT2 local 1
+    bit 1 is clear (0xBFC002A4), | 0x0001 on a nonzero PIC revision; bit 9
+    (SYSRESET) set (and a loop) when a byte read of 0xBFAA0000 after
+    writing 15 there isn't 0, which a register that keeps the word never
+    gives.
 
 ## INT2 and the 8254 (IP12)
 
@@ -252,6 +283,13 @@ dev/int2reg.h; MAME ip12.cpp umask]:
 - Config register (IP12): 0 SCC clock select (external clock for port 0),
   1 port 0 RTS/TX+ select, 2 port 1 select, 3 clear (disable) vertical
   retrace interrupt, 4 power off [MAME ip12.cpp comment].
+- The PROM at reset: masks 0, 0x1FB801DF written 0x16, three bytes (2,
+  0x42, 0x42) to 0x1FB801F0 (byte 0 of counter 0's word: what they do on
+  the hardware isn't known; the emulator decodes INT2 by A5:2 in any lane,
+  so they reach counter 0, harmlessly), the timer clear written 3 [PROM].
+  It measures the CPU's clock with counter 2 in mode 2 from 10000 and a
+  cached loop of 1024 instructions (0xBFC2C558, copied to RAM): hinv's "33
+  MHz" and the `cpufreq` variable [PROM].
 - 8254: a 1 MHz clock on counter 2 (MAME: the 10 MHz INT2 clock / 10);
   counter 2's output clocks counters 0 and 1; their outputs are the timer 0
   and timer 1 interrupts, latched until the timer clear write [NB dev/int.c
@@ -304,6 +342,14 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
 - Audio: a Motorola DSP56001 at 20 MHz with 32K x 24 SRAM [MAME]; HPC1's
   DSP DMA and handshake registers [MAME hpc1.cpp comment; NB
   HPC1_DSP_DEVREGS]. Five stereo jacks [SGI12].
+- The PROM at reset writes 9 to the DSP interface's 0x1B0, zeros to the
+  MDACs at 0xD33 and 0xD37 [PROM]. Later it boots the DSP: 1 to 0x1B0, -1
+  to SRAM word 0, a program copied into the SRAM (from 0x8000 and split
+  across 0x8000 + n and 0x18000 + n), 8 to 0x1B0, 50 ms, then SRAM word 0
+  (24 bits) must read 1 or 2 and word 1's bit 7 clear (its low byte the
+  revision) for hinv's "Audio processor" (0xBFC02440) [PROM]. With the SRAM
+  as memory and no DSP running, word 0 keeps the PROM's 0xFFFFFF: no audio
+  processor, as the emulator has it.
 - Up to two more HPC1.5s on GIO cards (E++ Ethernet, GIO32 SCSI) at
   0x1FB00000 and 0x1F980000, interrupting through INT2 local 0 bit 6 [NB
   hpc/hpc.c].
@@ -314,7 +360,14 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   in each: +3 channel B control, +7 B data, +0xB A control, +0xF A data [NB
   dev/zs.c (struct zsdevice, B first)]. Clocks: PCLK 10 MHz, RTxC 3.6864 MHz
   [MAME ip12.cpp]; NetBSD's baud generator assumes 3.672 MHz [NB dev/zs.c].
-  Baud: time constant = clock / (2 x baud x clock mode) - 2 [SCC].
+  Baud: time constant = clock / (2 x baud x clock mode) - 2 [SCC]. The
+  PROM sets port 1 (SCC 1's channel B: confirmed, it writes there) to WR4
+  0x44 (x16, one stop bit), WR11 0x50 (both clocks from the baud rate
+  generator), WR12/13 10, WR14 0x01 (the generator from RTxC): 9600 baud
+  exactly with 3.6864 MHz (9562.5 with NetBSD's 3.672): the emulator takes
+  3.6864 [PROM]. It resets all three SCCs with WR9 0xC0, the 4D/3x's third
+  too, which an Indigo hasn't; on an Indigo (board revision bit 15) it also
+  writes WR5 0x6A to SCC 0's channel A (the keyboard's: Tx, RTS) [PROM].
 - SCC 0: channel A the keyboard, channel B the mouse [MAME; NB
   dev/zs_kbd.c, zs_ms.c]. SCC 1: the two Mac-style 8-pin DIN serial ports,
   NetBSD's tty0 on channel B, tty1 on A ("the first serial port is actually
@@ -364,7 +417,16 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
 | 119 | 3 | volume |
 | 122 | 6 | Ethernet address (08:00:69:...) |
 
-  The checksum's algorithm isn't in these sources.
+  The checksum (the PROM's, 0xBFC0B860; checked against what it writes):
+  from 0xA5, for each of the first 64 words its two bytes XORed in (word
+  24's high byte alone: its low byte is the checksum), then the byte
+  rotated left one bit. Valid also needs `state` (byte 1) & 0x56 nonzero:
+  the PROM writes 'V' (0xBFC01238) [PROM]. Its defaults over a bad NVRAM:
+  bootmode `c`, state `V`, netaddr `192.0.2.1`, lbaud `9600`, rbaud `1200`,
+  console `g`, keydb `d`, pad 0xFF, diskless `0`, bootfile
+  `dksc(0,1,8)sash`, volume `128`; the Ethernet address and words 64-127
+  left as they were [PROM]. The emulator's new NVRAM: these with console
+  `d` and an 08:00:69 address.
 
 ## Graphics (IP12)
 
@@ -403,6 +465,14 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   [NB light.c]. MAME: the PROM's output and diagnostics work, IRIX's X
   server does not [MAME light.cpp].
 - Vertical retrace: INT2 local 1 bit 7 [MAME ip12.cpp].
+- The PROM probes LG1's heads (head 1 first) by writing XSTARTI 0x12345678
+  and the command 0, reading the GO alias (0x800) and XSTART (0x14), which
+  must read 0x033C0000 (0xBFC1DADC), with no guard: its exception handler
+  panics ("Unexpected exception") [PROM]. So an empty graphics slot can't
+  time out on the hardware the PROM runs on (Indigo servers have no
+  graphics): the emulator answers 0x1F000000-0x1F3FFFFF with all ones and
+  drops writes while there's no graphics (ours, from that). NetBSD probes
+  with badaddr [NB gio/light.c].
 - GR2 (Express): 1280 x 1024, a GE7 geometry engine and command FIFO
   (GR2_FIFO_*), at 0x1F000000 [NB gio/grtwo.c, grtworeg.h, gio.c]; not
   covered further here.
@@ -432,6 +502,23 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   0xBFC00008 exec, 0xBFC00010 restart, 0xBFC00018 reinit ("Okay to power
   off"), 0xBFC00028 autoboot, 0xBFC00080 printf, 0xBFC001A8 eaddr,
   0xBFC001B8 dexec, 0xBFC001D0 NVRAM table. No disk I/O vectors.
+- Its exception vectors (BEV) jump through `$fp`: 0xBFC00180 to 0xBFC006C0,
+  `jr $fp` (cleared in the delay slot) or a loop when it's 0; `$fp` holds
+  the panic handler (0xBFC025E0: "Exception: <vector=Normal> ... PANIC:
+  Unexpected exception") or a probe's recovery address [PROM].
+- With no graphics and no keyboard it reports "gfx(0) keyboard not
+  responding" and "cannot open console gfx(0)", sets `gfx=dead (No
+  keyboard)` and talks on serial port 1 [PROM].
+- The WD33C93A at reset: the SCSI status register read (clearing the
+  hardware reset's interrupt), then the address having counted on to the
+  command register, a 0 written there: a Reset command (0xBFC00610). Its
+  driver writes Own ID 0x88 (EAF, and FS1:FS0 10: a 16-20 MHz CLK, which
+  settles the clock for NetBSD's 20 MHz), the timeout register 8 (32 ms),
+  INQUIRY by Select-With-ATN-And-Transfer (0x08) with HPC1.5's SCSI DMA
+  (control 0x90), three tries an ID, then Disconnect (0x04, refused while
+  disconnected: 0x40). Finding no device at all fails the "SCSI
+  device/cable diagnostic" after ten tries 0.5 s apart unless `diskless`
+  isn't `0` (0xBFC04C64) [PROM].
 - The kernel gets argc/argv and an environment of `name=value` strings:
   dbaud, rbaud, bootmode, console, diskless, volume, cpufreq (30/33/36),
   gfx (`dead` when there is no usable graphics), netaddr, dlserver; when it
@@ -1066,24 +1153,31 @@ IOC2 at PBUS ch6, 0x1FBD9800, 64 byte registers on word addresses [IOC
 
 # Open questions
 
-IP12:
-- The PIC watchdog's period; the PIC's SYSID bit polarities and positions
-  (FPU present, VME RMW: NetBSD and MAME differ); what the MODE register's
-  block sizes are on an Indigo.
+IP12 (the PROM's run, 2026-12-05, settled the SYSID FPU bit, the WD33C93A's
+clock, the NVRAM checksum, what the PROM does without graphics or a
+keyboard; [PROM] above):
+- The PIC watchdog's period; SYSID's VME RMW bit (4 or 5) and the Indigo's
+  PIC revision; what the MODE register holds on an Indigo (the emulator's
+  0x57 is a choice); what the PIC does on a bus timeout besides the
+  exception or interrupt (which registers record it).
+- What the hardware does with the PROM's three bytes to 0x1FB801F0; how
+  INT2 decodes byte lanes.
+- Where the DP8573A's INTR and MFO go on the IP12.
 - INT2: local 1 bits 0 and 2; register 7 (config/LEDs on the IP12 per
   MAME, map polarity per NetBSD's IP20/IP22 view); the error status
   register at 0x1FB801E7; which INT2 line a bus error on a write raises
   (MAME: the PIC's Int5, not implemented).
 - The timer IRIX uses for its clock on the IP12 (NetBSD: 8254 counter 0
   through counter 2's /8; IRIX unknown).
-- The NVRAM checksum algorithm; what `state` holds.
+- What `state`'s bits other than 0x56 mean (the PROM writes 'V').
 - The Seeq/SCSI/HPC1 register names (MAME and NetBSD name the Ethernet
   pointers differently); the HPC1's DMA timing.
 - LG1/LG2: REX's full command set, VC1's registers and the video timing
   (MAME implements only the PROM's commands); LUT1 vs Bt479.
 - GR2/Express graphics (XS, XZ, Elan) is not covered.
-- What the IP12 PROM does without a keyboard or graphics (falls back to
-  serial? NetBSD guesses from `gfx=dead`).
+- Whether empty GIO slots (0x1F400000, 0x1F600000) time out (NetBSD's
+  badaddr says mostly; the emulator: a bus error) while the graphics
+  space doesn't (the PROM's unguarded LG1 probe).
 
 IP22/IP24:
 - IRIX's clock source on the Indy (8254 counter 0/1 or Count/Compare); the
@@ -1116,11 +1210,15 @@ IP12:
   `SLTIU` (ops 10, 11) as `subi`/`subiu`, prints `COP0`/`COP1` in octal
   (24, 25 for 16, 17) and swaps `LWC1` (49) with `SWC1` (57) — use [R3051
   table 2.10] and the individual instruction pages instead.
-- PIC SYSID: FPU bit "exists" (NetBSD) vs "1 = absent" (MAME); VME RMW bit
-  4 (NetBSD) vs 5 (MAME).
+- PIC SYSID: FPU bit "exists" (NetBSD) vs "1 = absent" (MAME): settled by
+  the PROM (bit 0 clear: "with FPU"), MAME's reading. VME RMW bit 4
+  (NetBSD) vs 5 (MAME): open.
 - SCSI chip on the Indigo: WD33C93A (MAME) vs 33C93B (sgistuff); its clock
-  10 MHz (MAME) vs 20 MHz (NetBSD, all HPCs).
-- SCC baud clock 3.6864 MHz (MAME) vs 3.672 MHz (NetBSD).
+  10 MHz (MAME) vs 20 MHz (NetBSD, all HPCs): the PROM's Own ID (FS1:FS0
+  10, a 16-20 MHz clock) settles it for 20.
+- SCC baud clock 3.6864 MHz (MAME) vs 3.672 MHz (NetBSD): the PROM's time
+  constant 10 at x16 from RTxC is exactly 9600 baud with 3.6864 MHz
+  (9562.5 with 3.672): the emulator takes 3.6864.
 - Clock chip: DP8573A (NetBSD) vs DP8572A (MAME's model).
 - Indigo clock: 30 MHz (sgistuff's Indigo page) vs 33 MHz
   (`hinv`, MAME).

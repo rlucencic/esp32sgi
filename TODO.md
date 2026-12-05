@@ -104,28 +104,30 @@ Keep the CPU independent of the SGI machine implementation.
 
 ## 4. Memory and system architecture
 
-- [ ] Implement physical memory management.
-- [ ] Implement virtual address translation.
-- [ ] Implement MIPS TLB.
-- [ ] Implement exception handling.
-- [ ] Implement memory protection.
-- [ ] Implement memory-mapped hardware devices.
-- [ ] Implement interrupt controller.
-- [ ] Implement system timers.
-- [ ] Implement PROM memory mapping.
-- [ ] Implement system configuration registers.
+Ticked for the IP12 (2026-12-05; phase 3 below says how they were checked):
+
+- [x] Implement physical memory management. (the PIC's banks, as MEMCFG places them)
+- [x] Implement virtual address translation. (the R3000A's segments and TLB: phase 2)
+- [x] Implement MIPS TLB. (phase 2)
+- [x] Implement exception handling. (phase 2; the bus errors the machine raises: DBE/IBE on reads, the PIC's Int5 on writes)
+- [x] Implement memory protection. (the TLB's V/D bits and kernel/user mode: phase 2)
+- [x] Implement memory-mapped hardware devices. (the PIC, INT2, HPC1.5, its PBUS devices)
+- [x] Implement interrupt controller. (INT2's local 0 and 1, the timers, the PIC's bus error: the CPU's six lines)
+- [x] Implement system timers. (the 8254: counter 2 at 1 MHz clocking 0 and 1)
+- [x] Implement PROM memory mapping. (0x1FC00000, the reset vector's kseg1 alias)
+- [x] Implement system configuration registers. (the PIC's CPU control, mode, system ID; the board revision)
 
 Research the SGI Indy system architecture rather than assuming generic MIPS hardware.
 
 ## 5. PROM and boot process
 
-- [ ] Implement the necessary hardware for PROM execution.
-- [ ] Support original SGI PROM firmware.
-- [ ] Implement firmware console output.
-- [ ] Implement PROM environment variables.
+- [x] Implement the necessary hardware for PROM execution. (the IP12: phase 3 and 4 below)
+- [x] Support original SGI PROM firmware. (4.0.1 Rev C, Jul 9 1992: to its command monitor)
+- [x] Implement firmware console output. (serial port 1: SCC 1's channel B)
+- [x] Implement PROM environment variables. (the 93CS56 NVRAM: setenv kept across runs, the PROM's checksum)
 - [ ] Implement boot-device selection.
 - [ ] Implement booting from SCSI disk images.
-- [ ] Support firmware diagnostics where practical.
+- [x] Support firmware diagnostics where practical. (the PROM's power-on diagnostics run; what they report: phase 4 below)
 
 Document how to obtain legally usable firmware. Do not distribute copyrighted ROM images.
 
@@ -200,17 +202,17 @@ Investigate compatibility between specific IRIX releases and Indy hardware.
 
 ## 11. Development and debugging infrastructure
 
-- [ ] CPU instruction tracing.
-- [ ] Register inspection.
+- [x] CPU instruction tracing. (sgi_host's SGI_TRACE, SGI_TRACE_AT, SGI_RING)
+- [x] Register inspection. (sgi_host's state at the end or at SGI_STOP)
 - [ ] Memory inspection.
 - [ ] TLB inspection.
-- [ ] Exception tracing.
+- [x] Exception tracing. (SGI_EXC)
 - [ ] Interrupt tracing.
-- [ ] Device logging.
-- [ ] PROM debugging.
+- [x] Device logging. (SGI_IO's accesses; every absent device's first access logged)
+- [x] PROM debugging. (SGI_STOP, the ring)
 - [ ] Disk activity logging.
-- [ ] Automated CPU tests.
-- [ ] Machine-level integration tests.
+- [x] Automated CPU tests. (components/mips/test)
+- [x] Machine-level integration tests. (components/sgi/test: test PROMs, the real PROM's run)
 
 ## 12. Performance and portability
 
@@ -284,18 +286,55 @@ Left in phase 2:
   (Int0), what drives CpCond0.
 
 ### Phase 3 — Indy machine
-- [ ] RAM.
-- [ ] System controller.
-- [ ] Interrupts.
-- [ ] Timers.
-- [ ] Memory map.
-- [ ] PROM mapping.
+For the IP12 first (2026-12-05): `components/sgi/ip12.c` and its chips
+(docs/plan.md "The IP12", docs/hardware.md for every fact and decision).
+Checked by `make -C components/sgi/test test`: machine_test's test PROMs
+(LLVM-assembled, run as the boot PROM: t_mem 23 checks, t_pic 18, t_int2
+15, t_timer 10), chips_test (91 checks of the 8254, DP8573A, 93CS56 and
+WD33C93A against their data sheets), and the real PROM's run when
+roms/ip12prom.bin is there; six planted bugs each caught (docs/plan.md).
+- [x] RAM. (the PIC's four banks by MEMCFG, a bank's SIMMs mirrored through a larger window, an empty bank reading the bus's last word: what the PROM's sizing needs; it finds 16 MB, hinv says so)
+- [x] System controller. (the PIC: CPU control, mode, system ID, MEMCFG, the parity/bus error registers, SYSRESET; the board revision)
+- [x] Interrupts. (INT2: local 0 and 1 with their masks, the map registers; the CPU's Int1-Int5; a write nothing answers raising the PIC's Int5)
+- [x] Timers. (the 8254, all six modes: counter 2 at 1 MHz clocking 0 and 1, their OUT latched as Int3/Int4 until the timer clear; the PROM measures the CPU's 33 MHz with it)
+- [x] Memory map. (absent hardware a bus error and logged once; an empty graphics slot and the absent third SCC answer without one, as the PROM needs: docs/hardware.md)
+- [x] PROM mapping.
+
+Left in phase 3: the PIC's watchdog (its period isn't known: logged, never
+fires); parity errors (memory never fails); the bus timing (wait states are
+estimates); VME, GIO cards, graphics answer as absent.
 
 ### Phase 4 — Firmware
-- [ ] PROM execution.
-- [ ] Serial console.
-- [ ] Firmware diagnostics.
-- [ ] Boot selection.
+Under way (2026-12-05). The PROM on the host (`components/sgi/host`'s
+sgi_host) and in sdlsgi (headless): its power-on diagnostics, the System
+Maintenance Menu and the command monitor on serial port 1 (hinv: "IP12 33
+MHz, with FPU", 16 MB, the caches and their refill sizes; printenv,
+setenv kept in the NVRAM, eaddr, version). Built for the Tab5, not flashed
+(the main session flashes).
+- [x] PROM execution. (all three of MAME's Indigo dumps to their command monitor: 4.0.1 Rev C Jul 9 1992, Rev D Mar 24 1992, Rev C Feb 14 1992)
+- [x] Serial console. (the Z85C30s: esp32emu's z8530; serial port 1 is SCC 1's channel B, 9600 baud from RTxC's 3.6864 MHz; on the Tab5 and in sdlsgi the screen is a terminal on it)
+- [x] Firmware diagnostics. (they run; they report the keyboard missing, and, with diskless=0 and no disks, the SCSI devices: both true of the machine as emulated)
+- [ ] Boot selection. (needs SCSI targets: phase 5)
+
+What the PROM prints now, from a new NVRAM (the console on serial port 1):
+
+    Running power-on diagnostics...
+    SCSI device/cable diagnostic               *FAILED*
+            Check or replace:  Disk, Floppy, CDROM, or SCSI Cable
+    Keyboard/Mouse diagnostic                  *FAILED*
+            Check or replace:  CPU board
+    Diagnostics failed.
+    [Press any key to continue.]
+    System Maintenance Menu ... Option?
+
+Left in phase 4:
+- The SGI keyboard and mouse on SCC 0 (phase 6 in the brief; the PROM's
+  Keyboard/Mouse diagnostic fails without them).
+- SCSI targets behind the WD33C93A (phase 5) and HPC1.5's SCSI DMA.
+- The DSP56001 (its SRAM is memory; the PROM finds no audio processor).
+- The Tab5: flash and check on the board (the speed: the host runs the PROM
+  at 39-58 M instructions a second; the Tab5's interpreter is unmeasured).
+- The DP8573A's interrupt output (where INTR goes on the IP12 isn't known).
 
 ### Phase 5 — Storage and IRIX
 - [ ] SCSI controller.

@@ -8,9 +8,12 @@
 
 ## Status
 
-Phases 1 and 2 of [TODO.md](TODO.md): the project, its settings and the boot PROM; the MIPS CPU
-(MIPS I with the R3000's TLB and caches, the R3010 FPU) in `components/mips`, tested on the PC. The
-machine doesn't run yet: the IP12's chips around the CPU are next. [docs/plan.md](docs/plan.md) has the plan,
+Phases 1-3 of [TODO.md](TODO.md) and part of 4: the MIPS CPU (MIPS I with the R3000's TLB and
+caches, the R3010 FPU) in `components/mips`; the IP12 board around it in `components/sgi` (the PIC
+and its memory banks, INT2 and the 8254, HPC1.5, the serial ports, the clock, the NVRAM, the SCSI
+chip with no disks yet). The real boot PROM runs its diagnostics, its menu and its command monitor
+on serial port 1, which the screen shows as a terminal; checked on the PC and in sdlsgi, not on the
+Tab5 yet. No graphics, disks, network or keyboard yet. [docs/plan.md](docs/plan.md) has the plan,
 [docs/hardware.md](docs/hardware.md) the hardware.
 
 ## Firmware and software

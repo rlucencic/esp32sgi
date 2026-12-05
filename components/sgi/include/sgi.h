@@ -3,10 +3,8 @@
 /*
  * Silicon Graphics' MIPS workstations, platform independent (no SDL, no
  * host calls): the IRIS Indigo R3000 (IP12) first, the Indy (IP24) later.
- * The machine gives the memory and the boot PROM's image; the CPU will be
- * components/mips's (TODO.md, phase 2), the chips this component's.
- *
- * So far (phase 1): the models and their boot PROMs. Nothing runs code yet.
+ * This file: the models and their boot PROMs. The IP12 itself is ip12.h
+ * (its CPU components/mips, its chips this component's and esp32emu's).
  */
 #include <stdbool.h>
 #include <stddef.h>

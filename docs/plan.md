@@ -147,12 +147,62 @@ FPU's round up and down swapped; the disassembler's branch targets from
 the branch instead of its slot. diff.py caught the five the ISA shows
 (the link, SWR, DIV, SUB, the rounding), roundtrip.py the disassembler's.
 
+## The IP12 (phase 3, and phase 4 under way: 2026-12-05)
+
+`components/sgi/ip12.c` (`include/ip12.h`) around the CPU, its chips each a
+file of their own with no machine in it (esp32sun's layout): `pit8254.c`
+(the 8254), `dp8573.c` (the clock), `eeprom93cs56.c` (the NVRAM),
+`wd33c93.c` (the SCSI chip, no targets yet); the Z85C30s are esp32emu's
+`z8530` (shared with esp32sun), the screen's terminal esp32emu's `term`.
+`host/` runs the real PROM (`sgi_host <PROM> [ms]`), `test/` tests it all.
+Decisions and why:
+
+- **Time is the CPU's clocks** (33 MHz; 33 a microsecond, the 8254's
+  counter 2 pulse). Devices plan their next event; a write that makes one
+  sooner ends the CPU's slice (esp32sun's pattern). Wait states are
+  estimates (no IP12 bus timing is documented): a memory word through the
+  bus 2 clocks, a PROM word 12, the PIC 4, HPC1.5 and its PBUS 8, writes
+  free (the write buffer).
+- **Memory through the PIC's MEMCFG**, a table of the 64 4 MB units of the
+  local space rebuilt on each write (a RAM access: one lookup). A bank's
+  SIMMs show again through a larger window, an empty bank reads the bus's
+  last word: the PROM's sizing needs both (docs/hardware.md).
+- **Absent hardware is a bus error** on reads (DBE/IBE) and the PIC's Int5
+  on writes, logged once, except where the PROM shows the hardware can't
+  time out: the graphics space with no board (its LG1 probe is unguarded)
+  and the 4D/3x's third SCC (the PBUS's fixed cycles). Chips every Indigo
+  has are emulated as far as the PROM needs them, no further: the WD33C93A
+  (its PROM code runs before the console), the DSP's SRAM (memory: no DSP
+  runs, so no audio processor), HPC1.5's DMA and DSP interface registers
+  (kept: nothing moves), the MDACs (latches).
+- **The 8254 isn't stepped**: a counter's count and OUT are closed forms of
+  the pulses since its count was loaded, and its CLK's pulses those of a
+  steady clock or of another counter's OUT edges; reads and the next edge
+  cost the same at any rate. GATE is tied high (modes 1 and 5 never
+  start). The timer interrupts latch on OUT's rising edge (ours: the
+  sources say "latched", not which edge).
+- **The NVRAM** is the 93CS56 bit-banged through HPC1.5's aux register,
+  every instruction of its data sheet (protect register included); a new
+  one carries the PROM's own defaults and checksum (its algorithm read from
+  the PROM, checked against its writes), the console on serial port 1.
+- **Speed on the host** (the Linux PC, -O2): the PROM runs at 39-58 M
+  instructions a second (with the trace hook's peek per instruction:
+  sgi_host always installs it), its 31 s of diagnostics in ~2 s.
+
+Planted bugs (2026-12-05), one at a time, each caught: the 8254's mode 2
+OUT rising a pulse early (chips_test); INT2's local 0 mask ignored
+(t_int2); the timer clear leaving the latch set (t_timer never ends); the
+WD33C93A's selection timeout halved (chips_test, t_timer); a bank mirrored
+at 4 MB instead of its size (t_mem, the host memory checks, the PROM's
+hinv); SYSID saying no FPU (t_pic, the PROM's hinv).
+
 ## Dependencies
 
 - **The boot PROM** (SGI's, now HPE's; never released): MAME's `indigo`
   set names three 256 KB dumps (4.0.1 Rev C and D); its files have their
-  16-bit words byte-swapped, which the loader undoes. Not downloaded: the
-  user decides; not in git.
+  16-bit words byte-swapped, which the loader undoes. Downloaded
+  2026-12-05 to `~/Development/sgi-dl/2026-12-05/prom/` (the user's call);
+  never in git; Rev C in `roms/ip12prom.bin` (gitignored).
 - **IRIX** (never open source): MAME's software list and archive.org items
   (hardware.md lists them; not downloaded).
 - **Documentation**: no IP12 chip specification (PIC, HPC1.5, INT2, LG1)
