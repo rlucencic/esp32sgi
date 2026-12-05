@@ -309,8 +309,16 @@ Under way (2026-12-05). The PROM on the host (`components/sgi/host`'s
 sgi_host) and in sdlsgi (headless): its power-on diagnostics, the System
 Maintenance Menu and the command monitor on serial port 1 (hinv: "IP12 33
 MHz, with FPU", 16 MB, the caches and their refill sizes; printenv,
-setenv kept in the NVRAM, eaddr, version). Built for the Tab5, not flashed
-(the main session flashes).
+setenv kept in the NVRAM, eaddr, version). **On the Tab5** (2026-12-05,
+flashed and checked): the same diagnostics, menu and monitor on the
+screen's terminal (`hinv` through the console's `T`), "Diagnostics failed"
+23.6 s after Start. 67-80% of real time in the PROM's uncached code, 1.6-2.0
+million instructions a second (the uncached fetches' wait states, our
+estimate, set the real machine's rate there: ~2.4 M a second); the machine
+(3 KB) and the CPU's caches (128 KB) in internal RAM, `mips.c`, `ip12.c` and
+`pit8254.c` too (`linker.lf`: esp32sun's lesson, code from PSRAM losing its
+cache lines to the emulated RAM's). Cached code (IRIX) will need ~25 M a
+second: the interpreter's real test comes with it.
 - [x] PROM execution. (all three of MAME's Indigo dumps to their command monitor: 4.0.1 Rev C Jul 9 1992, Rev D Mar 24 1992, Rev C Feb 14 1992)
 - [x] Serial console. (the Z85C30s: esp32emu's z8530; serial port 1 is SCC 1's channel B, 9600 baud from RTxC's 3.6864 MHz; on the Tab5 and in sdlsgi the screen is a terminal on it)
 - [x] Firmware diagnostics. (they run; they report the keyboard missing, and, with diskless=0 and no disks, the SCSI devices: both true of the machine as emulated)
@@ -332,8 +340,6 @@ Left in phase 4:
   Keyboard/Mouse diagnostic fails without them).
 - SCSI targets behind the WD33C93A (phase 5) and HPC1.5's SCSI DMA.
 - The DSP56001 (its SRAM is memory; the PROM finds no audio processor).
-- The Tab5: flash and check on the board (the speed: the host runs the PROM
-  at 39-58 M instructions a second; the Tab5's interpreter is unmeasured).
 - The DP8573A's interrupt output (where INTR goes on the IP12 isn't known).
 
 ### Phase 5 — Storage and IRIX
