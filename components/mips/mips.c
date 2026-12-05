@@ -17,7 +17,8 @@
  *
  * Exceptions are precise: an instruction that takes one changes nothing but
  * what the exception does. Interrupts are taken between instructions, the
- * interrupted one's address in EPC.
+ * interrupted one's address in EPC, after its fetch (a fetch's exception
+ * comes first).
  */
 #include <string.h>
 #include "mips_internal.h"
@@ -563,16 +564,22 @@ void mips_step(mips_t *m)
     m->exc_taken = false;
     m->nld_reg = 0;
 
-    /* interrupts, between instructions */
-    if ((m->status & MIPS_SR_IEC) &&
-        (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
-        mips_exception(m, MIPS_EXC_INT, false);
-        return;
-    }
-
+    /* The instruction's fetch first: an interrupt is taken in the ALU stage
+       ([R3051] table 5.6), which an instruction reaches only once its fetch
+       was translated; so a fetch's TLB miss, address or bus error comes
+       before an interrupt at that instruction, and EPC's page is always in
+       the TLB when an interrupt handler runs (IRIX 5.3's reads the
+       interrupted instruction through k0 on that assumption) */
     uint32_t insn;
     m->clk++;
     if (!fetch(m, m->pc, &insn)) {
+        return;
+    }
+
+    /* interrupts, between instructions (the fetched one doesn't run) */
+    if ((m->status & MIPS_SR_IEC) &&
+        (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
+        mips_exception(m, MIPS_EXC_INT, false);
         return;
     }
 
