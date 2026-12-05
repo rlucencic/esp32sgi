@@ -158,6 +158,10 @@ typedef struct mips {
     uint64_t insns;                     /* instructions executed */
     uint64_t exceptions;                /* exceptions taken */
     uint8_t last_exc;                   /* the last one's ExcCode */
+    /* The first TLB shutdown, for debugging: the two entries that matched,
+       the address and the instruction (ts_e[0] < 0: none yet) */
+    int8_t ts_e[2];
+    uint32_t ts_va, ts_pc, ts_hi[2], ts_lo[2];
     bool exc_taken;                     /* (the instruction under way took one) */
     /* A hook before each instruction (NULL: none): traces, breakpoints */
     void (*hook)(struct mips *m);

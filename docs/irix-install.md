@@ -57,19 +57,22 @@ installed images aren't in git.
 ## The installed image
 
 `~/Development/sgi-dl/2026-12-05/installed/irix53-indigo-st11200n.img`
-(not in git): IRIX 5.3 (11091810, IP12) on SGI's 1.05 GB ST11200N
-(2,059,139 blocks; root 964 MB EFS, 255 MB used; swap 40 MB), installed
-and booted with 16 MB, shut down cleanly; SHA-256 d4d439d3...a0d5. On the
-board: copy it into the SD card's `sgi/` folder, put it in Disk 1, start,
-Return at "Press any key", 1 (Start System); log in as root. sdlsgi: the
-same from `~/sdlemu/sgi`. sgi_host: `SGI_SCSI1=disk:<copy> SGI_TYPE=
-'31000:\r;33000:1\r' sgi_host roms/ip12prom.bin 200000` (login at ~110 s
-of machine time; writes go to the image: use a copy).
+(not in git; its install log beside it): IRIX 5.3 (11091810, IP12) on
+SGI's 1.05 GB ST11200N (2,059,139 blocks; root 964 MB EFS, 252 MB used;
+swap 40 MB), made by `tools/irix_install.py --blank 1.05G --ram 16` with
+`SGI_TIME=now` (~15 minutes of the host's time to the end of inst, 20 s
+more for the first boot), shut down cleanly; SHA-256 4b32248a...0db7. On
+the board: copy it into the SD card's `sgi/` folder, put it in Disk 1,
+start, Return at "Press any key", 1 (Start System); log in as root. sdlsgi:
+the same from `~/sdlemu/sgi`. sgi_host: `SGI_SCSI1=disk:<copy>
+SGI_TYPE='31000:\r;33000:1\r' sgi_host roms/ip12prom.bin 200000` (login at
+~110 s of machine time; writes go to the image: use a copy).
 
 What it was checked with (16 MB, the host): `uname -a` "IRIX IRIS 5.3
 11091810 IP12 mips"; hinv lists the R3000A/R3010, 16 MB, the disk at unit
 1, the CD-ROM at 4 and "Disk drive / removable media: unit 3 on SCSI
-controller 0: 720K/1.44M floppy"; `df -k` 960914 KB, 27% used; a 1.44 MB
+controller 0: 720K/1.44M floppy"; `df -k` 960914 KB, 26% used, and the CD
+mounted at /CDROM by IRIX itself; a 1.44 MB
 image holding a tar archive read through smfd (`tar tvf
 /dev/rdsk/fds0d3.3.5hi`, `tar xvf`: the file's text right). Not checked:
 the window system (no graphics yet), the network (an empty segment),
@@ -90,14 +93,28 @@ With 16 MB (2026-12-05): the miniroot, mkfs and inst's whole default
 installation run ("Installations and removals were successful", 307 MB on
 the disk, ~25 minutes of the host's time); then quit's "Invoking rqs(1) on
 necessary dynamic ELF objects" stopped at 24% and printed nothing more for
-20 minutes. The miniroot runs from the swap partition, so it has no swap:
-rqs's relocation of the large libraries likely wants more memory than 16
-MB holds. Restarted, the PROM boots the miniroot again (the installation
+20 minutes; with 32 MB the same, for 6 minutes before that run was
+stopped. fsck later removed an empty "/usr/lib/libInventor.so.2__a000jN":
+rqs was relocating libInventor (a large C++ library) and hadn't written
+it yet. Whether rqs was only slow (the miniroot has no swap; a real
+Indigo's rqs took a long time too) or stuck wasn't settled. Restarted, the PROM boots the miniroot again (the installation
 isn't finished until quit's exit operations end) and inst comes back:
 `set skip_rqs on` (a preference in the miniroot's inst: its strings
 "skip_rqs", "rqs_only") then `quit` finishes it without requickstarting
 (rqs only prelinks ELF objects; rld relocates them at run time instead).
 The installed IRIX then boots and runs in 16 MB with its 40 MB swap.
+
+## Open: one TLB shutdown
+
+One of six full installs (16 MB, 2026-12-05) stopped at 96% of inst's
+"Installing/removing software": Status had TS (the TLB found two entries
+for one address), so every mapped access missed, the PDA's wired entry
+too, and the general exception handler's first store (to 0xFFFFA034)
+faulted forever. The CPU's lookups can't miss falsely (the last-matched
+hint is only checked before a full search) and TLBP/TLBWR/TLBWI follow
+[R3051]; the cause isn't found. mips_t now keeps the first shutdown's two
+entries, address and PC, and sgi_host prints them ("[TLB shutdown]") as
+it happens and on SIGUSR1; the three runs after it didn't meet it.
 
 ## Bugs the install found (2026-12-05)
 

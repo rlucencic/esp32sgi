@@ -381,6 +381,11 @@ Left in phase 5:
   waits for a key before the menu (no autoboot): phase 6's keyboard.
 - IRIX's first boots on the host reconfigure the kernel while sgi_host's
   clock starts at the same time each run (SGI_TIME=now avoids it).
+- One install in six ended in a TLB shutdown (two entries for one
+  address); not reproduced, the cause not found: docs/irix-install.md
+  "Open". sgi_host reports the entries when it happens.
+- inst's rqs (requickstart) at quit stalled at 24% (libInventor) with 16
+  and 32 MB; skip_rqs avoids it. Slow or stuck: not settled.
 - esp32emu's targets have no ATN line: wd33c93.c takes a target waiting
   for its command while ATN is held as still in Message Out (the PROM's
   SDTR); a change to scsi.h would be cleaner (the report to the main

@@ -138,6 +138,7 @@ void mips_init(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void
         m->tlb[i].lo = 0;
     }
     m->tlb_hint[0] = m->tlb_hint[1] = -1;
+    m->ts_e[0] = m->ts_e[1] = -1;
     m->status = MIPS_SR_BEV;
     update_caches(m);
     mips_reset(m);
@@ -236,6 +237,16 @@ static int tlb_search(mips_t *m, uint32_t vpn, uint32_t asid)
     for (int e = 0; e < MIPS_TLB_ENTRIES; e++) {
         if (tlb_match(m, e, vpn, asid)) {
             if (found >= 0) {
+                if (!(m->status & MIPS_SR_TS)) {
+                    m->ts_e[0] = (int8_t)found;
+                    m->ts_e[1] = (int8_t)e;
+                    m->ts_va = vpn | asid;
+                    m->ts_pc = m->pc;
+                    for (int i = 0; i < 2; i++) {
+                        m->ts_hi[i] = m->tlb[m->ts_e[i]].hi;
+                        m->ts_lo[i] = m->tlb[m->ts_e[i]].lo;
+                    }
+                }
                 m->status |= MIPS_SR_TS;
                 return -1;
             }

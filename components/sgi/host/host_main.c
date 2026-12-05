@@ -75,6 +75,7 @@ static struct { uint32_t pc, insn; } s_ring[RING_MAX];
 static int s_ring_n = 32;
 
 static volatile sig_atomic_t s_usr1;
+static void ts_report(void);
 
 static void on_usr1(int sig)
 {
@@ -94,6 +95,19 @@ static void usr1_state(void)
             s_m.timer[0], s_m.timer[1], s_m.scsi.intr ? "INT " : "", s_m.scsi.busy ? "BSY " : "",
             s_m.scsi.connected ? "connected" : "", s_m.scsi.wait, s_m.scsi.status, s_m.scsi.reg[0x10],
             (unsigned)s_m.hpc_regs[0x94 >> 2], (unsigned)s_m.hpc_regs[0x88 >> 2], s_m.enet_pending);
+    ts_report();
+}
+
+/* The first TLB shutdown, if any: the two entries that matched */
+static void ts_report(void)
+{
+    const mips_t *c = &s_m.cpu;
+    if (c->ts_e[0] < 0) {
+        return;
+    }
+    fprintf(stderr, "[TLB shutdown] address %08X (VPN|ASID) at PC %08X: entries %d (hi %08X lo %08X) and %d "
+            "(hi %08X lo %08X)\n", (unsigned)c->ts_va, (unsigned)c->ts_pc, c->ts_e[0], (unsigned)c->ts_hi[0],
+            (unsigned)c->ts_lo[0], c->ts_e[1], (unsigned)c->ts_hi[1], (unsigned)c->ts_lo[1]);
 }
 
 static void serial_tx(void *ctx, int line, uint8_t byte)
@@ -380,7 +394,12 @@ int main(int argc, char **argv)
         end = UINT64_MAX;
     }
     signal(SIGUSR1, on_usr1);
+    bool ts_seen = false;
     while (s_m.cpu.clk < end && !s_stopped) {
+        if (!ts_seen && s_m.cpu.ts_e[0] >= 0) {         /* (said once, as it happens) */
+            ts_seen = true;
+            ts_report();
+        }
         if (s_usr1) {
             s_usr1 = 0;
             usr1_state();
