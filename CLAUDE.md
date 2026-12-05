@@ -6,7 +6,7 @@ R3000 (IP12: a 33 MHz R3000A, MIPS I, IRIX 4.0.5-5.3) first, the Indy
 user's brief is `TODO.md` (written for the Indy); their direction
 (2026-12-04): the Tab5 first, then SDL; faster and later CPUs later; the
 Indigo R3000 first (their choice), named esp32sgi and sdlsgi. The plan:
-`docs/plan.md`; the hardware with sources: `docs/hardware.md` (the IP12's
+`docs/plan.md` (`docs/next-prompt.md` briefs another agent on phase 2); the hardware with sources: `docs/hardware.md` (the IP12's
 part first, the Indy's after; the documents' text in
 `~/Development/sgi-dl/2026-12-04/docs/`).
 
@@ -49,7 +49,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 - Expects changes built, flashed and checked on the board, then a short
   report of what was verified and what wasn't.
-- Local commits in logical increments on `main`; a push, and a GitHub repo
-  to push to, only when asked.
+- Commits in logical increments on `main`, pushed to
+  `github.com/rlucencic/esp32sgi` (public since 2026-12-05) when the user asks.
 - Keep their private data (WiFi name, IP, SD card contents) out of anything
   meant for publishing.

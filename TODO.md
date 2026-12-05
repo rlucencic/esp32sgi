@@ -246,7 +246,8 @@ alignments, refusals); esp32sgi built for the Tab5 (not flashed: it only
 shows that message, and the board runs esp32sun); sdlsgi headless on the
 Linux PC (the setup screen, no PROM, a synthetic byte-swapped one) and
 built on the Pi 5. No real PROM dump here yet (not downloaded: the user's
-call). Left: a Mac build, sdlemu's build matrix.
+call). In sdlemu's build matrix since 2026-12-05.
+Left: a Mac build.
 
 ### Phase 2 — MIPS CPU
 - [ ] MIPS III interpreter.
