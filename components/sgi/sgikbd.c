@@ -162,6 +162,20 @@ int sgikbd_from_hid(uint8_t usage)
     return s_hid[usage] ? s_hid[usage] : -1;
 }
 
+int sgikbd_from_ascii(int ch, bool *shift)
+{
+    /* the US layout's legends, unshifted and shifted, by HID usage from 0x04 */
+    static const char plain[] = "abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\b\t -=[]\\\001;'`,./";
+    static const char shifted[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\b\t _+{}|\001:\"~<>?";
+    const char *p = ch > 1 ? strchr(plain, ch) : NULL;
+    *shift = false;
+    if (!p && ch > 1 && (p = strchr(shifted, ch)) != NULL) {
+        *shift = true;
+        return sgikbd_from_hid((uint8_t)(0x04 + (p - shifted)));
+    }
+    return p ? sgikbd_from_hid((uint8_t)(0x04 + (p - plain))) : -1;
+}
+
 /* ---- The mouse ---- */
 
 void sgims_init(sgims_t *m)

@@ -650,6 +650,11 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
     }
 }
 
+uint32_t lg1_signature(const lg1_t *g)
+{
+    return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl;
+}
+
 uint32_t lg1_line_key(const lg1_t *g, int y)
 {
     return y >= 0 && y < LG1_HEIGHT ? g->line_ver[y] * 2654435761u ^ g->pal_ver : g->pal_ver;

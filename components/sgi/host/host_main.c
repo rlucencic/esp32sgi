@@ -245,24 +245,6 @@ static void shot(const char *path)
     fclose(f);
 }
 
-/* ASCII as US keyboard usages: the usage, shifted or not */
-static int ascii_usage(int ch, bool *shift)
-{
-    static const char *const plain = "abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\b\t -=[]\\\001;'`,./";
-    static const char *const shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\r\x1b\b\t _+{}|\001:\"~<>?";
-    const char *p = ch ? strchr(plain, ch) : NULL;
-    *shift = false;
-    if (p) {
-        return 0x04 + (int)(p - plain);
-    }
-    p = ch ? strchr(shifted, ch) : NULL;
-    if (p) {
-        *shift = true;
-        return 0x04 + (int)(p - shifted);
-    }
-    return -1;
-}
-
 static struct { double ms; char text[256]; } s_ktype[32];
 static int s_ktype_n, s_ktype_next;
 static struct { double ms; int dx, dy, b; } s_mouse[64];
@@ -334,8 +316,7 @@ static void keyboard_run(uint64_t now, uint64_t *next)
             break;
         }
         bool shift;
-        int u = ascii_usage((unsigned char)*s_kq, &shift);
-        int code = u >= 0 ? sgikbd_from_hid((uint8_t)u) : -1;
+        int code = sgikbd_from_ascii((unsigned char)*s_kq, &shift);
         /* steps: shift down, key down, key up, shift up */
         switch (s_kq_step) {
         case 0: if (shift) ip12_key(&s_m, 5, true); break;

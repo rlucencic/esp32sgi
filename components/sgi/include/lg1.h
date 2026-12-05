@@ -99,5 +99,7 @@ static inline bool lg1_video_on(const lg1_t *g)
  * and the palette (black with the video off)
  */
 void lg1_render_line(const lg1_t *g, int y, uint16_t *dst);
+/* A value that changes whenever the picture does */
+uint32_t lg1_signature(const lg1_t *g);
 /* A value that changes whenever the row's picture does */
 uint32_t lg1_line_key(const lg1_t *g, int y);

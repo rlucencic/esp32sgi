@@ -61,6 +61,11 @@ bool sgikbd_held(const sgikbd_t *k, int code);
  * SGI's keyboard at the same place (US layout); -1 if it has none
  */
 int sgikbd_from_hid(uint8_t usage);
+/* A character as the key that types it on the US layout (its code), with
+ * shift or not (\r Return, \b Backspace, \t Tab, \x1b Escape); -1 if
+ * none does
+ */
+int sgikbd_from_ascii(int ch, bool *shift);
 
 typedef struct {
     int dx, dy;                     /* motion not sent yet (right and up positive) */

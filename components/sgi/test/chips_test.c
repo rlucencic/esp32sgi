@@ -895,6 +895,12 @@ static void test_kbd(void)
     CHECK("HID right Alt", sgikbd_from_hid(0xE6), 84);
     CHECK("HID left GUI: no key", sgikbd_from_hid(0xE3), -1);
     CHECK("HID 0x03: no key", sgikbd_from_hid(0x03), -1);
+    bool sh;
+    CHECK("ASCII a", sgikbd_from_ascii('a', &sh) == 10 && !sh, 1);
+    CHECK("ASCII A: shifted", sgikbd_from_ascii('A', &sh) == 10 && sh, 1);
+    CHECK("ASCII #: shifted 3", sgikbd_from_ascii('#', &sh) == 14 && sh, 1);
+    CHECK("ASCII ~: shifted `", sgikbd_from_ascii('~', &sh) == 54 && sh, 1);
+    CHECK("ASCII Return", sgikbd_from_ascii('\r', &sh), 50);
 
     /* the mouse: 10000LMR (0 pressed), X1 Y1 X2 Y2, right and up positive */
     sgims_t m;
