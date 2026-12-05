@@ -1022,6 +1022,8 @@ m.start("""
 until_break(m)
 check("partial store hit: merged in the cache", m.r("t1"), 0x11FF3344)
 check("partial store hit: written through", m.word(DATA), 0x11FF3344)
+check("partial store hit: the line kept, merged", (lib.shim_cache_tag(m.t, 1, DATA >> 2),
+                                                   lib.shim_cache_data(m.t, 1, DATA >> 2)), (DATA | 1, 0x11FF3344))
 check("partial store miss: the cache left alone", lib.shim_cache_tag(m.t, 1, (DATA + 0x100) >> 2), 0)
 check("partial store miss: memory written", m.word(DATA + 0x100), 0x5566EEFF)
 check("word store miss: the line allocated", lib.shim_cache_tag(m.t, 1, (DATA + 0x200) >> 2), (DATA + 0x200) | 1)

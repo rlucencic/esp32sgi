@@ -689,8 +689,8 @@ void mips_step(mips_t *m)
     case 0x01: {                        /* REGIMM: BLTZ, BGEZ, BLTZAL, BGEZAL */
         /* rt bit 0 the condition, (rt & 0x1E) == 0x10 the link (written
            taken or not [R30xx] App. A); the other rt values aren't reserved
-           ([R3051] §5: RI only for major and SPECIAL opcodes): the R3000A
-           decodes them as BLTZ/BGEZ (docs/hardware.md) */
+           ([R3051] §5: RI only for major and SPECIAL opcodes) and what they
+           do isn't documented: ours, BLTZ/BGEZ (docs/hardware.md) */
         bool taken = (rt & 1) ? (int32_t)a >= 0 : (int32_t)a < 0;
         branch = true;
         if (taken) {
