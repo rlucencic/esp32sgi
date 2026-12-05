@@ -835,6 +835,13 @@ m.start("lw $t0, 0($a0)\n", a0=USER)
 check("after shutdown: still nothing maps", m.step1(), TLBL)
 lib.shim_reset(m.t)
 check("reset clears TS", m.status & TS, 0)
+# two entries alike in every bit: one mapping, no shutdown (IRIX 5.3 makes such pairs)
+m = M()
+lib.shim_set_tlb(m.t, 1, USER, 0x3000 | 0x600)
+lib.shim_set_tlb(m.t, 40, USER, 0x3000 | 0x600)
+m.start("lw $t0, 0($a0)\n", a0=USER)
+check("identical entries: the load maps", m.step1(), -1)
+check("identical entries: no TS", (m.status & TS) != 0, False)
 
 # ---- The caches ----
 def until_break(m, limit=200000):

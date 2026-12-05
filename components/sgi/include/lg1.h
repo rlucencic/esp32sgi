@@ -23,8 +23,12 @@
  * sure that is): spans and blocks from (XSTART, YSTART) to (XEND, YEND) in
  * the colour index COLORREDI, or ZPATTERN's 32 bits (MSB first) with
  * COLORBACK where they're clear (ZOPAQUE), or copied from XYMOVE's offset
- * (LOGICSRC); a logic op (bits 31:28, OpenGL's order: 3 is the source),
- * the write mask (RWMASK). Unknown commands and registers are logged once.
+ * (LOGICSRC), or the host's pixels four a word through RWAUX1 (written, or
+ * read back); a logic op (bits 31:28, OpenGL's order: 3 is the source),
+ * the write mask (RWMASK); into the planes AUX2's top three bits choose
+ * (IRIX's lightSetDestinationPlanes(): 1 the eight colour planes, 2 the
+ * pop-up planes, 3 the clip ID planes). Unknown commands and registers are
+ * logged once.
  *
  * Everything here may live in PSRAM on the Tab5 (lg1_t and its memory):
  * the CPU reaches it only through the bus's slow path.
@@ -36,11 +40,15 @@
 #define LG1_HEIGHT      768
 #define LG1_VRAM_ROWS   1024
 #define LG1_VC1_RAM     32768
-/* The memory the board needs from its host: the video RAM, the VC1's RAM */
-#define LG1_MEM_BYTES   (LG1_WIDTH * LG1_VRAM_ROWS + LG1_VC1_RAM)
+/* The memory the board needs from its host: the video RAM's colour planes,
+ * its pop-up and clip ID planes (a byte a pixel here: bits 1:0, 3:2), the
+ * VC1's RAM
+ */
+#define LG1_MEM_BYTES   (2 * LG1_WIDTH * LG1_VRAM_ROWS + LG1_VC1_RAM)
 
 typedef struct {
-    uint8_t *vram;                  /* 1024 x 1024 pixels, row by row */
+    uint8_t *vram;                  /* 1024 x 1024 pixels, row by row: the colour planes */
+    uint8_t *aux;                   /* the same pixels' pop-up (bits 1:0) and clip ID planes (3:2) */
     uint8_t *vc1_ram;               /* the VC1's 32 KB */
     void (*log)(void *ctx, const char *text);
     void *ctx;
@@ -51,13 +59,13 @@ typedef struct {
     uint32_t color[3], slopecolor[3], colorback, zpattern, lspattern, lsmode, aweight;
     uint32_t rwaux1, rwaux2, rwmask, smask[8], aux2, diagvram, diagcid, wclock, configsel, togglectxt;
     uint32_t xywin;
-    int xcurr, ycurr;               /* the drawing position */
+    uint32_t readback;              /* a host read's next word (its pipeline) */
     uint8_t latch;                  /* the 8-bit latch to the DAC and the VC1 */
 
     /* VC1 */
     uint16_t vc1_addr;
     uint8_t vc1_reg[128];
-    uint8_t vc1_xmap[64];
+    uint8_t vc1_xmap[128];
     uint8_t vc1_sysctl;
 
     /* Bt479 */

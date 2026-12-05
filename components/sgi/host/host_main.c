@@ -37,9 +37,12 @@
  * SIGUSR1 prints the machine's state to stderr (the run goes on).
  *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
  *                      (about twice as fast)
+ *   SGI_TLBLOG=<ms>    from then on each TLBWI, TLBWR and TLBP logged (the
+ *                      entry, EntryHi, EntryLo, the PC) and each exception
  *   SGI_GFX=1          an LG1 graphics board (its picture: SGI_SHOT)
  *   SGI_CONSOLE=<c>    the NVRAM's console set to c (g: graphics, d: serial)
- *   SGI_SHOT=<prefix>  the graphics' picture at the end: <prefix>.ppm;
+ *   SGI_SHOT=<prefix>  the graphics' picture at the end: <prefix>.ppm (and
+ *                      <prefix>.lg1: its memory and lg1_t, raw);
  *                      SGI_SHOT_EVERY=<ms> also <prefix>-<ms>.ppm that often
  *   SGI_KTYPE=<ms>:<text>[;...]  typed on the Indigo's keyboard (US layout,
  *                      \r Return, \e Escape), a key every 40 ms
@@ -369,8 +372,25 @@ static void show(uint64_t n, uint32_t pc, uint32_t insn)
     printf("%10llu %08X  %08X  %s\n", (unsigned long long)n, (unsigned)pc, (unsigned)insn, text);
 }
 
+static uint64_t s_tlblog_from = UINT64_MAX;
+
 static void hook(mips_t *cpu)
 {
+    if (cpu->clk >= s_tlblog_from) {
+        static uint64_t seen;
+        if (cpu->exceptions != seen) {
+            seen = cpu->exceptions;
+            printf("exc %u EPC %08X Cause %08X Status %08X BadVAddr %08X EntryHi %08X\n", cpu->last_exc,
+                   (unsigned)cpu->epc, (unsigned)cpu->cause, (unsigned)cpu->status, (unsigned)cpu->badvaddr,
+                   (unsigned)cpu->entryhi);
+        }
+        uint32_t w = insn_at(cpu->pc);
+        if (w == 0x42000002u || w == 0x42000006u || w == 0x42000008u) {
+            printf("tlb %s PC %08X index %2u random %2u hi %08X lo %08X\n", w == 0x42000002u ? "WI" : w == 0x42000006u ?
+                   "WR" : "P ", (unsigned)cpu->pc, (unsigned)((cpu->index >> 8) & 63), (unsigned)mips_random(cpu),
+                   (unsigned)cpu->entryhi, (unsigned)cpu->entrylo);
+        }
+    }
     if ((s_exc || s_excstop >= 0) && cpu->exceptions != s_exc_seen) {
         s_exc_seen = cpu->exceptions;
         if (s_exc) {
@@ -473,6 +493,9 @@ int main(int argc, char **argv)
         s_stop_set = true;
     }
     s_exc = getenv("SGI_EXC") != NULL;
+    if ((e = getenv("SGI_TLBLOG"))) {
+        s_tlblog_from = (uint64_t)(atof(e) * 1000.0 * 33);      /* (33 clocks a microsecond) */
+    }
     if ((e = getenv("SGI_EXCSTOP"))) {
         char *colon;
         s_excstop = (int)strtol(e, &colon, 10);
@@ -636,7 +659,20 @@ int main(int argc, char **argv)
             char path[512];
             snprintf(path, sizeof(path), "%s.ppm", shot_prefix);
             shot(path);
+            snprintf(path, sizeof(path), "%s.lg1", shot_prefix);       /* the board's memory and state, raw */
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                fwrite(s_gfx->vram, 1, LG1_MEM_BYTES, f);
+                fwrite(s_gfx, 1, sizeof(*s_gfx), f);
+                fclose(f);
+            }
         }
+        printf("LG1: DAC mask %02X CR0 %02X CR1 %02X, XYWIN %08X, AUX1 %03X, RWMASK %04X, VC1 registers:",
+               s_gfx->dac_mask, s_gfx->dac_cr0, s_gfx->dac_cr1, s_gfx->xywin, s_gfx->aux1, s_gfx->rwmask);
+        for (int i = 0; i < 0x64; i++) {
+            printf("%s%02X", i % 16 ? " " : "\n  ", s_gfx->vc1_reg[i]);
+        }
+        printf("\n");
     }
     if (nvram_file && (f = fopen(nvram_file, "wb"))) {
         for (int i = 0; i < IP12_NVRAM_WORDS; i++) {

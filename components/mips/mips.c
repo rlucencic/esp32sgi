@@ -245,13 +245,23 @@ static inline bool tlb_match(const mips_t *m, int e, uint32_t vpn, uint32_t asid
 }
 
 /* Every entry compared: two matches shut the TLB down ([R30xx] ch. 6: a
- * translation or a probe of such an address); the entry, or -1
+ * translation or a probe of such an address); the entry, or -1. Two
+ * entries alike in every bit count as one (ours, 2026-12-05): IRIX 5.3
+ * makes such pairs in its normal running (its double-fault path drops a
+ * process's page-table page into a random entry while the kernel stack
+ * holds wired entry 1, and the return to user mode writes the same page
+ * into entry 1 again), thousands a minute under X, and runs on real
+ * Indigos; the manuals' contention ("damage to the chip") can only come
+ * from entries that differ
  */
 static int tlb_search(mips_t *m, uint32_t vpn, uint32_t asid)
 {
     int found = -1;
     for (int e = 0; e < MIPS_TLB_ENTRIES; e++) {
         if (tlb_match(m, e, vpn, asid)) {
+            if (found >= 0 && m->tlb[e].hi == m->tlb[found].hi && m->tlb[e].lo == m->tlb[found].lo) {
+                continue;                               /* (the same mapping twice) */
+            }
             if (found >= 0) {
                 if (!(m->status & MIPS_SR_TS)) {
                     m->ts_e[0] = (int8_t)found;

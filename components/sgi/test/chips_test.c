@@ -1098,10 +1098,78 @@ static void test_lg1(void)
     /* logic op XOR (6), the write mask */
     rect(10, 5, 10, 5, 0x11, 0x60000329);
     CHECK("REX logic op 6: XOR", px(10, 5), 0x10 ^ 0x11);
-    rex_w(0x78, 0x0F);
+    rex_w(0x08, 0x000F0000);
     rect(11, 5, 11, 5, 0xFF, 0x30000329);
-    CHECK("REX write mask: the low planes only", px(11, 5), 0x1F);
-    rex_w(0x78, 0xFFFF);
+    CHECK("REX write mask (XSTATE 23:16): the low planes only", px(11, 5), 0x1F);
+    rex_w(0x08, 0x00FF0000);
+    /* the X server's way: command 0x329 (no logic op), XSTATE the colour
+       (7:0), the write mask (23:16) and the logic op (27:24) */
+    rex_w(0x0C, 300);
+    rex_w(0x1C, 40);
+    rex_w(0x84, 303);
+    rex_w(0x88, 41);
+    rex_w(0x00, 0x00000329);
+    rex_w(0x08, 0x03FF0034);
+    rex_w(0x888, 41);
+    CHECK("REX fill, XSTATE's colour and logic op 3", px(300, 40) == 0x34 && px(303, 41) == 0x34, 1);
+    rex_w(0x08, 0x06FF0004);                            /* XOR */
+    rex_w(0x0C, 300);
+    rex_w(0x1C, 40);                                    /* (the last block left YSTART past YEND) */
+    rex_w(0x888, 41);
+    CHECK("REX fill, XSTATE's logic op 6", px(301, 40), 0x30);
+    /* the pop-up planes (AUX2 2): not the colour planes; shown as overlays */
+    rex_w(0x47A8, 0x40000000);
+    rex_w(0x08, 0x03FF0002);
+    rex_w(0x0C, 300);
+    rex_w(0x1C, 40);
+    rex_w(0x888, 41);
+    rex_w(0x47A8, 0x20000000);
+    CHECK("REX pop-up planes: the colour planes kept", px(300, 40), 0x30);
+    CHECK("REX pop-up planes: written", s_g.aux[40 * LG1_WIDTH + 300] & 3, 2);
+    latch_w(0x47E8, 0, 0x83);
+    latch_w(0x47E8, 6, 0x08);                           /* 8-bit colours */
+    latch_w(0x47E8, 0, 0x82);
+    latch_w(0x47E8, 6, 0x03);                           /* command register 0: OL0, OL1 enabled */
+    latch_w(0x47E8, 4, 0x02);
+    latch_w(0x47E8, 5, 0x00);
+    latch_w(0x47E8, 5, 0xFF);
+    latch_w(0x47E8, 5, 0x00);                           /* overlay colour 2: green */
+    latch_w(0x47F0, 6, 0x04);
+    lg1_render_line(&s_g, 40, line);
+    CHECK("LG1 picture: a pop-up pixel in its overlay colour", line[300], 0x07E0);
+    latch_w(0x47F0, 6, 0x00);
+    /* host data: a word's pixels; with STOPONX repeated to XEND (no
+       XYCONTINUE: from XSAVE, the last XSTART) */
+    rex_w(0x0C, 400);
+    rex_w(0x1C, 60);
+    rex_w(0x84, 409);
+    rex_w(0x08, 0x03FF0000);
+    rex_w(0x00, 0x00200121);
+    rex_w(0x870, 0x01020304);
+    CHECK("REX host data repeated to XEND", px(400, 60) == 1 && px(403, 60) == 4 && px(404, 60) == 1 &&
+          px(409, 60) == 2 && px(410, 60) == 0, 1);
+    rex_w(0x1C, 61);
+    rex_w(0x870, 0x05050505);
+    CHECK("REX host data: the next row from XSAVE", px(400, 61) == 5 && px(409, 61) == 5, 1);
+    /* an image upload: a block, four pixels a GO, rows wrapping at XEND */
+    rex_w(0x0C, 420);
+    rex_w(0x1C, 70);
+    rex_w(0x84, 427);
+    rex_w(0x88, 71);
+    rex_w(0x00, 0x302000A9);
+    for (uint32_t i = 0; i < 4; i++) {
+        rex_w(0x870, 0x10101010 * (i + 1));
+    }
+    CHECK("REX image upload: row 1", px(420, 70) == 0x10 && px(424, 70) == 0x20 && px(427, 70) == 0x20, 1);
+    CHECK("REX image upload: row 2 from XSAVE", px(420, 71) == 0x30 && px(427, 71) == 0x40, 1);
+    /* a host read: opcode 3, RWAUX1's GO reads, the first a pipeline's */
+    rex_w(0x0C, 420);
+    rex_w(0x1C, 70);
+    rex_w(0x84, 427);
+    rex_w(0x00, 0x30200023);
+    rex_r(0x870);
+    CHECK("REX host read: the second read gives the pixels", rex_r(0x870), 0x10101010);
+    CHECK("REX host read: and on", rex_r(0x870), 0x20202020);
     /* video off: black */
     latch_w(0x47F0, 6, 0x00);
     lg1_render_line(&s_g, 6, line);

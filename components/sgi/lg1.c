@@ -32,6 +32,7 @@
 
 /* Command bits (NetBSD's lightreg.h) */
 #define CMD_DRAW        0x00000001u
+#define CMD_OPCODE      0x00000003u     /* (bits 1:0: 1 DRAW, 3 a read for the host: IRIX's lightInitInfo()) */
 #define CMD_BLOCK       0x00000008u
 #define CMD_LENGTH32    0x00000010u
 #define CMD_QUADMODE    0x00000020u
@@ -42,15 +43,28 @@
 #define CMD_LOGICSRC    0x00080000u
 #define CMD_ZOPAQUE     0x00800000u
 #define CMD_ZCONTINUE   0x01000000u
-#define CMD_KNOWN       (CMD_DRAW | CMD_BLOCK | CMD_LENGTH32 | CMD_QUADMODE | CMD_XYCONTINUE | CMD_STOPONX | \
-                         CMD_STOPONY | CMD_ENZPATTERN | CMD_LOGICSRC | CMD_ZOPAQUE | CMD_ZCONTINUE | 0xF0000000u)
+#define CMD_HOSTDATA    0x00200000u     /* the pixels from or to RWAUX1 (IRIX: see host_go()) */
+#define CMD_KNOWN       (CMD_OPCODE | CMD_BLOCK | CMD_LENGTH32 | CMD_QUADMODE | CMD_XYCONTINUE | CMD_STOPONX | \
+                         CMD_STOPONY | CMD_ENZPATTERN | CMD_LOGICSRC | CMD_ZOPAQUE | CMD_ZCONTINUE | CMD_HOSTDATA | \
+                         0xF0000000u)
+
+/* The planes AUX2's top bits choose (IRIX's lightSetDestinationPlanes(),
+ * its X server's rexClearOverlays(): 2 cleared with logic op 0) */
+#define PLANES_COLOUR   1
+#define PLANES_PUP      2
+#define PLANES_CID      3
+
+/* CONFIGMODE bits 7:4: nonzero names REX's revision (IRIX's lightInitInfo()
+ * then takes it plus one; zero makes it tell revisions 0 and 1 apart by a
+ * test of bit 16 not understood here). Ours: 1, a later REX */
+#define REX_REV_FIELD   0x10u
 
 #define GO              0x800u
 #define REVISION        1               /* LG1 (below 2: NetBSD's LIGHT_IS_LG1); which LG1 revision: ours */
 #define XYWIN_RESET     0x08000800u
 
 /* Unknown registers, logged once each by these bits */
-enum { LOG_PAGE0, LOG_PAGE1, LOG_OUTSIDE, LOG_VC1, LOG_DAC, LOG_GOREAD, LOG_WINDOWS, LOG_LINE };
+enum { LOG_PAGE0, LOG_PAGE1, LOG_OUTSIDE, LOG_VC1, LOG_DAC, LOG_GOREAD, LOG_WINDOWS, LOG_LINE, LOG_PLANES };
 
 static void logf_(lg1_t *g, const char *fmt, unsigned a, unsigned b)
 {
@@ -209,8 +223,11 @@ static void vc1_write(lg1_t *g, int sel, uint8_t v)
 {
     switch (sel) {
     case 0: g->vc1_reg[g->vc1_addr & 0x7F] = v & vc1_mask(g->vc1_addr); g->vc1_addr++; break;
-    case 1: g->vc1_xmap[g->vc1_addr++ & 0x3F] = v; break;
-    case 2: g->vc1_ram[g->vc1_addr++ & (LG1_VC1_RAM - 1)] = v; break;     /* (counts on: ours) */
+    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->pal_ver++; break;
+    case 2:                                             /* (counts on: the PROM's tables) */
+        g->vc1_ram[g->vc1_addr++ & (LG1_VC1_RAM - 1)] = v;
+        g->pal_ver++;                                   /* (the display ID tables or the cursor may have changed) */
+        break;
     case 4: g->vc1_addr = (uint16_t)((g->vc1_addr & 0xFF00) | v); break;
     case 5: g->vc1_addr = (uint16_t)((g->vc1_addr & 0x00FF) | v << 8); break;
     case 6:
@@ -229,7 +246,7 @@ static uint8_t vc1_read(lg1_t *g, int sel)
 {
     switch (sel) {
     case 0: return g->vc1_reg[g->vc1_addr++ & 0x7F];
-    case 1: return g->vc1_xmap[g->vc1_addr++ & 0x3F];
+    case 1: return g->vc1_xmap[g->vc1_addr++ & 0x7F];
     case 2: return g->vc1_ram[g->vc1_addr++ & (LG1_VC1_RAM - 1)];
     case 3: return 0;                                   /* (the test register: ours) */
     case 4: return (uint8_t)g->vc1_addr;
@@ -287,36 +304,108 @@ static void log_command(lg1_t *g, uint32_t c)
     }
 }
 
-/* One span at row y from x, to XEND (STOPONX) or 32 pixels (LENGTH32) or,
- * with neither, one pixel (ours); returns the x after it. Pixels outside
- * the 1024 x 1024 video RAM are dropped (ours)
+/* The planes being drawn (AUX2's top bits): a pixel's value there and its
+ * write; -1 for planes this board hasn't (logged, nothing drawn)
+ */
+static int planes(lg1_t *g)
+{
+    int p = (int)(g->aux2 >> 29);
+    if (p != PLANES_COLOUR && p != PLANES_PUP && p != PLANES_CID) {
+        note(g, LOG_PLANES, "LG1: AUX2 chooses planes %u (not known: nothing drawn)", (unsigned)p, 0);
+        return -1;
+    }
+    return p;
+}
+
+static inline uint8_t pixel_get(const lg1_t *g, int p, int x, int y)
+{
+    if (x < 0 || x >= LG1_WIDTH || y < 0 || y >= LG1_VRAM_ROWS) {
+        return 0;
+    }
+    int i = y * LG1_WIDTH + x;
+    return p == PLANES_COLOUR ? g->vram[i] : p == PLANES_PUP ? (g->aux[i] & 3) : (g->aux[i] >> 2) & 3;
+}
+
+/* A pixel through the logic op and the write mask (XSTATE's bits 23:16;
+ * the pop-up and clip ID planes their low two); false if outside
+ */
+static inline bool pixel_put(lg1_t *g, int p, int x, int y, uint8_t s, int op)
+{
+    if (x < 0 || x >= LG1_WIDTH || y < 0 || y >= LG1_VRAM_ROWS) {
+        return false;
+    }
+    int i = y * LG1_WIDTH + x;
+    uint8_t mask = (uint8_t)(g->xstate >> 16);
+    if (p == PLANES_COLOUR) {
+        uint8_t *q = &g->vram[i];
+        *q = (uint8_t)((*q & ~mask) | (logic(op, s, *q) & mask));
+    } else {
+        int sh = p == PLANES_PUP ? 0 : 2;
+        uint8_t d = (g->aux[i] >> sh) & 3, v = logic(op, s, d) & mask & 3;
+        g->aux[i] = (uint8_t)((g->aux[i] & ~((mask & 3) << sh)) | v << sh);
+    }
+    g->pixels++;
+    return true;
+}
+
+/* The drawing position: XSTART and YSTART are the current pixel (their
+ * integer parts), XSAVE the x a block's next row starts at (set with
+ * XSTART: ours, from IRIX's context switch, which saves and restores
+ * XSTART, YSTART and XSAVE around a GO's work)
+ */
+static inline int cur_x(const lg1_t *g) { return (int)((g->xstart >> 15) & 0xFFF); }
+static inline int cur_y(const lg1_t *g) { return (int)((g->ystart >> 15) & 0xFFF); }
+static inline void set_cur(lg1_t *g, int x, int y)
+{
+    g->xstart = ((uint32_t)x & 0xFFF) << 15;
+    g->ystart = ((uint32_t)y & 0xFFF) << 15;
+}
+
+/* The logic op: the command's bits 31:28, or with those 0 XSTATE's bits
+ * 27:24 (IRIX's X server puts GC's alu there with command 0x329: its fills,
+ * its overlay clears; the PROM uses 3 in the command); ours, from those
+ */
+static inline int logic_op(const lg1_t *g, uint32_t c)
+{
+    return (c >> 28) ? (int)(c >> 28) : (int)((g->xstate >> 24) & 15);
+}
+
+/* One span at row y from x: to XEND (STOPONX, and in a block never past
+ * it), or 32 pixels (LENGTH32), or the host's word (HOSTDATA: RWAUX1's
+ * four bytes, MSB first, with QUADMODE, its low byte without; with STOPONX
+ * the word repeats to XEND: the X server's patterned fills), or one pixel
+ * (ours). Returns the x after it. Pixels outside the 1024 x 1024 video RAM
+ * are dropped (ours)
  */
 static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
 {
+    int p = planes(g);
     int xe = xendi(g);
     int dx = (int16_t)(g->xymove >> 16), dy = (int16_t)g->xymove;
-    int op = (int)(c >> 28);
-    uint8_t mask = (uint8_t)g->rwmask, fg = (uint8_t)(g->color[0] >> 11), bg = (uint8_t)g->colorback;
-    int n = 0, limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : 1;
+    int op = logic_op(g, c);
+    uint8_t fg = (uint8_t)(g->color[0] >> 11), bg = (uint8_t)g->colorback;
+    int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_HOSTDATA) && (c & CMD_QUADMODE) ? 4 : 1;
+    bool to_end = (c & CMD_STOPONX) || (c & CMD_BLOCK);
     uint8_t *src = g->row;
     int count = 0;
-    /* how many pixels: to XEND, or the limit */
-    for (int xx = x; n < limit && (!(c & CMD_STOPONX) || xx <= xe) && xx < 4096; xx++, n++) {
+    for (int xx = x; count < limit && (!to_end || xx <= xe) && xx < 4096; xx++) {
         count++;
     }
+    if (p < 0) {
+        return x + count;
+    }
     if ((c & CMD_LOGICSRC) && count) {                  /* the source row read first: overlaps either way (ours) */
-        int sy = y + dy;
         for (int i = 0; i < count; i++) {
-            int sx = x + i + dx;
-            src[i] = sx >= 0 && sx < LG1_WIDTH && sy >= 0 && sy < LG1_VRAM_ROWS ? g->vram[sy * LG1_WIDTH + sx] : 0;
+            src[i] = pixel_get(g, p, x + i + dx, y + dy);
         }
     }
     bool touched = false;
     for (int i = 0; i < count; i++) {
-        int xx = x + i;
         uint8_t s;
         bool write = true;
-        if (c & CMD_ENZPATTERN) {
+        if (c & CMD_HOSTDATA) {
+            s = (c & CMD_QUADMODE) ? (uint8_t)(g->rwaux1 >> (24 - 8 * (i & 3))) : (uint8_t)g->rwaux1;
+        } else if (c & CMD_ENZPATTERN) {
             bool on = (g->zpattern >> (31 - (*pat_bit & 31))) & 1;
             (*pat_bit)++;
             if (on) {
@@ -332,57 +421,84 @@ static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
         } else {
             s = fg;
         }
-        if (write && xx >= 0 && xx < LG1_WIDTH && y >= 0 && y < LG1_VRAM_ROWS) {
-            uint8_t *p = &g->vram[y * LG1_WIDTH + xx];
-            *p = (uint8_t)((*p & ~mask) | (logic(op, s, *p) & mask));
-            touched = true;
-            g->pixels++;
+        if (write) {
+            touched |= pixel_put(g, p, x + i, y, s, op);
         }
     }
-    if (touched && y < LG1_HEIGHT) {
+    if (touched && y >= 0 && y < LG1_HEIGHT) {
         g->line_ver[y]++;
     }
     return x + count;
 }
 
-/* GO: the command in COMMAND */
+/* A block's next row when this one is done (x past XEND): x back to
+ * XSAVE, y a step towards YEND; true if the block is over (STOPONY, the
+ * row at YEND done)
+ */
+static bool next_row(lg1_t *g, uint32_t c, int *x, int *y, int ystep)
+{
+    bool last = (c & CMD_STOPONY) && *y == yendi(g);
+    *x = (int)(g->xsave & 0xFFF);
+    *y += ystep;
+    return last;
+}
+
+/* GO: the command in COMMAND. It starts at XSAVE (the last XSTART
+ * written), or with XYCONTINUE where the last one stopped; rows go from y
+ * towards YEND. A block with STOPONY does all its rows in one GO unless
+ * each span takes the host's data (ZPATTERN, RWAUX1: a span a GO)
+ */
 static void rex_go(lg1_t *g)
 {
     uint32_t c = g->command;
-    if (!(c & CMD_DRAW)) {
-        g->xcurr = xstarti(g);                          /* (a NOP: the position from XSTART, YSTART; NetBSD's
-                                                           glyphs start with one) */
-        g->ycurr = ystarti(g);
-        return;
+    if ((c & CMD_OPCODE) != CMD_DRAW) {
+        return;                                         /* (a NOP) */
     }
     log_command(g, c);
     g->draws++;
-    int x = (c & CMD_XYCONTINUE) ? g->xcurr : xstarti(g);
-    int y = (c & CMD_XYCONTINUE) ? g->ycurr : ystarti(g);
-    int ye = yendi(g);
-    int ystep = ye >= ystarti(g) ? 1 : -1;              /* rows from YSTART towards YEND */
+    int x = (c & CMD_XYCONTINUE) ? cur_x(g) : (int)(g->xsave & 0xFFF);
+    int y = cur_y(g);
+    int ystep = yendi(g) >= y ? 1 : -1;
     int pat = 0;
     for (int rows = 0; rows < 4096; rows++) {
         if (!(c & CMD_ZCONTINUE)) {
             pat = 0;                                    /* (each span from the pattern's first bit: ours) */
         }
         x = span(g, c, x, y, &pat);
-        bool row_done = !(c & CMD_STOPONX) || x > xendi(g);
-        if (!(c & CMD_BLOCK) || !row_done) {
-            break;                                      /* a span, or a row the pattern didn't finish */
+        if (!(c & CMD_BLOCK) || x <= xendi(g)) {
+            break;                                      /* a span, or a row the pattern or the host's word
+                                                           didn't finish */
         }
-        x = xstarti(g);                                 /* the next row */
-        if ((c & CMD_STOPONY) && y == ye) {
-            y += ystep;
-            break;
-        }
-        y += ystep;
-        if (!(c & CMD_STOPONY)) {
-            break;                                      /* one row a GO (glyphs: a ZPATTERN each) */
+        if (next_row(g, c, &x, &y, ystep) || !(c & CMD_STOPONY) || (c & (CMD_HOSTDATA | CMD_ENZPATTERN))) {
+            break;                                      /* one row a GO (glyphs: a ZPATTERN each; the host's
+                                                           pixels: a word each) */
         }
     }
-    g->xcurr = x;
-    g->ycurr = y;
+    set_cur(g, x, y);
+}
+
+/* A GO read of RWAUX1 with the read opcode (3): the next four pixels for
+ * the host. IRIX's lightInitInfo() reads twice and takes the second: a
+ * read gives the word the read before it fetched (ours: a pipeline of one,
+ * from that)
+ */
+static uint32_t host_read(lg1_t *g)
+{
+    uint32_t c = g->command, prev = g->readback, w = 0;
+    int p = planes(g);
+    int n = (c & CMD_QUADMODE) ? 4 : 1;
+    int x = cur_x(g), y = cur_y(g);
+    for (int i = 0; i < n; i++) {
+        uint8_t v = p < 0 ? 0 : pixel_get(g, p, x + i, y);
+        w = n == 4 ? w | (uint32_t)v << (24 - 8 * i) : v;
+    }
+    g->readback = w;
+    x += n;
+    if (((c & CMD_STOPONX) || (c & CMD_BLOCK)) && x > xendi(g)) {
+        next_row(g, c, &x, &y, yendi(g) >= y ? 1 : -1);
+    }
+    set_cur(g, x, y);
+    return prev;
 }
 
 /* ---- REX: registers ---- */
@@ -393,14 +509,18 @@ static void page0_write(lg1_t *g, uint32_t reg, uint32_t v)
     switch (reg) {
     case 0x00: g->command = v; break;
     case 0x04: g->aux1 = v & 0x3FF; break;
-    case 0x08: g->xstate = v; break;
-    case 0x0C: g->xstart = (v & 0xFFF) << 15; g->xcurr = (int)(v & 0xFFF); break;
-    case 0x10: g->xstart = (v & 0x7FFFFF) << 4; g->xcurr = (int)((v >> 11) & 0xFFF); break;
-    case 0x14: g->xstart = v & 0x7FFFFFF; g->xcurr = (int)((g->xstart >> 15) & 0xFFF); break;
+    case 0x08:                                          /* (7:0 the colour index too, 23:16 the write mask,
+                                                           27:24 the logic op: the X server's use) */
+        g->xstate = v;
+        g->color[0] = (v & 0xFF) << 11;
+        break;
+    case 0x0C: g->xstart = (v & 0xFFF) << 15; g->xsave = v & 0xFFF; break;
+    case 0x10: g->xstart = (v & 0x7FFFFF) << 4; g->xsave = (v >> 11) & 0xFFF; break;
+    case 0x14: g->xstart = v & 0x7FFFFFF; g->xsave = (g->xstart >> 15) & 0xFFF; break;
     case 0x18: g->xend = (v & 0x7FFFFF) << 4; break;
-    case 0x1C: g->ystart = (v & 0xFFF) << 15; g->ycurr = (int)(v & 0xFFF); break;
-    case 0x20: g->ystart = (v & 0x7FFFFF) << 4; g->ycurr = (int)((v >> 11) & 0xFFF); break;
-    case 0x24: g->ystart = v & 0x7FFFFFF; g->ycurr = (int)((g->ystart >> 15) & 0xFFF); break;
+    case 0x1C: g->ystart = (v & 0xFFF) << 15; break;
+    case 0x20: g->ystart = (v & 0x7FFFFF) << 4; break;
+    case 0x24: g->ystart = v & 0x7FFFFFF; break;
     case 0x28: g->yend = (v & 0x7FFFFF) << 4; break;
     case 0x2C: g->xsave = v & 0xFFF; break;
     case 0x30: g->minorslope = v; break;
@@ -538,7 +658,8 @@ static uint32_t page1_read(lg1_t *g, uint32_t reg, bool go)
         }
         return g->wclock;
     case 0x47F8:
-        return 0;                                       /* CONFIGMODE: never busy (the work is done at once) */
+        return REX_REV_FIELD;                           /* CONFIGMODE: never busy (the work is done at once);
+                                                           bits 7:4 the revision */
     default:
         break;
     }
@@ -557,14 +678,18 @@ uint32_t lg1_read(lg1_t *g, uint32_t off, int size)
     bool go = (off & GO) != 0;
     uint32_t reg = (off & ~GO & 0x7FFF) & ~3u, w;
     if (reg < 0x100) {
-        if (go) {
-            if (reg == 0x00) {
-                rex_go(g);
-            } else {
-                note(g, LOG_GOREAD, "LG1: a GO read of REX register %03X (no command started)", reg, 0);
+        if (go && reg == 0x70 && (g->command & CMD_OPCODE) == CMD_OPCODE) {
+            w = host_read(g);                           /* the host's pixels */
+        } else {
+            if (go) {
+                if (reg == 0x00) {
+                    rex_go(g);
+                } else {
+                    note(g, LOG_GOREAD, "LG1: a GO read of REX register %03X (no command started)", reg, 0);
+                }
             }
+            w = page0_read(g, reg);
         }
-        w = page0_read(g, reg);
     } else if (reg >= 0x4790 && reg < 0x4800) {
         w = page1_read(g, reg, go);
     } else {
@@ -607,10 +732,12 @@ void lg1_reset(lg1_t *g)
     memset(g->color, 0, sizeof(g->color));
     memset(g->slopecolor, 0, sizeof(g->slopecolor));
     memset(g->smask, 0, sizeof(g->smask));
-    g->rwaux1 = g->rwaux2 = g->aux2 = g->diagvram = g->diagcid = g->wclock = g->configsel = g->togglectxt = 0;
-    g->rwmask = 0xFFFF;                                 /* (all planes: ours; NetBSD's console never writes it) */
+    g->rwaux1 = g->rwaux2 = g->diagvram = g->diagcid = g->wclock = g->configsel = g->togglectxt = 0;
+    g->aux2 = PLANES_COLOUR << 29;                      /* (the colour planes: what the PROM writes first; ours) */
+    g->readback = 0;
+    g->rwmask = 0;                                      /* (not a write mask: IRIX keeps it 0; what it is isn't known) */
     g->xywin = XYWIN_RESET;
-    g->xcurr = g->ycurr = 0;
+    g->xstate = 0xFF0000;                               /* (all planes written: ours; the PROM sets 0x03FF0000) */
     g->latch = 0;
     g->vc1_addr = 0;
     g->vc1_sysctl = 0;
@@ -625,7 +752,8 @@ void lg1_init(lg1_t *g, uint8_t *mem, void (*log)(void *ctx, const char *text), 
 {
     memset(g, 0, sizeof(*g));
     g->vram = mem;
-    g->vc1_ram = mem + LG1_WIDTH * LG1_VRAM_ROWS;
+    g->aux = mem + LG1_WIDTH * LG1_VRAM_ROWS;
+    g->vc1_ram = mem + 2 * LG1_WIDTH * LG1_VRAM_ROWS;
     g->log = log;
     g->ctx = ctx;
     memset(mem, 0, LG1_MEM_BYTES);
@@ -637,16 +765,71 @@ void lg1_vblank(lg1_t *g)
     g->frames++;
 }
 
+/* The display IDs along a row (the VC1, as IRIX's X server uses it; the
+ * format VC2's [VC2 3.4.3] but byte-addressed and counted): a frame table
+ * at the DID entry pointer (registers 0x40-0x41) of 16-bit pointers, one a
+ * row; a row's table a 16-bit count, then that many (x << 5 | DID) records
+ * in x's order, each DID from its x on. A DID's XMAP mode entry (two bytes)
+ * gives the colour map: bits 3:2 of its low byte the Bt479's palette
+ * segment (OL3, OL2 in its normal mode: the X server loads its default map
+ * into segment 1 and gives the screen DID 4, 0x0304; the PROM's 0x0300 and
+ * segment 0). Returns the runs: their x starts and segments; without DIDs
+ * (system control bit 3 clear: ours) one run of segment 0
+ */
+static int did_runs(const lg1_t *g, int y, int *xs, int *segs, int max)
+{
+    xs[0] = 0;
+    segs[0] = 0;
+    if (!(g->vc1_sysctl & 0x08)) {
+        return 1;
+    }
+    const uint8_t *r = g->vc1_ram;
+    unsigned ep = (unsigned)(g->vc1_reg[0x40] << 8 | g->vc1_reg[0x41]);
+    unsigned line = (ep + 2u * (unsigned)y) & (LG1_VC1_RAM - 2);
+    unsigned p = (unsigned)(r[line] << 8 | r[line + 1]) & (LG1_VC1_RAM - 1);
+    int count = r[p] << 8 | r[(p + 1) & (LG1_VC1_RAM - 1)];
+    int n = 0;
+    for (int i = 0; i < count && n < max; i++) {
+        unsigned q = (p + 2 + 2u * (unsigned)i) & (LG1_VC1_RAM - 2);
+        int rec = r[q] << 8 | r[q + 1], x = rec >> 5, did = rec & 31;
+        if (x >= 2047) {
+            break;
+        }
+        int seg = (g->vc1_xmap[2 * did + 1] >> 2) & 3;
+        if (n && x <= xs[n - 1]) {
+            segs[n - 1] = seg;                          /* (a record at the same x replaces the last) */
+            continue;
+        }
+        xs[n] = x;
+        segs[n++] = seg;
+    }
+    if (!n) {
+        xs[0] = 0;
+        segs[0] = 0;
+        return 1;
+    }
+    xs[0] = 0;                                          /* ("the first X location must be 0") */
+    return n;
+}
+
 void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
 {
     if (y < 0 || y >= LG1_HEIGHT || !lg1_video_on(g)) {
         memset(dst, 0, LG1_WIDTH * sizeof(uint16_t));
         return;
     }
-    const uint8_t *p = &g->vram[y * LG1_WIDTH];
-    uint8_t m = g->dac_mask;
-    for (int x = 0; x < LG1_WIDTH; x++) {
-        dst[x] = g->pal565[p[x] & m];                   /* (OL0-OL3 low: palette 0) */
+    const uint8_t *p = &g->vram[y * LG1_WIDTH], *o = &g->aux[y * LG1_WIDTH];
+    uint8_t m = g->dac_mask, om = g->dac_cr0 & 3;
+    int xs[32], segs[32];
+    int n = did_runs(g, y, xs, segs, 32);
+    for (int k = 0; k < n; k++) {
+        int x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
+        const uint16_t *pal = &g->pal565[segs[k] << 8];
+        for (int x = xs[k]; x < x1 && x < LG1_WIDTH; x++) {
+            uint8_t ol = o[x] & om;                     /* the pop-up planes on OL0, OL1 (ours: the Bt479's
+                                                           overlay inputs) */
+            dst[x] = ol ? g->pal565[1024 + ol] : pal[p[x] & m];
+        }
     }
 }
 
