@@ -6,10 +6,11 @@ R3000 (IP12: a 33 MHz R3000A, MIPS I, IRIX 4.0.5-5.3) first, the Indy
 user's brief is `TODO.md` (written for the Indy); their direction
 (2026-12-04): the Tab5 first, then SDL; faster and later CPUs later; the
 Indigo R3000 first (their choice), named esp32sgi and sdlsgi. Where it
-stands: the IP12's boot PROM runs to its command monitor on serial port 1,
-SCSI disks, the CD-ROM and the floppy work, IRIX 5.3 installs from its CD
-and boots to its login prompt in 16 MB on the host (phases 1-3 done, 4 and
-5 under way: `TODO.md`). The plan:
+stands: the IP12's boot PROM runs to its command monitor on serial port 1
+or, with LG1 graphics, on the screen with the Indigo's keyboard; SCSI
+disks, the CD-ROM and the floppy work, IRIX 5.3 installs from its CD and
+boots to its login prompt in 16 MB on the host (phases 1-3 done, 4-6 under
+way: `TODO.md`). The plan:
 `docs/plan.md` (`docs/next-prompt.md` briefed phase 2, the CPU: done 2026-12-05); the hardware with sources: `docs/hardware.md` (the IP12's
 part first, the Indy's after; the documents' text in
 `~/Development/sgi-dl/2026-12-04/docs/`).
@@ -40,6 +41,13 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   `sgidisks` the drives' images (esp32emu's disks.c).
 - Needs esp32emu's `z8530`, `term`, `scsi` and `diskspace` components
   (shared with esp32sun).
+- The keyboard goes to what the screen shows (2026-12-05, decided here):
+  with LG1 (the setup's Graphics row, the default) the screen is LG1's
+  picture and the keys the Indigo's keyboard's; without, a terminal on
+  serial port 1 and the keys typed into it. The console's `V` switches the
+  view (an IRIX without its graphics subsystems talks on the serial port).
+  Choosing LG1 makes the NVRAM's console `g` (no graphics: `d`), as
+  `setenv console` would.
 - Drives: images in the SD card's `sgi/` folder (sdlsgi: `~/sdlemu/sgi`):
   Disk 1 at SCSI ID 1, Disk 2 at 2, the CD-ROM at 4 (512-byte blocks), the
   floppy at 3; blank disks the size of SGI's ST11200N (1.05 GB) and ST1480N
@@ -51,8 +59,14 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   SGI_EXC, SGI_EXCSTOP=<code>[:<pc>], SGI_DIS=<va>:<n>, SGI_NVRAM=<file>,
   SGI_NVRAM_ERASED, SGI_TYPE=<ms>:<text>;..., SGI_SCSI<id>=disk|cdrom|floppy:
   <image>, SGI_SCSI_TRACE, SGI_STDIN (stdin typed into port 1), SGI_FAST (no
-  trace hook, ~2x): host_main.c). Typed input at fixed machine times
-  (SGI_TYPE) makes a run repeat exactly; SGI_STDIN from a script doesn't. The menu after its diagnostics at ~31 s machine time:
+  trace hook, ~2x), SGI_GFX (LG1), SGI_CONSOLE=g|d (the NVRAM's console),
+  SGI_SHOT=<prefix>, SGI_SHOT_EVERY=<ms> (LG1's picture as PPM),
+  SGI_KTYPE=<ms>:<text>;... (typed on the Indigo's keyboard),
+  SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;...: host_main.c). A `;` can't be
+  typed through SGI_TYPE (its separator). Typed input at fixed machine times
+  (SGI_TYPE) makes a run repeat exactly; SGI_STDIN from a script doesn't.
+  With a disk the diagnostics pass and the PROM starts the system (Esc
+  stops it); without one, the menu after its diagnostics at ~31 s machine time:
   `SGI_TYPE='31000:\r;33000:5\r;35000:hinv\r'` reaches the command
   monitor in ~3 s on the PC.
 - Tests: `make -C components/sgi/test test` (prom_test; chips_test: the
@@ -74,11 +88,11 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 | Path | What |
 |---|---|
-| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS, the screen a terminal on serial port 1 (esp32emu's `term`, the keyboard typing into it), the console's `T` (type) and `Y` (port 1's output), the SCSI drives (the disks page, `sgi_storage.c`), status |
-| `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5) |
-| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
+| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, the SCSI drives (the disks page, `sgi_storage.c`), status |
+| `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5), the graphics (`gfx`: 0 none, 1 LG1) |
+| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
 | `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
-| `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot), `sgi_expect.py` (sgi_host as a terminal) |
+| `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot; `--stage gfx` the graphics subsystems on an installed disk), `sgi_expect.py` (sgi_host as a terminal), `efs.py` (files on an IRIX disk's or CD's EFS: ls, cat, find) |
 | `docs/` | The plan, the hardware reference, `irix-install.md` |
 
 ## Lessons
