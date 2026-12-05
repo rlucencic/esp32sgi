@@ -18,10 +18,24 @@ static uint16_t be16(const uint8_t *p)
     return (uint16_t)(p[0] << 8 | p[1]);
 }
 
+/* The buffers, on the heap: the insert that looks for /unix runs on the
+ * console's or the web server's task, whose stacks (4 and 6 KB) these
+ * overflowed on the Tab5 with the SD card's FAT code under them
+ * (2026-12-05: "Stack protection fault" in the console, a hung web server)
+ */
+typedef struct {
+    uint8_t di[128];                    /* open_inode's */
+    uint8_t iblk[BB];
+    uint8_t dblk[BB];                   /* dir_lookup's */
+    uint8_t vh[BB], sb[BB];             /* irix_kernel_find's */
+    uint8_t hdr[20 + 56], h[96], e[32 * 16], sec[40];
+} work_t;
+
 typedef struct {
     const irix_disk_t *d;
     uint64_t base;                      /* the partition's first byte */
     uint32_t firstcg, cgfsize, cgisize;
+    work_t *w;
 } efs_t;
 
 typedef struct {
@@ -51,8 +65,8 @@ static void extent_of(const uint8_t *p, extent_t *e)
 static bool open_inode(const efs_t *fs, uint32_t n, file_t *f)
 {
     uint32_t per = fs->cgisize * 4, cg = n / per, w = n % per;
-    uint8_t di[128];
-    if (!rd(fs, fs->firstcg + cg * fs->cgfsize + w / 4, (w % 4) * 128, di, sizeof(di))) {
+    uint8_t *di = fs->w->di;
+    if (!rd(fs, fs->firstcg + cg * fs->cgfsize + w / 4, (w % 4) * 128, di, 128)) {
         return false;
     }
     f->size = be32(di + 8);
@@ -76,7 +90,7 @@ static bool open_inode(const efs_t *fs, uint32_t n, file_t *f)
     int got = 0, indirect = (int)direct[0].off;
     for (int i = 0; i < indirect && i < 12 && got < count; i++) {
         for (uint32_t b = 0; b < direct[i].len && got < count; b++) {
-            uint8_t blk[BB];
+            uint8_t *blk = fs->w->iblk;
             if (!rd(fs, direct[i].bn + b, 0, blk, BB)) {
                 free(f->ext);
                 return false;
@@ -118,7 +132,7 @@ static uint32_t dir_lookup(const efs_t *fs, uint32_t dir, const char *name)
         return 0;
     }
     for (uint32_t at = 0; at + BB <= f.size && !found; at += BB) {
-        uint8_t blk[BB];
+        uint8_t *blk = fs->w->dblk;
         if (!read_file(fs, &f, at, blk, BB) || be16(blk) != 0xBEEF) {
             continue;
         }
@@ -134,10 +148,9 @@ static uint32_t dir_lookup(const efs_t *fs, uint32_t dir, const char *name)
     return found;
 }
 
-bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
+static bool find(const irix_disk_t *d, irix_kernel_t *k, work_t *w)
 {
-    memset(k, 0, sizeof(*k));
-    uint8_t vh[BB];
+    uint8_t *vh = w->vh;
     if (!d->read(d->ctx, 0, vh, BB) || be32(vh) != 0x0BE5A941u) {
         return false;
     }
@@ -145,8 +158,8 @@ bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
     if (root > 15 || be32(vh + 312 + 12 * root + 8) != 7) {     /* (the root partition: EFS) */
         return false;
     }
-    efs_t fs = { .d = d, .base = (uint64_t)be32(vh + 312 + 12 * root + 4) * BB };
-    uint8_t sb[BB];
+    efs_t fs = { .d = d, .base = (uint64_t)be32(vh + 312 + 12 * root + 4) * BB, .w = w };
+    uint8_t *sb = w->sb;
     if (!rd(&fs, 1, 0, sb, BB) || (be32(sb + 28) != 0x072959u && be32(sb + 28) != 0x07295Au)) {
         return false;
     }
@@ -163,15 +176,15 @@ bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
     }
     bool ok = false;
     uint8_t *ss = NULL;
-    uint8_t hdr[20 + 56], h[96];
+    uint8_t *hdr = w->hdr, *h = w->h;
     /* the file header (0x0160: big-endian MIPS ECOFF), the a.out header (its
        entry at +16), the symbolic header */
-    if (!read_file(&fs, &f, 0, hdr, sizeof(hdr)) || be16(hdr) != 0x0160 || be16(hdr + 16) < 56) {
+    if (!read_file(&fs, &f, 0, hdr, sizeof(w->hdr)) || be16(hdr) != 0x0160 || be16(hdr + 16) < 56) {
         goto out;
     }
     uint32_t nscns = be16(hdr + 2), symptr = be32(hdr + 8), opthdr = be16(hdr + 16);
     k->start = be32(hdr + 20 + 16);
-    if (!read_file(&fs, &f, symptr, h, sizeof(h)) || be16(h) != 0x7009) {
+    if (!read_file(&fs, &f, symptr, h, sizeof(w->h)) || be16(h) != 0x7009) {
         goto out;
     }
     uint32_t iss_max = be32(h + 4 + 4 * 15), ss_off = be32(h + 4 + 4 * 16);
@@ -182,7 +195,7 @@ bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
     }
     ss[iss_max] = 0;
     for (uint32_t i = 0; i < ext_max; i += 32) {        /* EXTRs: flags, ifd, then the SYMR: iss, value, bits */
-        uint8_t e[32 * 16];
+        uint8_t *e = w->e;
         uint32_t n = ext_max - i < 32 ? ext_max - i : 32;
         if (!read_file(&fs, &f, ext_off + i * 16, e, n * 16)) {
             goto out;
@@ -204,8 +217,8 @@ bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
     }
     /* the first instructions at the entry, from the section that holds them */
     for (uint32_t i = 0; i < nscns && i < 32; i++) {
-        uint8_t s[40];
-        if (!read_file(&fs, &f, 20 + opthdr + 40 * i, s, sizeof(s))) {
+        uint8_t *s = w->sec;
+        if (!read_file(&fs, &f, 20 + opthdr + 40 * i, s, sizeof(w->sec))) {
             goto out;
         }
         uint32_t vaddr = be32(s + 12), size = be32(s + 16), ptr = be32(s + 20);
@@ -218,6 +231,19 @@ bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
 out:
     free(ss);
     free(f.ext);
+    k->ok = ok;
+    return ok;
+}
+
+bool irix_kernel_find(const irix_disk_t *d, irix_kernel_t *k)
+{
+    memset(k, 0, sizeof(*k));
+    work_t *w = malloc(sizeof(*w));
+    if (!w) {
+        return false;
+    }
+    bool ok = find(d, k, w);
+    free(w);
     k->ok = ok;
     return ok;
 }
