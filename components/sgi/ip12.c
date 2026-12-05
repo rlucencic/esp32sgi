@@ -1,0 +1,920 @@
+/*
+ * The IRIS Indigo R3000's board (ip12.h): the CPU's bus, the PIC, INT2 and
+ * the 8254, HPC1.5 and its PBUS devices, time and interrupts, resets. From
+ * docs/hardware.md's IP12 part; what no source says is decided here, each
+ * decision marked "(ours)".
+ *
+ * Registers narrower than an access: a byte register answers at every byte
+ * address its device decodes (a wider read gives it in every lane, a write
+ * takes the value's low byte); a word register gives an access the lanes it
+ * covers (esp32sun's rule, as no IP12 source says otherwise).
+ *
+ * Wait states (ours: no IP12 bus timing is documented): a word from memory
+ * through the bus (an uncached read or a cache refill's word) 2 clocks, the
+ * PROM 12 (a 16-bit EPROM on the PBUS: two cycles a word), the PIC 4, the
+ * HPC1.5 and its PBUS devices 8; writes go through the R3000's write buffer
+ * and cost nothing.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "ip12.h"
+
+#define WAIT_RAM        2
+#define WAIT_PROM       12
+#define WAIT_PIC        4
+#define WAIT_HPC        8
+
+/* The PIC's mode register (read only): the R3000A's reset modes, its bits
+ * active low as the PROM reads them (refill words = 4 << (~MODE & 3) for
+ * data, bits 3:2 for instructions; bit 4 instruction streaming, bit 6
+ * partial stores). An Indigo's values aren't documented (ours): 16-word
+ * instruction and 4-word data refills, streaming and partial stores on; the
+ * CPU model's refill blocks follow.
+ */
+#define PIC_MODE        0x57u
+#define IBLOCK          16
+#define DBLOCK          4
+
+/* SYSID: revision C (bits 8:6, ours: not documented for the Indigo); bit 0
+ * clear: an FPU is fitted. The PROM's hinv prints "with FPU" only while bit
+ * 0 is 0 (MAME's reading; NetBSD names the bit "FPU exists")
+ */
+#define PIC_SYSID       (2u << 6)
+
+/* The board revision register: bit 15 an Indigo, 14:12 revision 0 (HP1:
+ * NetBSD machdep.c; MAME's value too)
+ */
+#define BOARD_REV       0x00008000u
+
+/* The 93CS56's self-timed write: 5 ms, the data sheet's typical */
+#define EEPROM_WRITE_US 5000
+
+/* The WD33C93A's CLK: 20 MHz (NetBSD, all HPCs; MAME says 10: docs/hardware.md) */
+#define SCSI_HZ         20000000u
+
+/* The clock's year counter: IRIX on the IP12 counts from 1940 (NetBSD's
+ * clockvar.h)
+ */
+#define RTC_YEAR_BASE   1940
+
+/* Absent devices, their first access logged */
+enum {
+    DEV_LOCAL, DEV_VME, DEV_GFX, DEV_GIO, DEV_GIO_HPC, DEV_PIC, DEV_HPC, DEV_SEEQ, DEV_SCSI, DEV_DSP,
+    DEV_SCC2, DEV_MDAC, DEV_PBUS, DEV_INT2, DEV_SRAM, DEV_PROM_HIGH, DEV_HIGH, DEV_DMA, DEV_WATCHDOG,
+};
+
+static const char *const s_dev_names[] = {
+    "local memory no bank covers", "VME space",
+    "graphics (GR2 at 0x1F000000, LG1 at 0x1F3F0000: no board, reads all ones, writes go nowhere)",
+    "the GIO expansion slots", "a GIO card's HPC (0x1F900000-0x1FB7FFFF)", "a PIC address with no register",
+    "an HPC1.5 address with no register", "the Seeq 8003 Ethernet chip", "the WD33C93A SCSI chip",
+    "the DSP56001 (its interface's registers and its SRAM are kept; it doesn't run)",
+    "the third SCC (the 4D/3x's: absent on an Indigo, its PBUS cycles go nowhere)", "the headphone gain MDACs",
+    "a PBUS address with nothing known there", "an INT2 address with no register", "the DSP's SRAM",
+    "the boot PROM's space past 256 KB", "physical space above 0x20000000",
+    "HPC1.5's DMA (its registers are kept, no data moves)", "the PIC's watchdog (its period isn't known)",
+};
+
+static void logf_(ip12_t *m, const char *fmt, unsigned a, unsigned b)
+{
+    if (m->cfg.log) {
+        char text[200];
+        snprintf(text, sizeof(text), fmt, a, b);
+        m->cfg.log(m->cfg.ctx, text);
+    }
+}
+
+static void note(ip12_t *m, int dev, uint32_t pa, bool write)
+{
+    if (!(m->logged & (1u << dev))) {
+        m->logged |= 1u << dev;
+        if (m->cfg.log) {
+            char text[240];
+            snprintf(text, sizeof(text), "%s: not emulated (%s %08X, PC %08X)", s_dev_names[dev],
+                     write ? "write" : "read", (unsigned)pa, (unsigned)m->cpu.pc);
+            m->cfg.log(m->cfg.ctx, text);
+        }
+    }
+}
+
+static inline uint32_t mask_of(int size)
+{
+    return size >= 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1;
+}
+
+static inline uint32_t lanes_get(uint32_t word, uint32_t a, int size)
+{
+    int sh = 8 * (4 - (int)(a & 3) - size);
+    return (word >> (sh > 0 ? sh : 0)) & mask_of(size);
+}
+
+static inline uint32_t lanes_put(uint32_t word, uint32_t a, int size, uint32_t v)
+{
+    int sh = 8 * (4 - (int)(a & 3) - size);
+    sh = sh > 0 ? sh : 0;
+    return (word & ~(mask_of(size) << sh)) | (v & mask_of(size)) << sh;
+}
+
+static inline uint32_t byte_lanes(uint8_t b, int size)
+{
+    return b * (0x01010101u & mask_of(size));
+}
+
+static inline uint32_t be_get(const uint8_t *p, int size)
+{
+    switch (size) {
+    case 1: return p[0];
+    case 2: return (uint32_t)p[0] << 8 | p[1];
+    case 3: return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    default: return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    }
+}
+
+static inline void be_put(uint8_t *p, int size, uint32_t v)
+{
+    switch (size) {
+    case 1: p[0] = (uint8_t)v; break;
+    case 2: p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; break;
+    case 3: p[0] = (uint8_t)(v >> 16); p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)v; break;
+    default: p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; break;
+    }
+}
+
+/* ---- Interrupts: Int0 the FPU's (the CPU's own), Int1 INT2's local 0,
+ * Int2 local 1, Int3 the 8254's timer 0, Int4 timer 1, Int5 the PIC's bus
+ * error (docs/hardware.md) ---- */
+
+static void update_irq(ip12_t *m)
+{
+    uint8_t map = 0;                                    /* (VME's requests: none on an Indigo) */
+    uint8_t l0 = (uint8_t)(m->local0 | ((map & m->map_mask0) ? 0x80 : 0));
+    uint8_t l1 = (uint8_t)(m->local1 | ((map & m->map_mask1) ? 0x08 : 0));
+    uint8_t lines = (uint8_t)(((l0 & m->local0_mask) ? 0x02 : 0) | ((l1 & m->local1_mask) ? 0x04 : 0) |
+                              (m->timer[0] ? 0x08 : 0) | (m->timer[1] ? 0x10 : 0) | (m->bus_error ? 0x20 : 0));
+    mips_set_irq(&m->cpu, lines);
+}
+
+/* ---- Time and events: the SCCs' characters, the timers' edges ---- */
+
+static void plan_events(ip12_t *m)
+{
+    uint64_t t = wd33c93_next_event(&m->scsi);
+    for (int i = 0; i < 2; i++) {
+        uint64_t s = z8530_next_event(&m->scc[i]);
+        t = s < t ? s : t;
+        if (!m->timer[i]) {                             /* (a latched timer: its edges change nothing) */
+            uint64_t r = pit8254_next_rise(&m->pit, i, m->cpu.clk);
+            t = r < t ? r : t;
+        }
+    }
+    m->next_event = t;
+}
+
+/* The timers' OUT rose since we last looked: their latches set */
+static bool timers(ip12_t *m)
+{
+    bool changed = false;
+    for (int i = 0; i < 2; i++) {
+        uint64_t r = pit8254_rises(&m->pit, i, m->cpu.clk);
+        if (r != m->timer_seen[i]) {
+            m->timer_seen[i] = r;
+            if (!m->timer[i]) {
+                m->timer[i] = true;
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+static void events(ip12_t *m)
+{
+    if (wd33c93_next_event(&m->scsi) <= m->cpu.clk) {
+        wd33c93_sync(&m->scsi, m->cpu.clk);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (z8530_next_event(&m->scc[i]) <= m->cpu.clk) {
+            z8530_sync(&m->scc[i], m->cpu.clk);
+        }
+    }
+    if (timers(m)) {
+        update_irq(m);
+    }
+    plan_events(m);
+}
+
+/* A device's next event may be sooner: the CPU's slice ends there */
+static void soon(ip12_t *m)
+{
+    plan_events(m);
+    if (m->next_event < m->cpu.until) {
+        m->cpu.until = m->next_event;
+    }
+}
+
+/* ---- I/O tracing ---- */
+
+static void io_trace(ip12_t *m, bool write, uint32_t pa, int size, uint32_t v)
+{
+    if (m->io_trace_hi && pa >= m->io_trace_lo && pa <= m->io_trace_hi && m->cfg.log) {
+        char text[96];
+        snprintf(text, sizeof(text), "io %c %08X/%d %0*X (PC %08X)", write ? 'W' : 'R', (unsigned)pa, size,
+                 size * 2, (unsigned)v, (unsigned)m->cpu.pc);
+        m->cfg.log(m->cfg.ctx, text);
+    }
+}
+
+/* A write nothing answers: the PIC's bus error interrupt (the R3000 can't
+ * take a bus error on a store: its write buffer)
+ */
+static void write_error(ip12_t *m, int dev, uint32_t pa)
+{
+    note(m, dev, pa, true);
+    if (!m->bus_error) {
+        m->bus_error = true;
+        m->bus_error_addr = pa;
+        update_irq(m);
+    }
+}
+
+/* ---- Memory: the PIC's banks ---- */
+
+/* Each bank's configuration half: 5:0 its base in 4 MB units (0x3F: none),
+ * 11:8 its size, (n + 1) x 4 MB. A bank holds what its SIMMs hold; a window
+ * larger than that shows them again (the SIMMs ignore the address lines they
+ * don't have: what the PROM's sizing finds), a window with no SIMMs reads
+ * the bus's last word (ours: the PROM writes zeros before it reads an empty
+ * bank, as if the bus held it). Lower banks win where windows overlap (ours)
+ */
+static void map_memory(ip12_t *m)
+{
+    memset(m->unit, 0, sizeof(m->unit));
+    memset(m->unit_kind, IP12_UNIT_NONE, sizeof(m->unit_kind));
+    for (int b = IP12_BANKS - 1; b >= 0; b--) {
+        uint32_t cfg = (b & 1) ? m->memcfg[b >> 1] & 0xFFFF : m->memcfg[b >> 1] >> 16;
+        uint32_t base = cfg & 0x3F, units = ((cfg >> 8) & 15) + 1;
+        if (base == 0x3F) {
+            continue;
+        }
+        for (uint32_t i = 0; i < units && base + i < 64; i++) {
+            uint32_t u = base + i;
+            if (m->cfg.bank_mb[b] && m->cfg.bank_ram[b]) {
+                uint32_t size = (uint32_t)m->cfg.bank_mb[b] << 20;
+                m->unit[u] = m->cfg.bank_ram[b] + ((i << 22) & (size - 1));
+                m->unit_kind[u] = IP12_UNIT_RAM;
+            } else {
+                m->unit[u] = NULL;
+                m->unit_kind[u] = IP12_UNIT_EMPTY;
+            }
+        }
+    }
+}
+
+/* ---- The PIC (0x1FA00000) ---- */
+
+static uint32_t *pic_reg(ip12_t *m, uint32_t off, bool write)
+{
+    switch (off & ~3u) {
+    case 0x00000: return &m->cpuctrl;
+    case 0x10000: return &m->memcfg[0];
+    case 0x10004: return &m->memcfg[1];
+    case 0x10100: return &m->refresh;
+    case 0x10200: return &m->parity;
+    case 0x10204: return &m->cpu_paraddr;
+    case 0x10208: return &m->dma_paraddr;
+    case 0x20000: return &m->gio_slot[0];
+    case 0x20004: return &m->gio_slot[1];
+    case 0x20008: return &m->gio_burst;
+    case 0x2000C: return &m->gio_delay;
+    case 0x80000: case 0x80004: case 0x80008: case 0x8000C:
+        return &m->tw[(off >> 2) & 3];
+    case 0xA0000: case 0xA0004: case 0xA0008: case 0xA000C: case 0xA0010: case 0xA0014:
+        return &m->gdma[((off & 0x1F) >> 2)];
+    default:
+        (void)write;
+        return NULL;
+    }
+}
+
+static int pic_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    uint32_t off = pa & 0xFFFFF, w;
+    m->cpu.clk += WAIT_PIC;
+    switch (off & ~3u) {
+    case 0x00004: w = PIC_MODE; break;
+    case 0x00008: w = m->sysid; break;
+    case 0x10100: case 0x10210: case 0x70000: case 0xA0100:
+        w = 0;                                          /* (write-only registers: ours, 0) */
+        break;
+    default: {
+        uint32_t *r = pic_reg(m, off, false);
+        if (!r) {
+            note(m, DEV_PIC, pa, false);
+            return 1;
+        }
+        w = *r;
+        break;
+    }
+    }
+    *v = lanes_get(w, pa, size);
+    return 0;
+}
+
+static void pic_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
+{
+    uint32_t off = pa & 0xFFFFF;
+    switch (off & ~3u) {
+    case 0x00004: case 0x00008:
+        return;                                         /* (read only) */
+    case 0x10210:                                       /* clear the parity errors (and the bus error: ours) */
+        m->parity = 0;
+        m->bus_error = false;
+        update_irq(m);
+        return;
+    case 0x70000:
+        return;                                         /* (the three-way trigger: no GR2) */
+    case 0xA0100:
+        note(m, DEV_DMA, pa, true);                     /* (graphics DMA start: no graphics) */
+        return;
+    default:
+        break;
+    }
+    uint32_t *r = pic_reg(m, off, true);
+    if (!r) {
+        write_error(m, DEV_PIC, pa);
+        return;
+    }
+    uint32_t before = *r;
+    *r = size == 4 ? v : lanes_put(*r, pa, size, v);
+    if (r == &m->memcfg[0] || r == &m->memcfg[1]) {
+        map_memory(m);
+    } else if (r == &m->parity) {
+        m->parity = 0;                                  /* NetBSD's bus reset writes it: errors cleared (ours) */
+        m->bus_error = false;
+        update_irq(m);
+    } else if (r == &m->cpuctrl) {
+        if ((m->cpuctrl & 0x0200) && !(before & 0x0200)) {
+            m->reset_pending = true;                    /* VME SYSRESET: the CPU and the board reset */
+            mips_end_run(&m->cpu);
+        }
+        if ((m->cpuctrl & 0x4000) && !(before & 0x4000)) {
+            note(m, DEV_WATCHDOG, pa, true);
+        }
+    }
+}
+
+/* ---- INT2 (0x1FB801C0): byte registers by A5:2 ---- */
+
+static uint8_t int2_read(ip12_t *m, int reg, uint32_t pa, bool *absent)
+{
+    switch (reg) {
+    case 0: return m->local0;
+    case 1: return m->local0_mask;
+    case 2: return m->local1;
+    case 3: return m->local1_mask;
+    case 4: return 0;                                   /* map status: no VME */
+    case 5: return m->map_mask0;
+    case 6: return m->map_mask1;
+    case 7: return m->int2_config;
+    case 8: return 0;                                   /* (timer clear: write only; ours, 0) */
+    case 9: return 0;                                   /* error status: no errors (ours) */
+    case 12: case 13: case 14: case 15: {
+        uint8_t v = pit8254_read(&m->pit, reg - 12, m->cpu.clk);
+        return v;
+    }
+    default:
+        note(m, DEV_INT2, pa, false);
+        *absent = true;
+        return 0;
+    }
+}
+
+static void int2_write(ip12_t *m, int reg, uint32_t pa, uint8_t v)
+{
+    switch (reg) {
+    case 1: m->local0_mask = v; break;
+    case 3: m->local1_mask = v; break;
+    case 5: m->map_mask0 = v; break;
+    case 6: m->map_mask1 = v; break;
+    case 7: m->int2_config = v; break;                  /* (SCC clock and line selects, LEDs: kept) */
+    case 8:                                             /* timer clear: bit 0 timer 0, bit 1 timer 1 */
+        for (int i = 0; i < 2; i++) {
+            if (v & (1u << i)) {
+                m->timer[i] = false;
+                m->timer_seen[i] = pit8254_rises(&m->pit, i, m->cpu.clk);
+            }
+        }
+        soon(m);
+        break;
+    case 12: case 13: case 14: case 15:
+        pit8254_write(&m->pit, reg - 12, v, m->cpu.clk);
+        timers(m);
+        soon(m);
+        break;
+    case 0: case 2: case 4: case 9:
+        break;                                          /* (read only) */
+    default:
+        write_error(m, DEV_INT2, pa);
+        return;
+    }
+    update_irq(m);
+}
+
+/* ---- The SCCs (0x1FB80D00, 0x1FB80D10): +3 channel B's control, +7 its
+ * data, +0xB A's control, +0xF A's data ---- */
+
+static void scc_irq(ip12_t *m)
+{
+    bool on = m->scc[0].irq || m->scc[1].irq;
+    m->local0 = (uint8_t)((m->local0 & ~0x20) | (on ? 0x20 : 0));   /* local 0 bit 5: both DUARTs */
+    update_irq(m);
+}
+
+static void scc0_irq(void *ctx, bool on)
+{
+    (void)on;
+    scc_irq(ctx);
+}
+
+/* The WD33C93A's INTRQ: local 0 bit 2 */
+static void scsi_irq(void *ctx, bool on)
+{
+    ip12_t *m = ctx;
+    m->local0 = (uint8_t)((m->local0 & ~0x04) | (on ? 0x04 : 0));
+    update_irq(m);
+}
+
+static void scc0_tx(void *ctx, int channel, uint8_t byte)
+{
+    ip12_t *m = ctx;
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_A ? IP12_KEYBOARD : IP12_MOUSE, byte);
+    }
+}
+
+static void scc1_tx(void *ctx, int channel, uint8_t byte)
+{
+    ip12_t *m = ctx;
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, channel == Z8530_B ? IP12_PORT1 : IP12_PORT2, byte);
+    }
+}
+
+static void line_of(int line, int *scc, int *ch)
+{
+    *scc = line == IP12_PORT1 || line == IP12_PORT2 ? 1 : 0;
+    *ch = line == IP12_PORT1 || line == IP12_MOUSE ? Z8530_B : Z8530_A;
+}
+
+bool ip12_serial_input(ip12_t *m, int line, uint8_t byte)
+{
+    int scc, ch;
+    line_of(line, &scc, &ch);
+    bool ok = z8530_receive(&m->scc[scc], ch, byte, m->cpu.clk);
+    plan_events(m);
+    return ok;
+}
+
+void ip12_serial_break(ip12_t *m, int line, bool on)
+{
+    int scc, ch;
+    line_of(line, &scc, &ch);
+    z8530_set_lines(&m->scc[scc], ch, true, true, on, m->cpu.clk);
+    plan_events(m);
+}
+
+/* ---- HPC1.5 (0x1FB80000) and its PBUS ---- */
+
+/* The aux register's EEPROM lines: 0 PRE (and the console LED), 1 CS, 2
+ * SK, 3 DI; 4 DO read back. W is tied high (ours: the PROM writes the NVRAM)
+ */
+static void aux_write(ip12_t *m, uint8_t v)
+{
+    m->aux = v & 0x0F;
+    eeprom93cs56_pins(&m->eeprom, v & 2, v & 4, v & 8, v & 1, true, m->cpu.clk);
+}
+
+static uint8_t aux_read(ip12_t *m)
+{
+    return (uint8_t)(m->aux | (eeprom93cs56_q(&m->eeprom, m->cpu.clk) ? 0x10 : 0));
+}
+
+static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    uint32_t off = pa & 0x7FFFF;
+    m->cpu.clk += WAIT_HPC;
+    if (off < 0x100) {                                  /* the DMA channels' registers */
+        if (off >= 0xC0 && off < 0xC4) {
+            *v = lanes_get(0x40u | (m->hpc_endian & 0x3F), pa, size);   /* 7:6 revision 1: HPC1.5 */
+            return 0;
+        }
+        *v = lanes_get(m->hpc_regs[off >> 2], pa, size);
+        return 0;
+    }
+    if (off < 0x120) {
+        note(m, DEV_SEEQ, pa, false);
+        return 1;
+    }
+    if (off >= 0x120 && off < 0x128) {                  /* the WD33C93A: A0 = address bit 2 */
+        uint8_t b = wd33c93_read(&m->scsi, (off >> 2) & 1, m->cpu.clk);
+        soon(m);
+        *v = byte_lanes(b, size);
+        return 0;
+    }
+    if (off < 0x180) {
+        note(m, DEV_HPC, pa, false);
+        return 1;
+    }
+    if (off < 0x1BC) {                                  /* the DSP interface's registers: kept */
+        *v = lanes_get(m->hpc_dsp[(off - 0x180) >> 2], pa, size);
+        return 0;
+    }
+    if (off >= 0x1BC && off < 0x1C0) {
+        *v = byte_lanes(aux_read(m), size);
+        return 0;
+    }
+    if (off >= 0x1C0 && off < 0x200) {
+        bool absent = false;
+        uint8_t b = int2_read(m, (int)((off >> 2) & 15), pa, &absent);
+        *v = byte_lanes(b, size);
+        return absent;
+    }
+    if (off >= 0xD00 && off < 0xD20) {
+        z8530_t *s = &m->scc[(off >> 4) & 1];
+        uint8_t b = z8530_read(s, (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, m->cpu.clk);
+        soon(m);
+        *v = byte_lanes(b, size);
+        return 0;
+    }
+    if (off >= 0xD20 && off < 0xD30) {                  /* (no chip: the PBUS's fixed cycle, all ones: ours) */
+        note(m, DEV_SCC2, pa, false);
+        *v = mask_of(size);
+        return 0;
+    }
+    if (off >= 0xD30 && off < 0xD40) {                  /* the MDACs: their latches (ours: readable) */
+        *v = byte_lanes(m->mdac[(off >> 2) & 3], size);
+        return 0;
+    }
+    if (off >= 0xE00 && off < 0xE80) {
+        *v = byte_lanes(dp8573_read(&m->rtc, (int)((off >> 2) & 31), m->cpu.clk), size);
+        return 0;
+    }
+    if (off >= 0x50000 && off < 0x50004) {              /* 0x1FBD0000: the board revision */
+        *v = lanes_get(BOARD_REV, pa, size);
+        return 0;
+    }
+    if (off >= 0x60000) {                               /* 0x1FBE0000: the DSP's SRAM, 24 bits a word */
+        *v = lanes_get(m->sram[(off >> 2) & (IP12_SRAM_WORDS - 1)], pa, size);  /* (bits 31:24 read 0: ours) */
+        return 0;
+    }
+    note(m, off < 0x1000 ? DEV_HPC : DEV_PBUS, pa, false);
+    return 1;
+}
+
+static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
+{
+    uint32_t off = pa & 0x7FFFF;
+    if (off < 0x100) {
+        if (off >= 0xC0 && off < 0xC4) {
+            m->hpc_endian = v;
+            return;
+        }
+        uint32_t *r = &m->hpc_regs[off >> 2];
+        *r = size == 4 ? v : lanes_put(*r, pa, size, v);
+        /* a DMA channel started: Ethernet TX (0x34 bit 22), RX (0x38 bit 14),
+           SCSI (0x94 bit 7), parallel (0xB4): nothing moves yet */
+        if (((off & ~3u) == 0x34 && (*r & 0x400000)) || ((off & ~3u) == 0x38 && (*r & 0x4000)) ||
+            ((off & ~3u) == 0x94 && (*r & 0x80)) || ((off & ~3u) == 0xB4 && (*r & 0x80))) {
+            note(m, DEV_DMA, pa, true);
+        }
+        return;
+    }
+    if (off < 0x120) {
+        write_error(m, DEV_SEEQ, pa);
+        return;
+    }
+    if (off >= 0x120 && off < 0x128) {
+        wd33c93_write(&m->scsi, (off >> 2) & 1, (uint8_t)v, m->cpu.clk);
+        soon(m);
+        return;
+    }
+    if (off < 0x180) {
+        write_error(m, DEV_HPC, pa);
+        return;
+    }
+    if (off < 0x1BC) {
+        uint32_t *r = &m->hpc_dsp[(off - 0x180) >> 2];
+        *r = size == 4 ? v : lanes_put(*r, pa, size, v);
+        note(m, DEV_DSP, pa, true);                     /* (no DSP56001 runs behind them) */
+        return;
+    }
+    if (off >= 0x1BC && off < 0x1C0) {
+        aux_write(m, (uint8_t)v);
+        return;
+    }
+    if (off >= 0x1C0 && off < 0x200) {
+        int2_write(m, (int)((off >> 2) & 15), pa, (uint8_t)v);
+        return;
+    }
+    if (off >= 0xD00 && off < 0xD20) {
+        z8530_write(&m->scc[(off >> 4) & 1], (off & 8) ? Z8530_A : Z8530_B, (off & 4) != 0, (uint8_t)v, m->cpu.clk);
+        soon(m);
+        return;
+    }
+    if (off >= 0xD20 && off < 0xD30) {
+        note(m, DEV_SCC2, pa, true);                    /* (no chip: the write goes nowhere) */
+        return;
+    }
+    if (off >= 0xD30 && off < 0xD40) {
+        m->mdac[(off >> 2) & 3] = (uint8_t)v;
+        return;
+    }
+    if (off >= 0xE00 && off < 0xE80) {
+        dp8573_write(&m->rtc, (int)((off >> 2) & 31), (uint8_t)v, m->cpu.clk);
+        return;
+    }
+    if (off >= 0x50000 && off < 0x50004) {
+        return;                                         /* (the board revision: read only) */
+    }
+    if (off >= 0x60000) {
+        uint32_t *r = &m->sram[(off >> 2) & (IP12_SRAM_WORDS - 1)];
+        *r = (size == 4 ? v : lanes_put(*r, pa, size, v)) & 0x00FFFFFFu;
+        return;
+    }
+    write_error(m, off < 0x1000 ? DEV_HPC : DEV_PBUS, pa);
+}
+
+/* ---- Physical space ---- */
+
+static int io_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    int e;
+    if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+        e = pic_read(m, pa, size, v);
+    } else if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
+        e = hpc_read(m, pa, size, v);
+    } else if (pa >= 0x1FC00000u && pa < 0x20000000u) {
+        note(m, DEV_PROM_HIGH, pa, false);
+        e = 1;
+    } else if (pa < 0x10000000u) {
+        note(m, DEV_LOCAL, pa, false);
+        e = 1;
+    } else if (pa < 0x1F000000u || pa >= 0x20000000u) {
+        note(m, pa < 0x20000000u ? DEV_VME : DEV_HIGH, pa, false);
+        e = 1;
+    } else if (pa < 0x1F400000u) {
+        /* no graphics board: the PROM probes LG1's heads unguarded (its
+           exception handler panics), so an empty graphics slot can't time
+           out; it reads all ones here (ours) */
+        note(m, DEV_GFX, pa, false);
+        *v = mask_of(size);
+        e = 0;
+    } else if (pa < 0x1F800000u) {
+        note(m, DEV_GIO, pa, false);
+        e = 1;
+    } else {
+        note(m, DEV_GIO_HPC, pa, false);
+        e = 1;
+    }
+    if (!e) {
+        io_trace(m, false, pa, size, *v);
+    } else if (m->io_trace_hi && pa >= m->io_trace_lo && pa <= m->io_trace_hi && m->cfg.log) {
+        logf_(m, "io R %08X bus error (PC %08X)", (unsigned)pa, (unsigned)m->cpu.pc);
+    }
+    return e;
+}
+
+static void io_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
+{
+    io_trace(m, true, pa, size, v);
+    if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+        pic_write(m, pa, size, v);
+    } else if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
+        hpc_write(m, pa, size, v);
+    } else if (pa >= 0x1FC00000u && pa < 0x1FC40000u) {
+        /* (the EPROM: writes go nowhere) */
+    } else if (pa >= 0x1FC00000u && pa < 0x20000000u) {
+        write_error(m, DEV_PROM_HIGH, pa);
+    } else if (pa < 0x10000000u) {
+        write_error(m, DEV_LOCAL, pa);
+    } else if (pa < 0x1F000000u || pa >= 0x20000000u) {
+        write_error(m, pa < 0x20000000u ? DEV_VME : DEV_HIGH, pa);
+    } else if (pa < 0x1F400000u) {
+        note(m, DEV_GFX, pa, true);                     /* (no graphics board: the write goes nowhere) */
+    } else if (pa < 0x1F800000u) {
+        write_error(m, DEV_GIO, pa);
+    } else {
+        write_error(m, DEV_GIO_HPC, pa);
+    }
+}
+
+/* ---- The CPU's bus ---- */
+
+static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
+{
+    ip12_t *m = ctx;
+    if (pa < 0x10000000u) {
+        const uint8_t *p = m->unit[pa >> 22];
+        if (p) {
+            m->cpu.clk += WAIT_RAM;
+            *v = be_get(p + (pa & 0x3FFFFF), size);
+            return 0;
+        }
+        if (m->unit_kind[pa >> 22] == IP12_UNIT_EMPTY) {
+            m->cpu.clk += WAIT_RAM;
+            *v = lanes_get(m->floating, pa, size);
+            return 0;
+        }
+    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+        m->cpu.clk += WAIT_PROM;
+        *v = be_get(m->cfg.prom + (pa - 0x1FC00000u), size);
+        return 0;
+    }
+    return io_read(m, pa, size, v);
+}
+
+static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
+{
+    ip12_t *m = ctx;
+    if (pa < 0x10000000u) {
+        const uint8_t *p = m->unit[pa >> 22];
+        if (p) {
+            m->cpu.clk += WAIT_RAM;
+            *insn = be_get(p + (pa & 0x3FFFFF), 4);
+            return 0;
+        }
+    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+        m->cpu.clk += WAIT_PROM;
+        *insn = be_get(m->cfg.prom + (pa - 0x1FC00000u), 4);
+        return 0;
+    }
+    return bus_read(ctx, pa, 4, insn);
+}
+
+static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
+{
+    ip12_t *m = ctx;
+    if (pa < 0x10000000u) {
+        uint8_t *p = m->unit[pa >> 22];
+        if (p) {
+            be_put(p + (pa & 0x3FFFFF), size, v);
+            m->floating = lanes_put(m->floating, pa, size, v);
+            return;
+        }
+        if (m->unit_kind[pa >> 22] == IP12_UNIT_EMPTY) {
+            m->floating = lanes_put(m->floating, pa, size, v);
+            return;
+        }
+    }
+    io_write(m, pa, size, v);
+}
+
+/* ---- The machine ---- */
+
+static const mips_model_t s_cpu = {
+    .prid = 0x0230,                                     /* the R3000A ("Revision 3.0") */
+    .icache_kb = 32, .dcache_kb = 32,
+    .iblock = IBLOCK, .dblock = DBLOCK,
+    .fpu = true, .fcr0 = 0x0340,                        /* the R3010A ("Revision 4.0") */
+    .fpu_irq = 0,
+};
+
+uint32_t ip12_cache_bytes(void)
+{
+    return mips_cache_bytes(&s_cpu);
+}
+
+void ip12_nvram_new(uint16_t nvram[IP12_NVRAM_WORDS])
+{
+    memset(nvram, 0xFF, IP12_NVRAM_WORDS * sizeof(uint16_t));
+}
+
+bool ip12_memory_banks(unsigned mb, uint8_t bank_mb[IP12_BANKS])
+{
+    memset(bank_mb, 0, IP12_BANKS);
+    /* the larger SIMMs first; one bank of 4 MB SIMMs at most */
+    static const struct { uint16_t mb; uint8_t banks[3]; } s_sets[] = {
+        { 8, { 8 } }, { 16, { 8, 8 } }, { 24, { 8, 8, 8 } }, { 32, { 32 } }, { 40, { 32, 8 } },
+        { 48, { 32, 16 } }, { 56, { 32, 16, 8 } }, { 64, { 32, 32 } }, { 72, { 32, 32, 8 } },
+        { 80, { 32, 32, 16 } }, { 96, { 32, 32, 32 } },
+    };
+    for (size_t i = 0; i < sizeof(s_sets) / sizeof(s_sets[0]); i++) {
+        if (s_sets[i].mb == mb) {
+            memcpy(bank_mb, s_sets[i].banks, 3);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ip12_init(ip12_t *m, const ip12_config_t *cfg)
+{
+    memset(m, 0, sizeof(*m));
+    m->cfg = *cfg;
+    m->info = sgi_model_info(SGI_INDIGO_R3000);
+    m->clk_us = m->info->cpu_hz / 1000000;
+    const mips_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
+    mips_init(&m->cpu, &s_cpu, &bus, cfg->cache_mem);
+    /* the 8254: counter 2 from a 1 MHz clock, its OUT clocking counters 0 and 1 */
+    const pit8254_clock_t clocks[3] = {
+        { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = m->clk_us },
+    };
+    pit8254_init(&m->pit, clocks);
+    /* the SCCs: PCLK 10 MHz, RTxC 3.6864 MHz (docs/hardware.md: 9600 baud is
+       an exact time constant from it) */
+    z8530_config_t scc = { .pclk = 10000000, .rtxc = 3686400, .time_hz = m->info->cpu_hz, .ctx = m,
+                           .tx = scc0_tx, .irq = scc0_irq };
+    z8530_init(&m->scc[0], &scc);
+    scc.tx = scc1_tx;
+    z8530_init(&m->scc[1], &scc);
+    const wd33c93_config_t scsi = { .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = scsi_irq };
+    wd33c93_init(&m->scsi, &scsi);
+    dp8573_init(&m->rtc, m->info->cpu_hz, cfg->time_now ? cfg->time_now(cfg->ctx) : -1, RTC_YEAR_BASE, 0);
+    eeprom93cs56_init(&m->eeprom, cfg->nvram, (uint64_t)EEPROM_WRITE_US * m->clk_us);
+    ip12_reset(m, IP12_RESET_POWER);
+}
+
+void ip12_reset(ip12_t *m, ip12_reset_t kind)
+{
+    if (kind != IP12_RESET_POWER) {
+        uint64_t n = m->resets;
+        if (n <= 8 || !(n & (n - 1))) {                 /* (the first eight, then powers of two) */
+            logf_(m, "reset %u: the PIC's SYSRESET at PC %08X", (unsigned)n, (unsigned)m->cpu.pc);
+        }
+    }
+    /* the PIC: big endian, no memory (the PROM sizes the banks) */
+    m->cpuctrl = 0x0002;
+    m->sysid = PIC_SYSID;
+    m->memcfg[0] = m->memcfg[1] = 0x003F003Fu;
+    m->parity = m->cpu_paraddr = m->dma_paraddr = 0;
+    m->bus_error = false;
+    m->reset_pending = false;
+    map_memory(m);
+    /* INT2: masks clear, timers unlatched */
+    m->local0_mask = m->local1_mask = m->map_mask0 = m->map_mask1 = m->int2_config = 0;
+    m->timer[0] = m->timer[1] = false;
+    for (int i = 0; i < 2; i++) {
+        m->timer_seen[i] = pit8254_rises(&m->pit, i, m->cpu.clk);
+    }
+    /* HPC1.5 */
+    m->hpc_endian = 0;
+    memset(m->hpc_regs, 0, sizeof(m->hpc_regs));
+    aux_write(m, 0);
+    z8530_reset(&m->scc[0], m->cpu.clk);
+    z8530_reset(&m->scc[1], m->cpu.clk);
+    m->local0 = m->local1 = 0;
+    memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
+    memset(m->mdac, 0, sizeof(m->mdac));
+    if (kind == IP12_RESET_POWER) {
+        memset(m->sram, 0, sizeof(m->sram));
+    }
+    scc_irq(m);
+    wd33c93_reset(&m->scsi, m->cpu.clk);               /* (the board's reset reaches its MR-) */
+    mips_reset(&m->cpu);
+    m->cpu.clk += 16;                                   /* (a reset takes time: never none) */
+    m->resets++;
+    update_irq(m);
+    plan_events(m);
+}
+
+void ip12_run(ip12_t *m, uint64_t until)
+{
+    while (m->cpu.clk < until) {
+        mips_run(&m->cpu, until < m->next_event ? until : m->next_event);
+        if (m->reset_pending) {
+            ip12_reset(m, IP12_RESET_SYSRESET);
+        }
+        events(m);
+        if (m->stop) {
+            m->stop = false;
+            return;
+        }
+    }
+}
+
+bool ip12_nvram_changed(ip12_t *m)
+{
+    bool c = m->eeprom.changed;
+    m->eeprom.changed = false;
+    return c;
+}
+
+int ip12_peek_phys(const ip12_t *m, uint32_t pa)
+{
+    if (pa < 0x10000000u) {
+        const uint8_t *p = m->unit[pa >> 22];
+        return p ? p[pa & 0x3FFFFF] : -1;
+    }
+    if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+        return m->cfg.prom[pa - 0x1FC00000u];
+    }
+    return -1;
+}
+
+int ip12_peek(const ip12_t *m, uint32_t va)
+{
+    if (va >= 0x80000000u && va < 0xC0000000u) {
+        return ip12_peek_phys(m, va & 0x1FFFFFFFu);
+    }
+    return -1;
+}
