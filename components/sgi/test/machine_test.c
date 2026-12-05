@@ -2,8 +2,9 @@
  * The IP12 machine's tests: test PROMs (t_*.S, assembled by the Makefile)
  * run as the boot PROM, each counting its checks in $s6 and the failures in
  * $s7 (prom.h); what C sees better after them (the host's memory behind the
- * banks); then, if the real boot PROM is in the repo's roms/ (not in git),
- * its run to the command monitor (its menu, hinv's answers).
+ * banks, a disk's image written by DMA); then, if the real boot PROM is in
+ * the repo's roms/ (not in git), its run to the command monitor with a disk
+ * at SCSI ID 1 (its menu, hinv's answers).
  *
  *   build/machine_test [build folder] [boot PROM]
  */
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ip12.h"
+#include "sgi_drives.h"
 
 static ip12_t s_m;
 static uint8_t s_prom[IP12_PROM_BYTES];
@@ -22,6 +24,21 @@ static int s_failed, s_checks;
 static bool s_done;
 static char s_out[16384];
 static size_t s_out_n;
+static scsi_target_t s_scsi[8];
+static uint8_t s_disk[64 * 512];                        /* byte n of block b: (b + n) & 0xFF */
+static bool s_with_disk;
+
+static bool disk_read(void *ctx, uint64_t off, void *buf, uint32_t n)
+{
+    memcpy(buf, s_disk + off, n);
+    return true;
+}
+
+static bool disk_write(void *ctx, uint64_t off, const void *buf, uint32_t n)
+{
+    memcpy(s_disk + off, buf, n);
+    return true;
+}
 
 static void check(bool ok, const char *what)
 {
@@ -76,8 +93,28 @@ static void machine(bool with_hook)
         }
     }
     ip12_nvram_new(s_nvram, (const uint8_t[]){ 0x08, 0x00, 0x69, 0xC0, 0xFF, 0xEE });
+    for (int i = 0; i < 8; i++) {
+        scsi_init(&s_scsi[i]);
+        cfg.scsi[i] = &s_scsi[i];
+    }
+    if (s_with_disk) {
+        for (size_t i = 0; i < sizeof(s_disk); i++) {
+            s_disk[i] = (uint8_t)(i / 512 + i % 512);
+        }
+        scsi_drive_t d;
+        sgi_drive_for(SGI_DRIVE_DISK, sizeof(s_disk), &d);
+        scsi_attach(&s_scsi[1], &d);
+        const scsi_io_t io = { .read = disk_read, .write = disk_write };
+        scsi_medium(&s_scsi[1], &io, sizeof(s_disk), false);
+        s_scsi[1].unit_attention = false;               /* (the test PROM doesn't clear its power-on attention) */
+    }
     ip12_init(&s_m, &cfg);
     s_m.cpu.hook = with_hook ? hook : NULL;
+    if (getenv("SGI_TEST_LOG")) {                       /* the HPC's and its devices' accesses, the SCSI commands */
+        s_m.io_trace_lo = 0x1FB80000;
+        s_m.io_trace_hi = 0x1FB801FF;
+        s_m.scsi_trace = true;
+    }
     s_out_n = 0;
     s_out[0] = 0;
 }
@@ -146,6 +183,7 @@ static void real_prom(const char *path)
         s_failed++;
         return;
     }
+    s_with_disk = true;
     machine(false);
     static const struct { double ms; const char *text; } typed[] = {
         { 31000, "\r" }, { 33000, "5\r" }, { 35000, "hinv\r" },
@@ -165,7 +203,9 @@ static void real_prom(const char *path)
     check(strstr(s_out, "Memory size: 16 Mbytes") != NULL, "hinv: 16 MB");
     check(strstr(s_out, "Instruction cache size: 32 Kbytes") != NULL, "hinv: the I-cache");
     check(strstr(s_out, "IP12 33 MHz, with FPU") != NULL, "hinv: the CPU board (the 8254's clock, the FPU)");
-    printf("prom   %d checks, %d failed\n", 5, s_failed - before);
+    check(strstr(s_out, "SCSI device/cable diagnostic") == NULL, "the SCSI diagnostic passes with a disk");
+    check(strstr(s_out, "SCSI Disk: dksc(0,1)") != NULL, "hinv: the disk at ID 1");
+    printf("prom   %d checks, %d failed\n", 7, s_failed - before);
     if (s_failed != before) {
         printf("--- its output:\n%s\n---\n", s_out);
     }
@@ -195,6 +235,15 @@ int main(int argc, char **argv)
     check(s_m.resets == 2, "SYSRESET: one reset after power-on");
     run(dir, "int2");
     run(dir, "timer");
+    s_with_disk = true;
+    run(dir, "scsi");
+    s_with_disk = false;
+    bool written = true;
+    for (int i = 0; i < 512; i++) {
+        written = written && s_disk[3 * 512 + i] == (uint8_t)(0x5A ^ i);
+    }
+    check(written, "SCSI: block 3 written by DMA from memory");
+    check(s_disk[4 * 512] == 4, "SCSI: block 4 untouched");
     real_prom(prom);
 
     printf("%d checks, %d failed\n", s_checks, s_failed);

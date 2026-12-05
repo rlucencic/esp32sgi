@@ -1,7 +1,8 @@
-# The board's bus decode and its timer in internal RAM, as the CPU (see
-# components/mips/linker.lf)
+# The board's bus decode, its timer and the SCSI chip's data phases in
+# internal RAM, as the CPU (see components/mips/linker.lf)
 [mapping:sgi]
 archive: libsgi.a
 entries:
     ip12 (noflash)
     pit8254 (noflash)
+    wd33c93 (noflash)

@@ -13,15 +13,18 @@
  * chips' data sheets); every decision the sources leave open is written
  * there and in ip12.c.
  *
- * the WD33C93A SCSI chip (wd33c93.h: a bus with no targets yet).
+ * the WD33C93A SCSI chip (wd33c93.h) on a bus of esp32emu's SCSI targets
+ * (scsi.h: the machine's disks, CD-ROM, floppy drive), with HPC1.5's SCSI
+ * DMA channel (descriptor chains in memory).
  *
  * the DSP's SRAM (as memory: the DSP56001 doesn't run, so the PROM finds no
  * audio processor).
  *
  * Not emulated yet (each answers as absent hardware: a read is a bus error,
  * a write the PIC's bus error interrupt; the first access logged): the Seeq
- * 8003 Ethernet chip, graphics (LG1 / GR2) and GIO cards, VME. HPC1.5's DMA
- * channels and DSP interface keep their registers but move no data; the
+ * 8003 Ethernet chip, graphics (LG1 / GR2) and GIO cards, VME. HPC1.5's
+ * Ethernet and parallel DMA channels and DSP interface keep their registers
+ * but move no data; the
  * headphone gain MDACs are latches with nothing behind.
  *
  * Time: the CPU's clocks (mips_t.clk) since power-on, 33 MHz.
@@ -55,6 +58,9 @@ typedef struct {
     void *cache_mem;                /* the CPU's caches: ip12_cache_bytes() of them, 4-aligned */
     uint32_t *sram;                 /* the DSP's SRAM: IP12_SRAM_WORDS words (24 bits used) */
     uint16_t *nvram;                /* the NVRAM's 128 words (the host keeps them: ip12_nvram_new()) */
+    /* The SCSI bus's targets by ID (the host attaches drives and media to
+       them: scsi.h); NULL: none at that ID. ID 0 is the WD33C93A's own */
+    scsi_target_t *scsi[8];
     /* Messages (an absent device's first access, resets): NULL none */
     void (*log)(void *ctx, const char *text);
     /* A character out of a serial line (IP12_PORT1 ...), as its last bit leaves: NULL none */
@@ -103,7 +109,7 @@ typedef struct ip12 {
     /* HPC1.5 */
     uint8_t aux;                    /* 0x1BF: 3 DI, 2 SK, 1 CS, 0 the console LED and PRE */
     uint32_t hpc_endian;
-    uint32_t hpc_regs[64];          /* its DMA channels' registers (0x00-0xFF: kept, no DMA) */
+    uint32_t hpc_regs[64];          /* its DMA channels' registers (0x00-0xFF; the SCSI channel's 0x88-0x97 move data) */
     uint32_t hpc_dsp[16];           /* the DSP interface's (0x180-0x1BB: kept, no DSP) */
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F: latches) */
     eeprom93cs56_t eeprom;
@@ -115,6 +121,7 @@ typedef struct ip12 {
     bool stop;                      /* set with mips_end_run(): ip12_run() returns (a breakpoint) */
     uint32_t logged;                /* absent devices already logged */
     uint32_t io_trace_lo, io_trace_hi;      /* physical accesses logged between these (0: none) */
+    bool scsi_trace;                /* each CDB and the WD33C93A's interrupts logged */
     uint64_t resets;
 } ip12_t;
 

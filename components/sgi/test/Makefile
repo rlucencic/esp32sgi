@@ -4,16 +4,18 @@
 #   machine_test  test PROMs (t_*.S, assembled by LLVM: clang's preprocessor,
 #                 llvm-mc for MIPS I, no linker: written for 0xBFC00000) run
 #                 as the IP12's boot PROM
-# The SCC is esp32emu's (../esp32emu/components/z8530 beside this repo).
+# The SCC and the SCSI targets are esp32emu's (../esp32emu/components/z8530,
+# components/scsi beside this repo).
 MIPS    := ../../mips
 SGI     := ..
 Z8530   ?= ../../../../esp32emu/components/z8530
+SCSI    ?= ../../../../esp32emu/components/scsi
 BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include
-CHIPS   := $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c
-MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c
-HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include
+CHIPS   := $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c
+MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c
+HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/prom_test $(BUILD)/chips_test $(BUILD)/machine_test $(PROMS)

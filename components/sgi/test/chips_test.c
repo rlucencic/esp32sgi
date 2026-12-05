@@ -6,7 +6,12 @@
  * oscillator fail flag), the 93CS56 (its Microwire instructions, write
  * enable, the busy/ready status, page writes, the protect register), the
  * WD33C93A (reset statuses, the selection timeout's time, LCI, the address
- * register's counting, Translate Address).
+ * register's counting, Translate Address; as an initiator on esp32emu's
+ * SCSI targets: Select-And-Transfer with DMA, its command phase register,
+ * a DMA channel that stops and resumes, a short data phase terminated and
+ * resumed, polled I/O through the data register, Select-With-ATN and
+ * Transfer Info in every phase, Negate ACK and the bus going free, the data
+ * phase direction check).
  *
  *   build/chips_test
  */
@@ -393,12 +398,255 @@ static void test_wd(void)
     CHECK("WD: an undefined register reads all ones", wd_reg(&w, 0x1A, 100600), 0xFF);
 }
 
+/* ---- WD33C93A as an initiator on a bus of targets ---- */
+
+static uint8_t s_disk[64 * 512];                       /* the target's image: byte n of block b is b + n */
+static scsi_target_t s_targets[8];
+static uint8_t s_dma_buf[4096];                         /* the DMA channel's memory */
+static uint32_t s_dma_at, s_dma_len;                    /* its position, its end (it stops there) */
+static bool s_dma_on, s_dma_to_mem;
+
+static bool disk_read(void *ctx, uint64_t off, void *buf, uint32_t n)
+{
+    memcpy(buf, s_disk + off, n);
+    return true;
+}
+
+static bool disk_write(void *ctx, uint64_t off, const void *buf, uint32_t n)
+{
+    memcpy(s_disk + off, buf, n);
+    return true;
+}
+
+static uint32_t test_dma(void *ctx, bool to_memory, uint8_t *buf, uint32_t n)
+{
+    if (!s_dma_on || to_memory != s_dma_to_mem) {
+        return 0;
+    }
+    uint32_t k = s_dma_len - s_dma_at < n ? s_dma_len - s_dma_at : n;
+    if (to_memory) {
+        memcpy(s_dma_buf + s_dma_at, buf, k);
+    } else {
+        memcpy(buf, s_dma_buf + s_dma_at, k);
+    }
+    s_dma_at += k;
+    if (s_dma_at == s_dma_len) {
+        s_dma_on = false;
+    }
+    return k;
+}
+
+static void dma_arm(bool to_memory, uint32_t len)
+{
+    s_dma_at = 0;
+    s_dma_len = len;
+    s_dma_on = true;
+    s_dma_to_mem = to_memory;
+}
+
+static void wd_cdb(wd33c93_t *w, const uint8_t *cdb, int n, uint64_t t)
+{
+    for (int i = 0; i < n; i++) {
+        wd_set(w, (uint8_t)(0x03 + i), cdb[i], t);
+    }
+}
+
+static void wd_tc(wd33c93_t *w, uint32_t n, uint64_t t)
+{
+    wd_set(w, 0x12, (uint8_t)(n >> 16), t);
+    wd_set(w, 0x13, (uint8_t)(n >> 8), t);
+    wd_set(w, 0x14, (uint8_t)n, t);
+}
+
+static uint32_t wd_tc_get(wd33c93_t *w, uint64_t t)
+{
+    return (uint32_t)wd_reg(w, 0x12, t) << 16 | (uint32_t)wd_reg(w, 0x13, t) << 8 | wd_reg(w, 0x14, t);
+}
+
+/* Runs to the interrupt (or `limit`): its status, the time in *t */
+static int wd_wait(wd33c93_t *w, uint64_t *t, uint64_t limit)
+{
+    while (!(wd33c93_read(w, 0, *t) & 0x80)) {
+        uint64_t next = wd33c93_next_event(w);
+        if (next == UINT64_MAX || next > limit) {
+            return -1;
+        }
+        *t = next;
+    }
+    return wd_reg(w, 0x17, *t);
+}
+
+/* A Select-With-ATN-And-Transfer to `id`: the CDB, the transfer count, the
+ * expected data direction (DPD)
+ */
+static void wd_sat(wd33c93_t *w, int id, const uint8_t *cdb, int n, uint32_t tc, bool in, uint64_t t)
+{
+    wd_cdb(w, cdb, n, t);
+    wd_tc(w, tc, t);
+    wd_set(w, 0x10, 0x00, t);
+    wd_set(w, 0x15, (uint8_t)((in ? 0x40 : 0) | id), t);
+    wd_set(w, 0x0F, 0x00, t);
+    wd_set(w, 0x18, 0x08, t);
+}
+
+static void test_wd_bus(void)
+{
+    for (size_t i = 0; i < sizeof(s_disk); i++) {
+        s_disk[i] = (uint8_t)(i / 512 + i % 512);
+    }
+    wd33c93_config_t cfg = { .clock_hz = 20000000, .time_hz = 1000000, .irq = wd_irq, .dma = test_dma };
+    for (int i = 0; i < 8; i++) {
+        scsi_init(&s_targets[i]);
+        cfg.bus[i] = &s_targets[i];
+    }
+    const scsi_drive_t drive = { .type = SCSI_DISK, .vendor = "SEAGATE", .product = "ST1480N", .revision = "9365" };
+    scsi_attach(&s_targets[1], &drive);
+    const scsi_io_t io = { .read = disk_read, .write = disk_write };
+    scsi_medium(&s_targets[1], &io, sizeof(s_disk), false);
+    s_targets[1].unit_attention = false;                /* (its power-on attention: checked below by hand) */
+
+    wd33c93_t w;
+    wd33c93_init(&w, &cfg);
+    uint64_t t = 0;
+    wd33c93_reset(&w, t);
+    wd_reg(&w, 0x17, t);
+    wd_set(&w, 0x00, 0x88, t);                          /* the PROM's own ID: EAF, 16-20 MHz, ID 0 */
+    wd_set(&w, 0x18, 0x00, t);
+    CHECK("WD bus: Reset", wd_wait(&w, &t, 1000), 0x01);
+    wd_set(&w, 0x16, 0x80, t);                          /* ER: the Identify allows disconnection */
+    wd_set(&w, 0x01, 0x2D, t);                          /* burst DMA, EDI, IDI, HSP */
+    wd_set(&w, 0x02, 8, t);                             /* 32 ms */
+
+    /* nobody at ID 3: the timeout, the command phase register still 0 */
+    static const uint8_t inquiry[6] = { 0x12, 0, 0, 0, 36, 0 };
+    dma_arm(true, 36);
+    wd_sat(&w, 3, inquiry, 6, 36, true, t);
+    uint64_t t0 = t;
+    CHECK("WD bus: SAT to nobody: 0x42", wd_wait(&w, &t, t0 + 100000), 0x42);
+    CHECK("WD bus: ... after 32 ms", t - t0, 32000);
+    CHECK("WD bus: ... no selection: phase 0", wd_reg(&w, 0x10, t), 0x00);
+
+    /* INQUIRY at ID 1 through the DMA channel */
+    memset(s_dma_buf, 0, sizeof(s_dma_buf));
+    dma_arm(true, 36);
+    wd_sat(&w, 1, inquiry, 6, 36, true, t);
+    CHECK("WD bus: BSY during SAT", wd33c93_read(&w, 0, t) & 0x20, 0x20);
+    t0 = t;
+    CHECK("WD bus: INQUIRY: 0x16", wd_wait(&w, &t, t0 + 1000), 0x16);
+    CHECK("WD bus: ... phase 0x60", wd_reg(&w, 0x10, t), 0x60);
+    CHECK("WD bus: ... the status byte GOOD in the LUN register", wd_reg(&w, 0x0F, t), 0x00);
+    CHECK("WD bus: ... transfer count 0", wd_tc_get(&w, t), 0);
+    CHECK("WD bus: ... the vendor in memory", memcmp(s_dma_buf + 8, "SEAGATE ST1480N", 15), 0);
+    CHECK("WD bus: ... not BSY after", wd33c93_read(&w, 0, t) & 0x20, 0);
+    CHECK("WD bus: ... some time on the bus", t - t0 > 4 && t - t0 < 100, 1);
+
+    /* READ(10) of two blocks, the DMA channel stopped after 700 bytes until it's given more */
+    static const uint8_t read2[10] = { 0x28, 0, 0, 0, 0, 5, 0, 0, 2, 0 };
+    memset(s_dma_buf, 0, sizeof(s_dma_buf));
+    dma_arm(true, 700);
+    wd_sat(&w, 1, read2, 10, 1024, true, t);
+    CHECK("WD bus: DMA stopped: no interrupt", wd_wait(&w, &t, t + 10000), -1);
+    CHECK("WD bus: ... waiting for the channel", wd33c93_dma_waiting(&w), 1);
+    CHECK("WD bus: ... still BSY", wd33c93_read(&w, 0, t) & 0x20, 0x20);
+    s_dma_len = 1024;
+    s_dma_on = true;
+    wd33c93_dma_ready(&w, t);
+    CHECK("WD bus: ... resumed: 0x16", wd_wait(&w, &t, t + 10000), 0x16);
+    CHECK("WD bus: ... block 5's byte 0", s_dma_buf[0], 5);
+    CHECK("WD bus: ... block 5's byte 511", s_dma_buf[511], (5 + 511) & 0xFF);
+    CHECK("WD bus: ... block 6's byte 187, past the stop", s_dma_buf[699], 6 + 187);
+    CHECK("WD bus: ... block 6's byte 100", s_dma_buf[512 + 100], 6 + 100);
+
+    /* REQUEST SENSE: 18 bytes where 32 were counted: terminated in the status phase, resumed at 0x46 */
+    static const uint8_t sense[6] = { 0x03, 0, 0, 0, 18, 0 };
+    dma_arm(true, 32);
+    wd_sat(&w, 1, sense, 6, 32, true, t);
+    CHECK("WD bus: short data: 0x4B", wd_wait(&w, &t, t + 10000), 0x4B);
+    CHECK("WD bus: ... the residual", wd_tc_get(&w, t), 14);
+    CHECK("WD bus: ... phase after the command (0x36)", wd_reg(&w, 0x10, t), 0x36);
+    CHECK("WD bus: ... the sense's response code", s_dma_buf[0], 0x70);
+    wd_set(&w, 0x10, 0x46, t);
+    wd_set(&w, 0x18, 0x08, t);
+    CHECK("WD bus: ... resumed at 0x46: 0x16", wd_wait(&w, &t, t + 10000), 0x16);
+
+    /* TEST UNIT READY with a unit attention: CHECK CONDITION in the LUN register */
+    static const uint8_t tur[6] = { 0 };
+    s_targets[1].unit_attention = true;
+    wd_sat(&w, 1, tur, 6, 0, false, t);
+    CHECK("WD bus: TUR: 0x16", wd_wait(&w, &t, t + 10000), 0x16);
+    CHECK("WD bus: ... CHECK CONDITION", wd_reg(&w, 0x0F, t), 0x02);
+
+    /* the data phase's direction checked in advanced mode: a read expected out */
+    dma_arm(true, 36);
+    wd_sat(&w, 1, inquiry, 6, 36, false, t);
+    CHECK("WD bus: DPD mismatch: 0x49", wd_wait(&w, &t, t + 10000), 0x49);
+    wd_set(&w, 0x18, 0x04, t);                          /* Disconnect: no interrupt */
+    CHECK("WD bus: ... Disconnect: no interrupt", wd_wait(&w, &t, t + 1000), -1);
+    t += 10;                                            /* (past its CIP) */
+
+    /* WRITE(10) of one block from memory */
+    static const uint8_t write1[10] = { 0x2A, 0, 0, 0, 0, 9, 0, 0, 1, 0 };
+    for (int i = 0; i < 512; i++) {
+        s_dma_buf[i] = (uint8_t)(0xA5 ^ i);
+    }
+    dma_arm(false, 512);
+    wd_sat(&w, 1, write1, 10, 512, false, t);
+    CHECK("WD bus: WRITE: 0x16", wd_wait(&w, &t, t + 10000), 0x16);
+    CHECK("WD bus: ... block 9's bytes", s_disk[9 * 512 + 3] == (0xA5 ^ 3) && s_disk[9 * 512 + 511] == ((0xA5 ^ 511) & 0xFF), 1);
+
+    /* polled I/O (no DMA): INQUIRY's bytes through the data register */
+    wd_set(&w, 0x01, 0x08, t);                          /* polled, EDI */
+    wd_sat(&w, 1, inquiry, 6, 36, true, t);
+    uint8_t got[36];
+    int n = 0;
+    for (int guard = 0; guard < 1000 && n < 36; guard++) {
+        uint8_t asr = wd33c93_read(&w, 0, t);
+        if (asr & 0x01) {
+            wd33c93_write(&w, 0, 0x19, t);
+            got[n++] = wd33c93_read(&w, 1, t);
+        }
+        t += 1;
+        wd33c93_sync(&w, t);
+    }
+    CHECK("WD bus: polled: 36 bytes read", n, 36);
+    CHECK("WD bus: ... the product", memcmp(got + 16, "ST1480N", 7), 0);
+    CHECK("WD bus: ... then 0x16", wd_wait(&w, &t, t + 10000), 0x16);
+
+    /* Select-With-ATN, then Transfer Info in each phase through the data register */
+    wd_set(&w, 0x15, 1, t);
+    wd_set(&w, 0x18, 0x06, t);
+    CHECK("WD bus: Select-With-ATN: 0x11", wd_wait(&w, &t, t + 1000), 0x11);
+    CHECK("WD bus: ... the first REQ: Message Out (0x8E)", wd_wait(&w, &t, t + 1000), 0x8E);
+    wd_set(&w, 0x18, 0xA0, t);                          /* Transfer Info, SBT */
+    CHECK("WD bus: ... DBR for the Identify", wd33c93_read(&w, 0, t) & 0x01, 0x01);
+    wd_set(&w, 0x19, 0x80, t);
+    CHECK("WD bus: ... then the command phase (0x1A)", wd_wait(&w, &t, t + 1000), 0x1A);
+    wd_tc(&w, 6, t);
+    wd_set(&w, 0x18, 0x20, t);
+    for (int i = 0; i < 6; i++) {
+        wd_set(&w, 0x19, tur[i], t);
+    }
+    CHECK("WD bus: ... the CDB, then the status phase (0x1B)", wd_wait(&w, &t, t + 1000), 0x1B);
+    wd_set(&w, 0x18, 0xA0, t);
+    CHECK("WD bus: ... the status, then Message In (0x1F)", wd_wait(&w, &t, t + 1000), 0x1F);
+    CHECK("WD bus: ... the status byte GOOD", wd_reg(&w, 0x19, t), 0x00);
+    wd_set(&w, 0x18, 0xA0, t);
+    CHECK("WD bus: ... Message In paused, ACK held (0x20)", wd_wait(&w, &t, t + 1000), 0x20);
+    CHECK("WD bus: ... Command Complete", wd_reg(&w, 0x19, t), 0x00);
+    CHECK("WD bus: ... nothing until Negate ACK", wd_wait(&w, &t, t + 1000), -1);
+    wd_set(&w, 0x18, 0x03, t);
+    CHECK("WD bus: ... then the bus free (0x85)", wd_wait(&w, &t, t + 1000), 0x85);
+    CHECK("WD bus: ... disconnected: Transfer Info refused (0x40)",
+          (wd_set(&w, 0x18, 0x20, t), wd_wait(&w, &t, t + 1000)), 0x40);
+}
+
 int main(void)
 {
     test_pit();
     test_rtc();
     test_eeprom();
     test_wd();
+    test_wd_bus();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

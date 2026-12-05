@@ -19,15 +19,24 @@
  *                      PROM finds its checksum wrong and writes its defaults
  *   SGI_TYPE=<ms>:<text>[;...]   typed into serial port 1 at those times
  *                      (\r or \n Return, \e Escape)
+ *   SGI_SCSI<id>=<kind>:<image>  a drive at SCSI ID 1-7: disk, cdrom (512-byte
+ *                      blocks, read only) or floppy (removable); the image
+ *                      read and written in place (cdrom: read only)
+ *   SGI_SCSI_TRACE=1   each CDB and the WD33C93A's interrupts logged
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
  */
+#define _FILE_OFFSET_BITS 64
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "ip12.h"
+#include "sgi_drives.h"
 
 static ip12_t s_m;
 static uint8_t s_prom[IP12_PROM_BYTES];
@@ -35,6 +44,8 @@ static uint16_t s_nvram[IP12_NVRAM_WORDS];
 static uint8_t *s_bank[IP12_BANKS];
 static void *s_cache;
 static uint32_t s_sram[IP12_SRAM_WORDS];
+static scsi_target_t s_scsi[8];
+static int s_scsi_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
 static long s_trace_from, s_trace_n;
 static uint32_t s_stop_pc;
@@ -92,6 +103,51 @@ static int64_t host_time(void *ctx)
 {
     (void)ctx;
     return 1796428800;
+}
+
+static bool image_read(void *ctx, uint64_t offset, void *buf, uint32_t bytes)
+{
+    int fd = *(int *)ctx;
+    return pread(fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+static bool image_write(void *ctx, uint64_t offset, const void *buf, uint32_t bytes)
+{
+    int fd = *(int *)ctx;
+    return pwrite(fd, buf, bytes, (off_t)offset) == (ssize_t)bytes;
+}
+
+/* SGI_SCSI<id>=<kind>:<image> */
+static bool attach_drive(int id, const char *spec)
+{
+    const char *colon = strchr(spec, ':');
+    if (!colon) {
+        return false;
+    }
+    size_t kl = (size_t)(colon - spec);
+    const char *path = colon + 1;
+    sgi_drive_kind_t kind = !strncmp(spec, "disk", kl) ? SGI_DRIVE_DISK : !strncmp(spec, "cdrom", kl) ? SGI_DRIVE_CDROM
+                          : !strncmp(spec, "floppy", kl) ? SGI_DRIVE_FLOPPY : SGI_DRIVE_NONE;
+    if (kind == SGI_DRIVE_NONE) {
+        return false;
+    }
+    bool ro = kind == SGI_DRIVE_CDROM;
+    int fd = open(path, ro ? O_RDONLY : O_RDWR);
+    if (fd < 0) {
+        perror(path);
+        return false;
+    }
+    struct stat st;
+    fstat(fd, &st);
+    s_scsi_fd[id] = fd;
+    scsi_drive_t d;
+    sgi_drive_for(kind, (uint64_t)st.st_size, &d);
+    scsi_attach(&s_scsi[id], &d);
+    const scsi_io_t io = { .read = image_read, .write = image_write, .ctx = &s_scsi_fd[id] };
+    scsi_medium(&s_scsi[id], &io, (uint64_t)st.st_size, ro);
+    fprintf(stderr, "SCSI %d: %s %s %s, %s (%llu bytes)\n", id, d.vendor, d.product, d.revision, path,
+            (unsigned long long)st.st_size);
+    return true;
 }
 
 static void logger(void *ctx, const char *text)
@@ -220,6 +276,16 @@ int main(int argc, char **argv)
 
     ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .sram = s_sram, .log = logger, .serial_tx = serial_tx,
                           .time_now = host_time };
+    for (int id = 1; id < 8; id++) {
+        char name[16];
+        snprintf(name, sizeof(name), "SGI_SCSI%d", id);
+        scsi_init(&s_scsi[id]);
+        if ((e = getenv(name)) && !attach_drive(id, e)) {
+            fprintf(stderr, "%s=%s: want disk:, cdrom: or floppy:<image>\n", name, e);
+            return 2;
+        }
+        cfg.scsi[id] = &s_scsi[id];
+    }
     if (!ip12_memory_banks(mb, cfg.bank_mb)) {
         fprintf(stderr, "no Indigo has %u MB\n", mb);
         return 2;
@@ -234,6 +300,7 @@ int main(int argc, char **argv)
     cfg.cache_mem = s_cache;
     ip12_init(&s_m, &cfg);
     s_m.cpu.hook = hook;
+    s_m.scsi_trace = getenv("SGI_SCSI_TRACE") != NULL;
     if ((e = getenv("SGI_IO"))) {
         char *dash;
         s_m.io_trace_lo = (uint32_t)strtoul(e, &dash, 16);

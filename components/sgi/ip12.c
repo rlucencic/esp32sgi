@@ -61,6 +61,7 @@
 enum {
     DEV_LOCAL, DEV_VME, DEV_GFX, DEV_GIO, DEV_GIO_HPC, DEV_PIC, DEV_HPC, DEV_SEEQ, DEV_SCSI, DEV_DSP,
     DEV_SCC2, DEV_MDAC, DEV_PBUS, DEV_INT2, DEV_SRAM, DEV_PROM_HIGH, DEV_HIGH, DEV_DMA, DEV_WATCHDOG,
+    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR,
 };
 
 static const char *const s_dev_names[] = {
@@ -72,7 +73,10 @@ static const char *const s_dev_names[] = {
     "the third SCC (the 4D/3x's: absent on an Indigo, its PBUS cycles go nowhere)", "the headphone gain MDACs",
     "a PBUS address with nothing known there", "an INT2 address with no register", "the DSP's SRAM",
     "the boot PROM's space past 256 KB", "physical space above 0x20000000",
-    "HPC1.5's DMA (its registers are kept, no data moves)", "the PIC's watchdog (its period isn't known)",
+    "HPC1.5's Ethernet and parallel DMA (their registers are kept, no data moves)",
+    "the PIC's watchdog (its period isn't known)",
+    "HPC1.5's SCSI DMA to or from an address with no memory (writes dropped, reads all ones)",
+    "HPC1.5's SCSI DMA running the other way than the WD33C93A's data phase (it waits)",
 };
 
 static void logf_(ip12_t *m, const char *fmt, unsigned a, unsigned b)
@@ -483,6 +487,154 @@ void ip12_serial_break(ip12_t *m, int line, bool on)
     plan_events(m);
 }
 
+/* ---- HPC1.5's SCSI DMA channel (NetBSD's hpcreg.h, hpcdma.c; MAME's
+ * hpc1.cpp compared): 0x88 the byte count, 0x8C the current buffer, 0x90
+ * the next descriptor, 0x94 the control register (0 resets the channel and
+ * the WD33C93A, 1 flushes, 4 the direction: 1 to memory, 7 active).
+ * Descriptors of three words: the byte count (13 bits), the buffer (28 bits;
+ * bit 31 the end of the chain), the next descriptor. Writing the next
+ * descriptor register loads the first; a buffer's last byte loads the next
+ * one, or with the end of the chain the channel stops ---- */
+
+#define HPC_SCSI_BC     (0x88 >> 2)
+#define HPC_SCSI_CBP    (0x8C >> 2)
+#define HPC_SCSI_NDBP   (0x90 >> 2)
+#define HPC_SCSI_CTL    (0x94 >> 2)
+#define SCSI_CTL_RESET  0x01u
+#define SCSI_CTL_FLUSH  0x02u
+#define SCSI_CTL_TO_MEM 0x10u
+#define SCSI_CTL_ACTIVE 0x80u
+#define HDD_EOX         0x80000000u
+
+/* Bytes between memory and the channel; an address with no memory drops
+ * writes and reads all ones (ours: the PIC's DMA errors aren't modelled)
+ */
+static void dma_copy(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_memory)
+{
+    while (n) {
+        uint32_t off = pa & 0x3FFFFF, k = 0x400000 - off;
+        k = k < n ? k : n;
+        uint8_t *p = pa < 0x10000000u ? m->unit[pa >> 22] : NULL;
+        if (p) {
+            if (to_memory) {
+                memcpy(p + off, buf, k);
+            } else {
+                memcpy(buf, p + off, k);
+            }
+        } else {
+            note(m, DEV_SCSI_DMA_NOWHERE, pa, to_memory);
+            if (!to_memory) {
+                memset(buf, 0xFF, k);
+            }
+        }
+        pa += k;
+        buf += k;
+        n -= k;
+    }
+}
+
+static uint32_t phys_word(ip12_t *m, uint32_t pa)
+{
+    uint8_t b[4];
+    dma_copy(m, pa & 0x0FFFFFFCu, b, 4, false);
+    return be_get(b, 4);
+}
+
+static void scsi_descriptor(ip12_t *m, uint32_t pa)
+{
+    uint32_t *r = m->hpc_regs;
+    r[HPC_SCSI_BC] = phys_word(m, pa) & 0x1FFF;
+    r[HPC_SCSI_CBP] = phys_word(m, pa + 4) & (HDD_EOX | 0x0FFFFFFFu);
+    r[HPC_SCSI_NDBP] = phys_word(m, pa + 8) & 0x0FFFFFFFu;
+}
+
+/* The WD33C93A's DRQ served: up to n bytes along the chain */
+static uint32_t scsi_dma(void *ctx, bool to_memory, uint8_t *buf, uint32_t n)
+{
+    ip12_t *m = ctx;
+    uint32_t *r = m->hpc_regs;
+    uint32_t done = 0;
+    int empty = 0;
+    if ((r[HPC_SCSI_CTL] & SCSI_CTL_ACTIVE) && ((r[HPC_SCSI_CTL] & SCSI_CTL_TO_MEM) != 0) != to_memory) {
+        note(m, DEV_SCSI_DMA_DIR, r[HPC_SCSI_CBP], !to_memory);
+        return 0;
+    }
+    while (done < n && (r[HPC_SCSI_CTL] & SCSI_CTL_ACTIVE)) {
+        uint32_t bc = r[HPC_SCSI_BC];
+        if (bc == 0) {                                  /* an empty buffer: the next, or the chain's end */
+            if ((r[HPC_SCSI_CBP] & HDD_EOX) || ++empty > 64) {
+                r[HPC_SCSI_CTL] &= ~SCSI_CTL_ACTIVE;
+                break;
+            }
+            scsi_descriptor(m, r[HPC_SCSI_NDBP]);
+            continue;
+        }
+        uint32_t k = n - done < bc ? n - done : bc;
+        uint32_t cbp = r[HPC_SCSI_CBP];
+        dma_copy(m, cbp & 0x0FFFFFFFu, buf + done, k, to_memory);
+        r[HPC_SCSI_CBP] = (cbp & HDD_EOX) | ((cbp + k) & 0x0FFFFFFFu);
+        r[HPC_SCSI_BC] = bc - k;
+        done += k;
+        if (bc == k) {
+            if (cbp & HDD_EOX) {
+                r[HPC_SCSI_CTL] &= ~SCSI_CTL_ACTIVE;
+            } else {
+                scsi_descriptor(m, r[HPC_SCSI_NDBP]);
+            }
+        }
+    }
+    return done;
+}
+
+static void scsi_dma_write(ip12_t *m, uint32_t reg, uint32_t v)
+{
+    uint32_t *r = m->hpc_regs;
+    switch (reg) {
+    case HPC_SCSI_NDBP:
+        scsi_descriptor(m, v & 0x0FFFFFFFu);
+        break;
+    case HPC_SCSI_CTL:
+        if (v & SCSI_CTL_RESET) {                       /* the channel and the WD33C93A (its MR-) */
+            r[HPC_SCSI_CTL] = 0;
+            wd33c93_reset(&m->scsi, m->cpu.clk);
+            return;
+        }
+        if (v & SCSI_CTL_FLUSH) {                       /* the FIFO drained (our bytes are in memory): it stops */
+            v &= ~(SCSI_CTL_FLUSH | SCSI_CTL_ACTIVE);
+        }
+        r[HPC_SCSI_CTL] = v;
+        break;
+    default:
+        r[reg] = v;
+        break;
+    }
+    if (r[HPC_SCSI_CTL] & SCSI_CTL_ACTIVE) {
+        wd33c93_dma_ready(&m->scsi, m->cpu.clk);
+    }
+}
+
+static void scsi_trace_cdb(void *ctx, int id, const uint8_t *cdb, int len)
+{
+    ip12_t *m = ctx;
+    if (m->scsi_trace && m->cfg.log) {
+        char text[96];
+        int n = snprintf(text, sizeof(text), "scsi %d:", id);
+        for (int i = 0; i < len && n < (int)sizeof(text) - 4; i++) {
+            n += snprintf(text + n, sizeof(text) - (size_t)n, " %02X", cdb[i]);
+        }
+        snprintf(text + n, sizeof(text) - (size_t)n, " (PC %08X)", (unsigned)m->cpu.pc);
+        m->cfg.log(m->cfg.ctx, text);
+    }
+}
+
+static void scsi_trace_int(void *ctx, uint8_t status)
+{
+    ip12_t *m = ctx;
+    if (m->scsi_trace && m->cfg.log) {
+        logf_(m, "scsi interrupt %02X (target status %02X)", status, m->scsi.reg[0x0F]);
+    }
+}
+
 /* ---- HPC1.5 (0x1FB80000) and its PBUS ---- */
 
 /* The aux register's EEPROM lines: 0 PRE (and the console LED), 1 CS, 2
@@ -580,11 +732,17 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
             return;
         }
         uint32_t *r = &m->hpc_regs[off >> 2];
-        *r = size == 4 ? v : lanes_put(*r, pa, size, v);
+        uint32_t nv = size == 4 ? v : lanes_put(*r, pa, size, v);
+        if (off >= 0x88 && off < 0x98) {                /* the SCSI channel */
+            scsi_dma_write(m, off >> 2, nv);
+            soon(m);
+            return;
+        }
+        *r = nv;
         /* a DMA channel started: Ethernet TX (0x34 bit 22), RX (0x38 bit 14),
-           SCSI (0x94 bit 7), parallel (0xB4): nothing moves yet */
+           parallel (0xB4): nothing moves yet */
         if (((off & ~3u) == 0x34 && (*r & 0x400000)) || ((off & ~3u) == 0x38 && (*r & 0x4000)) ||
-            ((off & ~3u) == 0x94 && (*r & 0x80)) || ((off & ~3u) == 0xB4 && (*r & 0x80))) {
+            ((off & ~3u) == 0xB4 && (*r & 0x80))) {
             note(m, DEV_DMA, pa, true);
         }
         return;
@@ -862,7 +1020,9 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
     z8530_init(&m->scc[0], &scc);
     scc.tx = scc1_tx;
     z8530_init(&m->scc[1], &scc);
-    const wd33c93_config_t scsi = { .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = scsi_irq };
+    wd33c93_config_t scsi = { .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz, .ctx = m, .irq = scsi_irq,
+                              .dma = scsi_dma, .trace_cdb = scsi_trace_cdb, .trace_int = scsi_trace_int };
+    memcpy(scsi.bus, cfg->scsi, sizeof(scsi.bus));
     wd33c93_init(&m->scsi, &scsi);
     dp8573_init(&m->rtc, m->info->cpu_hz, cfg->time_now ? cfg->time_now(cfg->ctx) : -1, RTC_YEAR_BASE, 0);
     eeprom93cs56_init(&m->eeprom, cfg->nvram, (uint64_t)EEPROM_WRITE_US * m->clk_us);
