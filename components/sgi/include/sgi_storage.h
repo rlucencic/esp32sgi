@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include "scsi.h"
 #include "sgi_drives.h"
+#include "ip12.h"
 
 #define SGI_STORAGE_DRIVES  4
 
@@ -52,6 +53,25 @@ bool sgi_storage_write_protected(int drive);
 bool sgi_storage_create(const char *path, uint64_t bytes);
 /* One line for a status page: the drive, its image, the counters */
 void sgi_storage_status(int drive, char *text, size_t len);
+/* The drive's SCSI target (its counters) */
+const scsi_target_t *sgi_storage_target(int drive);
+
+/* Free space as the image's own filesystems count it (esp32emu's
+ * diskspace: a disk's or CD's EFS partitions added up, a floppy's FAT),
+ * counted at insert and by sgi_storage_poll() a second after the drive's
+ * writes stop; returns the size (0: not known)
+ */
+uint64_t sgi_storage_space(int drive, uint64_t *free_bytes);
+/* From the emulation task, which owns the images' file positions, every
+ * frame (now: microseconds): the free space counted again after writes,
+ * Disk 1's kernel symbols looked up again when IRIX runs another kernel
+ */
+void sgi_storage_poll(uint64_t now_us);
+/* IRIX's memory as its kernel counts it (freemem, physmem, maxmem from
+ * Disk 1's /unix, read from the running kernel once its first instructions
+ * match): false while that kernel isn't running. KB.
+ */
+bool sgi_storage_irix_memory(const ip12_t *m, uint32_t *free_kb, uint32_t *total_kb, uint32_t *user_kb);
 /* The blank sizes offered: SGI's disks (sgi_drives.h), then the floppies */
 typedef struct {
     uint64_t bytes;

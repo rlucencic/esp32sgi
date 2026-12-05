@@ -38,8 +38,8 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   the other projects: flashing ends the user's session, say so first.
 - NVS namespace `sgi`: `model`, `ram_mb`, `nvram` (the 93CS56's 256 bytes);
   `sgidisks` the drives' images (esp32emu's disks.c).
-- Needs esp32emu's `z8530`, `term` and `scsi` components (shared with
-  esp32sun).
+- Needs esp32emu's `z8530`, `term`, `scsi` and `diskspace` components
+  (shared with esp32sun).
 - Drives: images in the SD card's `sgi/` folder (sdlsgi: `~/sdlemu/sgi`):
   Disk 1 at SCSI ID 1, Disk 2 at 2, the CD-ROM at 4 (512-byte blocks), the
   floppy at 3; blank disks the size of SGI's ST11200N (1.05 GB) and ST1480N
@@ -76,7 +76,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 |---|---|
 | `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS, the screen a terminal on serial port 1 (esp32emu's `term`, the keyboard typing into it), the console's `T` (type) and `Y` (port 1's output), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5) |
-| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts); `host/` sgi_host; `test/` |
+| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
 | `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
 | `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot), `sgi_expect.py` (sgi_host as a terminal) |
 | `docs/` | The plan, the hardware reference, `irix-install.md` |

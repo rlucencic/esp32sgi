@@ -215,9 +215,11 @@ hinv); SYSID saying no FPU (t_pic, the PROM's hinv).
   them on the Tab5's slow CPU.
 - **The WD33C93A's FIFO is larger** (512 bytes, not 12): data in from the
   target waits there for the DMA channel; the HPC moves whole runs.
-- **ATN**: the targets have no ATN line, so the chip takes a target
-  waiting for its command while ATN is asserted as still in MESSAGE OUT
-  (SCSI-2's rule): the PROM's SDTR after its Identify gets MESSAGE REJECT.
+- **ATN**: the chip drives the targets' ATN line (esp32emu's
+  scsi_attention()): held, a target stays in MESSAGE OUT between
+  messages, so the PROM's SDTR after its Identify reaches it and gets
+  MESSAGE REJECT. (Before esp32emu had the line, wd33c93.c took a target
+  waiting for its command under ATN as still in MESSAGE OUT.)
 - **Ethernet as an empty segment**: sash and IRIX probe the Seeq 8003; it
   and HPC1.5's channels are emulated, frames going nowhere, until phase 7
   brings a host network.

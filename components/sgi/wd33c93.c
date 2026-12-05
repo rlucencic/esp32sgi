@@ -45,17 +45,21 @@ static uint8_t mci(scsi_phase_t p)
     }
 }
 
-/* The phase the target requests. A SCSI-2 target stays in (or goes to)
- * MESSAGE OUT while the initiator asserts ATN; esp32emu's targets go to
- * COMMAND after IDENTIFY whatever ATN says (scsi.h has no ATN line), so a
- * target waiting for its command while we assert ATN is taken as still in
- * MESSAGE OUT: the rest of the messages (the PROM's SDTR after its
- * Identify) go to it, scsi_message_out() taking them in any phase
- */
+/* The phase the target requests */
 static scsi_phase_t bus_phase(const wd33c93_t *w)
 {
-    scsi_phase_t p = w->t->phase;
-    return w->atn && p == SCSI_PHASE_COMMAND ? SCSI_PHASE_MSG_OUT : p;
+    return w->t->phase;
+}
+
+/* The ATN line: the target stays in (or goes to) MESSAGE OUT while it's
+ * asserted (scsi_attention(); the PROM's SDTR after its Identify)
+ */
+static void set_atn(wd33c93_t *w, bool on)
+{
+    w->atn = on;
+    if (w->connected && w->t) {
+        scsi_attention(w->t, on);
+    }
 }
 
 static uint64_t us(const wd33c93_t *w, uint64_t n)
@@ -368,7 +372,7 @@ static void sat(wd33c93_t *w)
                 unexpected(w, ph);
                 return;
             }
-            w->atn = false;                             /* (negated as the Identify goes) */
+            set_atn(w, false);                          /* (negated as the Identify goes) */
             scsi_message_out(t, (uint8_t)(0x80 | (w->reg[R_SOURCE] & 0x80 ? 0x40 : 0) | (w->reg[R_LUN] & 7)));
             w->cursor += bytes_time(w, 1);
             w->reg[R_PHASE] = 0x20;
@@ -487,7 +491,7 @@ static void xfer(wd33c93_t *w)
             w->wait = WD_WAIT_NONE;
             if (ph == SCSI_PHASE_MSG_OUT) {
                 if (w->count == 1) {
-                    w->atn = false;                     /* negated before the last byte (7.4.4) */
+                    set_atn(w, false);                  /* negated before the last byte (7.4.4) */
                 }
                 took(w, 1);
                 scsi_message_out(t, w->data);
@@ -580,7 +584,7 @@ static bool select_target(wd33c93_t *w, bool atn, uint64_t now)
     if (id != w->own_id && t && scsi_select(t, atn)) {
         w->connected = true;
         w->t = t;
-        w->atn = atn;
+        set_atn(w, atn);
         w->ack = false;
         w->req_seen = false;
         w->dbr = false;
@@ -630,7 +634,7 @@ static void command(wd33c93_t *w, uint8_t cmd, uint64_t now)
         break;
     case C_ATN:
         if (w->connected) {
-            w->atn = true;                              /* (esp32emu's targets see no ATN line: kept, sent with the next selection's messages) */
+            set_atn(w, true);                           /* (the target goes to MESSAGE OUT before its command) */
         }
         break;
     case C_NACK:

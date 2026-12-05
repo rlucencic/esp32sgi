@@ -386,15 +386,23 @@ Left in phase 5:
   "Open". sgi_host reports the entries when it happens.
 - inst's rqs (requickstart) at quit stalled at 24% (libInventor) with 16
   and 32 MB; skip_rqs avoids it. Slow or stuck: not settled.
-- esp32emu's targets have no ATN line: wd33c93.c takes a target waiting
-  for its command while ATN is held as still in Message Out (the PROM's
-  SDTR); a change to scsi.h would be cleaner (the report to the main
-  session).
+- ATN: the WD33C93A drives esp32emu's targets' ATN line
+  (scsi_attention(), since 2026-12-05); a target never asserts REQ for a
+  message out on its own (Assert ATN mid-transfer isn't seen until the
+  next phase change).
 - Disconnection and reselection (esp32emu's targets never disconnect),
   synchronous transfers (the register kept, transfers asynchronous),
   target mode.
 - The SCSI timing: the bus at 4 MB/s, the drives' seek and rotation not
   counted (the targets' busy_us is there).
+
+The web page (2026-12-05, the user's request): each drive's free space
+(esp32emu's diskspace: a disk's or CD's EFS partitions, a floppy's FAT;
+counted at insert and a second after a drive's writes stop: the installed
+disk's 708584 KB free of 960914 KB equals IRIX's df at the same moment,
+the CD's 10201 of 478080 KB too) and a Free RAM row (IRIX's freemem of
+physmem, from Disk 1's /unix symbols, once the running kernel's first
+instructions match that /unix; sdlsgi headless: "24076 KB of 32768 KB").
 
 ### Phase 6 — Graphics and peripherals
 - [ ] Framebuffer.

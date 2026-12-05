@@ -11,11 +11,12 @@ MIPS    := ../../mips
 SGI     := ..
 Z8530   ?= ../../../../esp32emu/components/z8530
 SCSI    ?= ../../../../esp32emu/components/scsi
+DISKSPACE ?= ../../../../esp32emu/components/diskspace
 BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include
-CHIPS   := $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c
-MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
+CHIPS   := $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
+MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
 HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
@@ -29,9 +30,9 @@ $(BUILD)/chips_test: chips_test.c $(CHIPS) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) chips_test.c $(CHIPS) -o $@
 
-$(BUILD)/storage_test: storage_test.c $(SGI)/sgi_storage.c $(SGI)/sgi_drives.c $(SCSI)/scsi.c $(HDRS)
+$(BUILD)/storage_test: storage_test.c $(MACHINE) $(HDRS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) storage_test.c $(SGI)/sgi_storage.c $(SGI)/sgi_drives.c $(SCSI)/scsi.c -o $@
+	$(CC) $(CFLAGS) -frounding-math storage_test.c $(MACHINE) -lm -o $@
 
 $(BUILD)/machine_test: machine_test.c $(MACHINE) $(HDRS)
 	@mkdir -p $(BUILD)

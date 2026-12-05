@@ -101,9 +101,17 @@ class Machine:
             self._read(min(end - time.time(), 1.0))
 
     def close(self):
+        """stdin closed (sgi_host ends a second of machine time later), its
+        last output (the state, SGI_DIS) read"""
         try:
             self.p.stdin.close()
         except OSError:
+            pass
+        end = time.time() + 30
+        try:
+            while time.time() < end:
+                self._read(1.0)
+        except EOFError:
             pass
         try:
             self.p.wait(timeout=30)

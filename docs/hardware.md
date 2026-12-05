@@ -622,6 +622,21 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   (2026-12-05). The IP12 PROM's hinv calls it "SCSI Disk: Controller 0,
   ID 3, removable media".
 
+## IRIX's kernel and filesystems, as the web page reads them
+
+- IRIX 5.3's /unix (on the root EFS) is MIPS ECOFF (file magic 0x0160,
+  symbolic header 0x7009), not ELF; its external symbols give physmem
+  (0x801416D0), maxmem (0x801416D8) and freemem (0x801416DC) for the
+  installed kernel, all in 4 KB pages: 4096, 3662 and 2080 in a 16 MB
+  machine at its shell, while `sar -r` showed freemem 1980-1996 a moment
+  before (2026-12-05). Autoconfig relinks /unix, so the addresses are
+  looked up again when the running kernel's first instructions stop
+  matching the file's.
+- EFS's free count (esp32emu's diskspace_efs: the cylinder groups' free
+  data blocks) equals IRIX's `df -k` "avail" and its size df's "kbytes":
+  708584 of 960914 KB on the installed disk, counted on a copy made right
+  after `sync; df` (2026-12-05); the CD's 10201 of 478080 KB likewise.
+
 ## Where the IP12 PROM and IRIX are
 
 (Downloaded 2026-12-05, outside git: MAME's `indigo` set; the Jul 9 Rev C

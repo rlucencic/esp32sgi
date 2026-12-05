@@ -36,6 +36,9 @@
  *   register (polled I/O: DBR); the other phases always through the data
  *   register.
  *
+ * ATN through scsi_attention(): the target stays in MESSAGE OUT while it is
+ * held (the PROM sends Identify and SDTR in one Transfer Info).
+ *
  * Not here: being selected or reselected (target mode: the Wait-For-Select,
  * Reselect, Send and Receive commands give "invalid command" 0x40), a
  * target's disconnection in the middle of a command (esp32emu's targets

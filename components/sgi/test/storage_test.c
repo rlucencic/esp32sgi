@@ -7,11 +7,32 @@
  *
  *   build/storage_test [scratch folder]
  */
+#define _FILE_OFFSET_BITS 64
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "sgi_storage.h"
+#include "irix_kernel.h"
+
+static bool file_read(void *ctx, uint64_t off, void *buf, uint32_t len)
+{
+    FILE *f = ctx;
+    return fseeko(f, (off_t)off, SEEK_SET) == 0 && fread(buf, 1, len, f) == len;
+}
+
+bool storage_test_kernel(const char *path, irix_kernel_t *k);
+bool storage_test_kernel(const char *path, irix_kernel_t *k)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    const irix_disk_t d = { .read = file_read, .ctx = f };
+    bool ok = irix_kernel_find(&d, k);
+    fclose(f);
+    return ok;
+}
 
 static int s_failed, s_checks;
 
@@ -92,6 +113,22 @@ int main(int argc, char **argv)
     CHECK("ejected: Disk 1 off the bus", scsi_present(bus[1]), 0);
     remove(disk);
     remove(floppy);
+
+    /* An installed IRIX disk, if one is given (SGI_TEST_IRIX_DISK, not in
+       git): its free space as IRIX's df counts it, /unix's memory counters */
+    const char *irix = getenv("SGI_TEST_IRIX_DISK");
+    if (irix && sgi_storage_insert(SGI_DRIVE_DISK1, irix)) {
+        uint64_t free_bytes, size = sgi_storage_space(SGI_DRIVE_DISK1, &free_bytes);
+        printf("  IRIX disk: %llu KB free of %llu KB (EFS's own count)\n", (unsigned long long)(free_bytes >> 10),
+               (unsigned long long)(size >> 10));
+        CHECK("IRIX disk: its free space counted", size > 0 && free_bytes < size, 1);
+        irix_kernel_t k;
+        extern bool storage_test_kernel(const char *path, irix_kernel_t *k);
+        CHECK("IRIX disk: /unix's symbols", storage_test_kernel(irix, &k), 1);
+        printf("  /unix: physmem %08X freemem %08X maxmem %08X start %08X\n", (unsigned)k.physmem,
+               (unsigned)k.freemem, (unsigned)k.maxmem, (unsigned)k.start);
+        sgi_storage_eject(SGI_DRIVE_DISK1);
+    }
     printf("storage: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

@@ -118,9 +118,10 @@ it happens and on SIGUSR1; the three runs after it didn't meet it.
 
 ## Bugs the install found (2026-12-05)
 
-- The PROM's SDTR after IDENTIFY with ATN held: esp32emu's targets go to
-  COMMAND after IDENTIFY; the WD33C93A now treats a target waiting for its
-  command while ATN is asserted as still in Message Out (wd33c93.c).
+- The PROM's SDTR after IDENTIFY with ATN held: esp32emu's targets went
+  to COMMAND after IDENTIFY; the WD33C93A first took a target waiting for
+  its command while ATN is asserted as still in Message Out, now it drives
+  the targets' ATN line (scsi_attention(), added to esp32emu for this).
 - sash probed the Seeq 8003 (a bus error then): the Ethernet chip and
   HPC1.5's channels are emulated as a segment with no other station.
 - The kernel writes the parallel port's register at 0x1FB80135: latches.

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "diskspace.h"
+#include "irix_kernel.h"
 #include "sgi_storage.h"
 
 typedef struct {
@@ -16,9 +18,16 @@ typedef struct {
     bool wp;
     uint64_t bytes;
     char path[256];
+    /* free space: counted at insert and a second after the writes stop */
+    volatile bool space_known;
+    volatile uint64_t space_free, space_size;
+    uint32_t space_writes;
+    bool space_waiting;
 } slot_t;
 
 static slot_t s_slot[SGI_STORAGE_DRIVES];
+static irix_kernel_t s_kernel;                          /* Disk 1's /unix */
+static volatile bool s_kernel_stale;                    /* the running kernel isn't it: look again */
 static uint8_t *s_bounce;
 static size_t s_bounce_bytes;
 
@@ -87,6 +96,46 @@ static bool image_write(void *ctx, uint64_t offset, const void *buf, uint32_t by
     return true;
 }
 
+static bool space_read(void *ctx, uint64_t offset, void *buf, uint32_t len)
+{
+    return image_read(ctx, offset, buf, len);
+}
+
+/* The free space as the image's filesystems count it */
+static void space_count(int drive)
+{
+    slot_t *s = &s_slot[drive];
+    s->space_writes = s->t.writes;
+    s->space_waiting = false;
+    s->space_known = false;
+    if (s->fd < 0) {
+        return;
+    }
+    const diskspace_disk_t d = { .read = space_read, .ctx = s, .size = s->bytes };
+    diskspace_t out;
+    bool ok = s_kinds[drive] == SGI_DRIVE_FLOPPY ? diskspace_fat_disk(&d, &out) : diskspace_sgi_disk(&d, &out);
+    if (ok) {
+        s->space_free = out.free;
+        s->space_size = out.size;
+        s->space_known = true;
+    }
+}
+
+/* Disk 1's /unix and its memory counters */
+static void kernel_find(void)
+{
+    irix_kernel_t k;
+    slot_t *s = &s_slot[SGI_DRIVE_DISK1];
+    const irix_disk_t d = { .read = space_read, .ctx = s };
+    s_kernel.ok = false;
+    if (s->fd >= 0 && irix_kernel_find(&d, &k)) {
+        k.ok = false;
+        s_kernel = k;
+        s_kernel.ok = true;
+    }
+    s_kernel_stale = false;
+}
+
 /* A removable drive is on the bus with or without a medium */
 static void attach_empty(int drive)
 {
@@ -147,6 +196,10 @@ void sgi_storage_eject(int drive)
     s->fd = -1;
     s->path[0] = 0;
     s->bytes = 0;
+    s->space_known = false;
+    if (drive == SGI_DRIVE_DISK1) {
+        s_kernel.ok = false;
+    }
     if (s_kinds[drive] == SGI_DRIVE_DISK) {
         scsi_init(&s->t);                               /* (off the bus) */
     } else {
@@ -187,6 +240,87 @@ bool sgi_storage_insert(int drive, const char *path)
     }
     const scsi_io_t io = { .read = image_read, .write = image_write, .ctx = s };
     scsi_medium(&s->t, &io, s->bytes, wp);
+    space_count(drive);                                 /* (the emulation is paused while drives change) */
+    if (drive == SGI_DRIVE_DISK1) {
+        kernel_find();
+    }
+    return true;
+}
+
+const scsi_target_t *sgi_storage_target(int drive)
+{
+    return drive >= 0 && drive < SGI_STORAGE_DRIVES ? &s_slot[drive].t : NULL;
+}
+
+uint64_t sgi_storage_space(int drive, uint64_t *free_bytes)
+{
+    if (drive < 0 || drive >= SGI_STORAGE_DRIVES || !s_slot[drive].space_known) {
+        *free_bytes = 0;
+        return 0;
+    }
+    *free_bytes = s_slot[drive].space_free;
+    uint64_t size = s_slot[drive].space_size;
+    return s_slot[drive].space_known ? size : 0;
+}
+
+void sgi_storage_poll(uint64_t now_us)
+{
+    static uint64_t last, last_kernel;
+    if (now_us - last < 1000000) {
+        return;
+    }
+    last = now_us;
+    for (int d = 0; d < SGI_STORAGE_DRIVES; d++) {
+        slot_t *s = &s_slot[d];
+        if (s->fd < 0) {
+            continue;
+        }
+        if (s->t.writes != s->space_writes) {
+            s->space_writes = s->t.writes;
+            s->space_waiting = true;                    /* (counted the second after the writes stop) */
+        } else if (s->space_waiting) {
+            space_count(d);
+        }
+    }
+    if (s_kernel_stale && now_us - last_kernel >= 10000000) {   /* (at most every 10 s: /unix is read) */
+        last_kernel = now_us;
+        kernel_find();
+    }
+}
+
+static uint32_t peek32(const ip12_t *m, uint32_t va)
+{
+    uint32_t w = 0;
+    for (int i = 0; i < 4; i++) {
+        int b = ip12_peek(m, va + (uint32_t)i);
+        if (b < 0) {
+            return 0;
+        }
+        w = w << 8 | (uint32_t)b;
+    }
+    return w;
+}
+
+bool sgi_storage_irix_memory(const ip12_t *m, uint32_t *free_kb, uint32_t *total_kb, uint32_t *user_kb)
+{
+    if (!s_kernel.ok) {
+        return false;
+    }
+    irix_kernel_t k = s_kernel;
+    for (int i = 0; i < 16; i++) {                      /* the kernel in memory is that /unix */
+        if (ip12_peek(m, k.start + (uint32_t)i) != k.text[i]) {
+            s_kernel_stale = true;
+            return false;
+        }
+    }
+    uint32_t phys = peek32(m, k.physmem), free_pages = peek32(m, k.freemem);
+    uint32_t user = k.maxmem ? peek32(m, k.maxmem) : 0;
+    if (phys == 0 || phys > (256u << 20) / 4096 || free_pages > phys || user > phys) {
+        return false;                                   /* (not running yet, or not these figures) */
+    }
+    *total_kb = phys * 4;
+    *free_kb = free_pages * 4;
+    *user_kb = user * 4;
     return true;
 }
 
