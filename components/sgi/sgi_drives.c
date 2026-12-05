@@ -38,7 +38,7 @@ void sgi_drive_for(sgi_drive_kind_t kind, uint64_t bytes, scsi_drive_t *d)
         d->revision = "0272";
         d->block = 512;
         return;
-    case SGI_DRIVE_FLOPPY:
+    case SGI_DRIVE_FLOPPY:                              /* (IRIX's smfd goes by the vendor; the product is ours) */
         d->type = SCSI_REMOVABLE;
         d->vendor = "TEAC";
         d->product = "FC-1     HF   07";

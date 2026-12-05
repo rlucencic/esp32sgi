@@ -125,8 +125,8 @@ Research the SGI Indy system architecture rather than assuming generic MIPS hard
 - [x] Support original SGI PROM firmware. (4.0.1 Rev C, Jul 9 1992: to its command monitor)
 - [x] Implement firmware console output. (serial port 1: SCC 1's channel B)
 - [x] Implement PROM environment variables. (the 93CS56 NVRAM: setenv kept across runs, the PROM's checksum)
-- [ ] Implement boot-device selection.
-- [ ] Implement booting from SCSI disk images.
+- [x] Implement boot-device selection. (the PROM's `boot -f dksc(c,id,part)file`, its menu's Install System Software: phase 5)
+- [x] Implement booting from SCSI disk images. (sash from a CD's and a disk's volume header; IRIX's miniroot: phase 5)
 - [x] Support firmware diagnostics where practical. (the PROM's power-on diagnostics run; what they report: phase 4 below)
 
 Document how to obtain legally usable firmware. Do not distribute copyrighted ROM images.
@@ -135,14 +135,16 @@ Document how to obtain legally usable firmware. Do not distribute copyrighted RO
 
 Implement SCSI storage support sufficient for IRIX installation and operation.
 
-- [ ] SCSI controller emulation.
-- [ ] SCSI disk identification.
-- [ ] Basic SCSI command implementation.
-- [ ] Raw disk-image support.
-- [ ] Disk geometry and capacity handling.
-- [ ] Bootable disk support.
-- [ ] CD-ROM image support.
-- [ ] Removable media support where practical.
+Ticked for the IP12 (2026-12-05; phase 5 below says how they were checked):
+
+- [x] SCSI controller emulation. (the WD33C93A as an initiator, HPC1.5's SCSI DMA)
+- [x] SCSI disk identification. (esp32emu's SCSI targets: INQUIRY as SGI's drives, sgi_drives.c)
+- [x] Basic SCSI command implementation. (esp32emu's components/scsi)
+- [x] Raw disk-image support. (read and written in place: sgi_storage.c)
+- [x] Disk geometry and capacity handling. (the ST1480N's and ST11200N's in the mode pages; fx labels them)
+- [x] Bootable disk support. (fx's label, sash in the volume header)
+- [x] CD-ROM image support. (512-byte blocks, as the Indigo's drives were jumpered)
+- [x] Removable media support where practical. (the floppy: a TEAC removable drive, IRIX 5.3's smfd reads a 1.44 MB image; the CD-ROM's disc changes with UNIT ATTENTION)
 
 ## 7. Graphics subsystem
 
@@ -189,9 +191,9 @@ Networking should not be required for the initial firmware boot milestone.
 Prioritize original SGI operating systems.
 
 - [ ] Boot SGI PROM.
-- [ ] Boot IRIX from a disk image.
-- [ ] Support IRIX installation.
-- [ ] Test IRIX 5.x.
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5)
+- [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
+- [ ] Test IRIX 5.x. (5.3 boots, logs in, reads a floppy; the window system, network and audio not yet)
 - [ ] Test IRIX 6.x.
 - [ ] Test X Window System.
 - [ ] Test desktop environment and standard utilities.
@@ -322,14 +324,14 @@ second: the interpreter's real test comes with it.
 - [x] PROM execution. (all three of MAME's Indigo dumps to their command monitor: 4.0.1 Rev C Jul 9 1992, Rev D Mar 24 1992, Rev C Feb 14 1992)
 - [x] Serial console. (the Z85C30s: esp32emu's z8530; serial port 1 is SCC 1's channel B, 9600 baud from RTxC's 3.6864 MHz; on the Tab5 and in sdlsgi the screen is a terminal on it)
 - [x] Firmware diagnostics. (they run; they report the keyboard missing, and, with diskless=0 and no disks, the SCSI devices: both true of the machine as emulated)
-- [ ] Boot selection. (needs SCSI targets: phase 5)
+- [x] Boot selection. (phase 5)
 
 What the PROM prints now, from a new NVRAM (the console on serial port 1):
 
     Running power-on diagnostics...
-    SCSI device/cable diagnostic               *FAILED*
-            Check or replace:  Disk, Floppy, CDROM, or SCSI Cable
-    Keyboard/Mouse diagnostic                  *FAILED*
+    SCSI device/cable diagnostic               *FAILED*     (no drives;
+            Check or replace:  Disk, Floppy, CDROM, or SCSI Cable  passes
+    Keyboard/Mouse diagnostic                  *FAILED*      with a disk)
             Check or replace:  CPU board
     Diagnostics failed.
     [Press any key to continue.]
@@ -338,16 +340,56 @@ What the PROM prints now, from a new NVRAM (the console on serial port 1):
 Left in phase 4:
 - The SGI keyboard and mouse on SCC 0 (phase 6 in the brief; the PROM's
   Keyboard/Mouse diagnostic fails without them).
-- SCSI targets behind the WD33C93A (phase 5) and HPC1.5's SCSI DMA.
 - The DSP56001 (its SRAM is memory; the PROM finds no audio processor).
 - The DP8573A's interrupt output (where INTR goes on the IP12 isn't known).
 
 ### Phase 5 — Storage and IRIX
-- [ ] SCSI controller.
-- [ ] Disk images.
-- [ ] CD-ROM images.
-- [ ] IRIX boot.
-- [ ] IRIX installation.
+Under way (2026-12-05, the user's request: "floppy disk and SCSI support
+next, creation of blank hard disk images, and then installation of the
+appropriate OS"). The WD33C93A as an initiator on esp32emu's SCSI targets
+(`components/scsi`, shared with esp32sun), HPC1.5's SCSI DMA chains, the
+drives SGI fitted (sgi_drives.c), the drives on images in both hosts
+(sgi_storage.c: the Tab5's SD card `sgi/`, sdlsgi's `~/sdlemu/sgi`, blank
+disks the size of SGI's ST11200N and ST1480N), the Seeq 8003 (a segment
+with no other station) and the parallel port's latches IRIX touches.
+Checked: chips_test (the WD33C93A on a real target: Select-And-Transfer
+with DMA, a channel stopping and resuming, a short data phase resumed at
+0x46, polled I/O, Transfer Info in every phase, the PROM's SDTR), t_scsi
+(HPC1.5's chain of two descriptors, INT2, a write), six planted bugs each
+caught; the PROM's SCSI diagnostic passes with a disk, hinv lists the
+disk, the floppy drive and the CD-ROM (host, sdlsgi headless); sash and fx
+from IRIX 5.3's CD, fx labels a blank disk, Install System Software boots
+the miniroot, inst installs the default selections, and IRIX 5.3 boots
+from the disk to its login prompt in 16 MB: uname, hinv, df, a floppy
+image read through smfd, a clean shutdown (docs/irix-install.md,
+tools/irix_install.py; the image in ~/Development/sgi-dl/2026-12-05/
+installed/, not in git). Built for the Tab5, not flashed (the main
+session has the board).
+- [x] SCSI controller.
+- [x] Disk images.
+- [x] CD-ROM images.
+- [x] IRIX boot. (5.3)
+- [x] IRIX installation. (5.3, 16 MB: inst's skip_rqs)
+
+Left in phase 5:
+- The floppy: SGI's were TEAC drives behind a SCSI bridge (the FRU list's
+  FD-235HS; the standalone's and kernels' device table says "TEAC"); with
+  vendor "TEAC" IRIX 5.3's smfd takes ours as a 720K/1.44M floppy and
+  reads it. Its product string ("FC-1 HF 07") is ours; writing and
+  formatting (mkfp) not tried; 720 KB images not tried.
+- The PROM's power-on diagnostics fail without the SGI keyboard, so it
+  waits for a key before the menu (no autoboot): phase 6's keyboard.
+- IRIX's first boots on the host reconfigure the kernel while sgi_host's
+  clock starts at the same time each run (SGI_TIME=now avoids it).
+- esp32emu's targets have no ATN line: wd33c93.c takes a target waiting
+  for its command while ATN is held as still in Message Out (the PROM's
+  SDTR); a change to scsi.h would be cleaner (the report to the main
+  session).
+- Disconnection and reselection (esp32emu's targets never disconnect),
+  synchronous transfers (the register kept, transfers asynchronous),
+  target mode.
+- The SCSI timing: the bus at 4 MB/s, the drives' seek and rotation not
+  counted (the targets' busy_us is there).
 
 ### Phase 6 — Graphics and peripherals
 - [ ] Framebuffer.

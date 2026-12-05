@@ -6,8 +6,10 @@ R3000 (IP12: a 33 MHz R3000A, MIPS I, IRIX 4.0.5-5.3) first, the Indy
 user's brief is `TODO.md` (written for the Indy); their direction
 (2026-12-04): the Tab5 first, then SDL; faster and later CPUs later; the
 Indigo R3000 first (their choice), named esp32sgi and sdlsgi. Where it
-stands: the IP12's boot PROM runs to its command monitor on serial port 1
-(phases 1-3 done, 4 under way: `TODO.md`). The plan:
+stands: the IP12's boot PROM runs to its command monitor on serial port 1,
+SCSI disks, the CD-ROM and the floppy work, IRIX 5.3 installs from its CD
+and boots to its login prompt in 16 MB on the host (phases 1-3 done, 4 and
+5 under way: `TODO.md`). The plan:
 `docs/plan.md` (`docs/next-prompt.md` briefed phase 2, the CPU: done 2026-12-05); the hardware with sources: `docs/hardware.md` (the IP12's
 part first, the Indy's after; the documents' text in
 `~/Development/sgi-dl/2026-12-04/docs/`).
@@ -34,17 +36,29 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 - `flash` also writes `roms/ip12prom.bin` (not in git: `roms/README.md`;
   either byte order) to the `prom_ip12` partition. The Tab5 is shared with
   the other projects: flashing ends the user's session, say so first.
-- NVS namespace `sgi`: `model`, `ram_mb`, `nvram` (the 93CS56's 256 bytes).
-- Needs esp32emu's `z8530` and `term` components (shared with esp32sun).
+- NVS namespace `sgi`: `model`, `ram_mb`, `nvram` (the 93CS56's 256 bytes);
+  `sgidisks` the drives' images (esp32emu's disks.c).
+- Needs esp32emu's `z8530`, `term` and `scsi` components (shared with
+  esp32sun).
+- Drives: images in the SD card's `sgi/` folder (sdlsgi: `~/sdlemu/sgi`):
+  Disk 1 at SCSI ID 1, Disk 2 at 2, the CD-ROM at 4 (512-byte blocks), the
+  floppy at 3; blank disks the size of SGI's ST11200N (1.05 GB) and ST1480N
+  (426 MB) from the disks page. IRIX's install: `docs/irix-install.md`,
+  `tools/irix_install.py`.
 - The PROM on the host: `make -C components/sgi/host`, then
   `components/sgi/host/build/sgi_host roms/ip12prom.bin [ms]` (serial port 1
   on stdout; SGI_TRACE, SGI_TRACE_AT, SGI_RING, SGI_STOP, SGI_IO=<lo>-<hi>,
-  SGI_EXC, SGI_NVRAM=<file>, SGI_NVRAM_ERASED, SGI_TYPE=<ms>:<text>;...:
-  host_main.c). The menu after its diagnostics at ~31 s machine time:
+  SGI_EXC, SGI_EXCSTOP=<code>[:<pc>], SGI_DIS=<va>:<n>, SGI_NVRAM=<file>,
+  SGI_NVRAM_ERASED, SGI_TYPE=<ms>:<text>;..., SGI_SCSI<id>=disk|cdrom|floppy:
+  <image>, SGI_SCSI_TRACE, SGI_STDIN (stdin typed into port 1), SGI_FAST (no
+  trace hook, ~2x): host_main.c). Typed input at fixed machine times
+  (SGI_TYPE) makes a run repeat exactly; SGI_STDIN from a script doesn't. The menu after its diagnostics at ~31 s machine time:
   `SGI_TYPE='31000:\r;33000:5\r;35000:hinv\r'` reaches the command
   monitor in ~3 s on the PC.
 - Tests: `make -C components/sgi/test test` (prom_test; chips_test: the
-  8254, DP8573A, 93CS56, WD33C93A; machine_test: test PROMs `t_*.S`, MIPS I
+  8254, DP8573A, 93CS56, WD33C93A (alone and as an initiator on esp32emu's
+  SCSI targets); machine_test: test PROMs `t_*.S` (t_scsi: HPC1.5's SCSI
+  DMA chain), MIPS I
   assembled by LLVM, conventions in `prom.h`, and the real PROM to hinv
   when `roms/ip12prom.bin` is there); the CPU's
   `make -C components/mips/test test` (LLVM 18 at /usr/lib/llvm-18/bin;
@@ -60,11 +74,12 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 | Path | What |
 |---|---|
-| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS, the screen a terminal on serial port 1 (esp32emu's `term`, the keyboard typing into it), the console's `T` (type) and `Y` (port 1's output), status |
+| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS, the screen a terminal on serial port 1 (esp32emu's `term`, the keyboard typing into it), the console's `T` (type) and `Y` (port 1's output), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5) |
-| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (no SCSI targets yet); `host/` sgi_host; `test/` |
+| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts); `host/` sgi_host; `test/` |
 | `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
-| `docs/` | The plan, the hardware reference |
+| `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot), `sgi_expect.py` (sgi_host as a terminal) |
+| `docs/` | The plan, the hardware reference, `irix-install.md` |
 
 ## Lessons
 
@@ -76,6 +91,15 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   `ip12`, `pit8254`; esp32emu's `z8530` has its own); a new hot file goes
   there too. Check with `riscv32-esp-elf-nm` that `mips_step` is at
   0x4FFxxxxx, not 0x48xxxxxx.
+
+- **Read how the OS's handler uses what the CPU leaves it**: the R3000
+  takes an interrupt only at an instruction whose fetch was translated
+  (its ALU stage comes after its IF), and IRIX 5.3's interrupt handler
+  reads the interrupted instruction through k0 on that assumption. Taking
+  the interrupt before the fetch let a TLB refill overwrite k0 in the
+  handler: the miniroot panicked (2026-12-05). Exception priority tables
+  rank exceptions of different instructions in the pipe; for one
+  instruction its fetch comes first.
 
 ## Working with the user
 

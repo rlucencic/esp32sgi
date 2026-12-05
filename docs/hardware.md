@@ -336,7 +336,34 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
 - SCSI control: 0 reset, 1 flush, 4 direction (1 = device to memory), 7
   start DMA/active; writing the next-descriptor register loads the first
   descriptor; the channel stops at a buffer with end of chain [MAME
-  hpc1.cpp; NB hpcreg.h].
+  hpc1.cpp; NB hpcreg.h]. The reset bit resets the channel "and ext.
+  controller" (the WD33C93A: NetBSD's wdsc_match then reads INT in the
+  ASR) [NB hpcreg.h, wdsc.c]; a flush drains the FIFO and ACTIVE drops
+  (NetBSD's hpcdma_flush waits for it) [NB hpcdma.c]. NetBSD's HPC1 SCSI
+  registers: 0x88 byte count, 0x8C current buffer, 0x90 next descriptor,
+  0x94 control, 0x98 "DMA configuration" (MAME: "scsi pointer register"),
+  0x9C the device FIFO pointer [NB hpcreg.h]. IRIX 5.3's sash reads 0x98's
+  low 7 bits (as a halfword) after each transfer and does more when they
+  aren't 0 [PROM: sash at 0x8070A910]; the emulator reads it 0 (its FIFO
+  is always empty). Emulated (2026-12-05): DMA moves at once, the
+  WD33C93A's FIFO holding what the channel can't take yet; to or from an
+  address with no memory: writes dropped, reads all ones (ours).
+- Ethernet (NetBSD's if_sq.c for HPC1): transmit descriptors are the byte
+  count (31 end of packet, 15 interrupt when done), the buffer (31 end of
+  chain), the next; writing 0x34 with bit 22 starts the channel, which
+  leaves the next descriptor register at the first descriptor not done
+  (the driver reclaims up to it); the Seeq's transmit status shows in 0x34
+  bits 23:16, the receive status in 0x38 bits 15:8; receive descriptors
+  carry an OWN bit (30); 0x3C bit 1 reads the interrupt pending and a 1
+  written clears it; NetBSD's reset writes 3 then 0, the PROM and sash 5
+  then 4 (bit 2: NetBSD "external loopback", MAME "normal": a
+  contradiction, not modelled) [NB if_sq.c, hpcreg.h; PROM]. Emulated as a
+  segment with no other station: frames go out with no collision, none
+  arrive (ours, until a host network: TODO.md).
+- 0x130-0x13F: the parallel port's external registers (NetBSD's
+  HPC1_LPT_DEVREGS at 0x132, one byte) [NB hpcreg.h]; IRIX 5.3's kernel
+  writes 0x1FB80135 (0, then 3) at boot. Emulated as byte latches (ours: no
+  printer).
 - The PBUS: 20-bit address, 16-bit data; PROM, DUARTs, clock, the DSP (a
   PBUS master) and its SRAM [MAME hpc1.cpp].
 - Audio: a Motorola DSP56001 at 20 MHz with 32K x 24 SRAM [MAME]; HPC1's
@@ -390,8 +417,11 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   status (bit 6 register select between the control bank and the
   counters), the counters 0x05 1/100 s ... 0x0B year, 0x0E day of week,
   compare RAM 0x13-0x18, time save 0x19-; BCD [DP; NB dev/dp8573areg.h].
-- Year: IRIX's base is 1940; years before 1985 are stored as year - 1970
-  [NB sgimips/clockvar.h].
+- Year: NetBSD's base is 1940, years before 1985 stored as year - 1970
+  [NB sgimips/clockvar.h]. IRIX 5.3 reads the counter as years since
+  1970: with 86 (2026 by NetBSD's rule) its miniroot showed "Fri Oct 29
+  10:32:49 PDT 1920", 2056 wrapped in 32 bits; with 56 the right date
+  (2026-12-05). The emulator stores year - 1970.
 - NVRAM: a 93C56 serial EEPROM (128 x 16) on HPC1's aux register [MAME
   ip12.cpp; NB sgimips/arcemu.h; 93C56]. Read: 11-bit command 0xC000 | (n
   << 5) (start, READ, 8-bit address), then 17 clocks for a dummy 0 and 16
@@ -528,11 +558,23 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   graphics with the logo [NB arcemu.c]; graphics needs a keyboard [NB
   arcemu.c comment].
 - Boot from SCSI (MAME's IRIX install recipe, CD-ROM at ID 4): `boot -f
-  dksc(0,4,8)sashIP12`, `boot -f dksc(0,4,7)stand/fx.IP12 --x` to label the
-  disk, then the menu's "Install System Software"; `setenv bootmode d` for
-  diagnostic output [MAME ip12.cpp]. Names are `dksc(ctlr,id,partition)`;
-  partition 8 is the volume header, which holds sash; the disk label is the
-  SGI volume header (below, shared with the Indy) [NB sys/bootblock.h].
+  dksc(0,4,8)sashIP12`, then from sash `boot -f dksc(0,4,7)stand/fx.IP12
+  --x` to label the disk, then the menu's "Install System Software";
+  `setenv bootmode d` for diagnostic output [MAME ip12.cpp]. Names are
+  `dksc(ctlr,id,partition)`; partition 8 is the volume header, which holds
+  sash; the disk label is the SGI volume header (below, shared with the
+  Indy) [NB sys/bootblock.h]. The PROM itself reads only the volume
+  directory (`dksc(0,4,7)stand/fx.IP12` from the PROM: "no volume header
+  on device"); sash reads EFS [PROM, 2026-12-05]. The steps that work
+  here: docs/irix-install.md.
+- The PROM's SCSI as traced (2026-12-05) [PROM]: per device INQUIRY
+  (allocation 0, then 36), TEST UNIT READY, MODE SENSE all pages (0xFE
+  bytes: a shorter reply ends the data phase early, 0x4B, resumed at 0x46),
+  READ(10) of block 0 (the volume header), READ CAPACITY, then
+  Select-With-ATN and one Transfer Info of six bytes: IDENTIFY (0x80) and
+  SDTR (01 03 01 period offset) with ATN held. A target that answers
+  MESSAGE REJECT stays asynchronous; the PROM then sends INQUIRY by
+  Transfer Info and reads status and Command Complete the same way.
 
 ## IRIX on the IP12
 
@@ -545,6 +587,40 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   with under 128 MB [SGI12]. MAME installs IRIX 4.0.5 and 5.3 on the
   `indigo` set (with the window system turned off, LG1 being incomplete)
   [MAME ip12.cpp].
+
+## Drives (IP12)
+
+- SGI's Indigo technical report: internal 3.5" disks of 236 MB, 432 MB or
+  1.2 GB, a 1.44 MB floppy, a 600 MB CD-ROM (150 KB/s), DAT and QIC tapes;
+  three internal bays, one narrow SCSI channel, up to 7 devices [IFTR:
+  https://archive.irixnet.org/sgistuff/hardware/systems/documents/IndigoFamilyTR-2.html;
+  SGI12]. The Indigo's FRU list: disks Seagate ST1480N (400 MB,
+  013-8454-001), ST3610N (535 MB), ST11200N (1 GB, 013-8714-001), IBM
+  0663E15 (1 GB); CD-ROMs Toshiba TXM-3301E1 and TXM-3401E1; floppy TEAC
+  FD-235HS (013-8450-001) [https://forums.irixnet.org/post-21487.html].
+  Seagate's spec sheets: the ST1480N 1476 cylinders, 9 heads, 62 sectors,
+  823,608 blocks, 4412 rpm; the ST11200N 1872 cylinders, 15 heads, 73
+  sectors average, 2,059,139 blocks, 5411 rpm (Seagate's allscsi text
+  files, files.retropc.se/unpacked/drivers_1/hd/sekalais/allscsi.zip).
+- SCSI IDs (SGI's Indy owner's guide [OG]): 0 the controller, 1 the system
+  disk, 2 the second internal disk or the floptical, 3-7 external devices.
+  The CD-ROM usually at 4 (MAME's recipe; an IRIX install guide: "your
+  CD-ROM is connected to controller 0 with ID 4"
+  https://www.zx.net.nz/mirror/software.majix.org/irix/install-bootcd.html).
+  The Indigo can't switch a CD-ROM's block size: its drives were jumpered
+  for 512-byte blocks (classiccmp, 2008: "Indy and Indigo^2 know how to
+  issue the SCSI command ... Indigo, Crimson, etc don't do that, so you
+  have to jumper the drive"). The emulator: Disk 1 at 1, Disk 2 at 2, the
+  floppy at 3 (ours: 2 is the second disk), the CD-ROM at 4.
+- sash's, fx's and the kernels' device table names the types "disk",
+  "TEAC", "tape", "CDROM" (strings on IRIX 5.3's and 4.0.4B's CDs, the
+  latter beside Cipher's tape names): SGI's floppies were TEAC drives
+  behind a SCSI bridge, told apart by the vendor. IRIX 5.3 with a
+  removable direct-access drive whose vendor is "TEAC" (product ours):
+  hinv "Disk drive / removable media: unit 3 on SCSI controller 0:
+  720K/1.44M floppy", /dev/rdsk/fds0d3.3.5hi reads a 1.44 MB image
+  (2026-12-05). The IP12 PROM's hinv calls it "SCSI Disk: Controller 0,
+  ID 3, removable media".
 
 ## Where the IP12 PROM and IRIX are
 
@@ -592,6 +668,30 @@ RealityEngine with MCO, Crimson Extreme & Challenge M only".)
   each data-port access the address increments, except at the auxiliary
   status, data and command registers [NB dev/ic/wd33c93reg.h; WD §7]. Input clock: MAME 10 MHz, NetBSD 20 MHz
   (contradiction).
+  Select-And-Transfer (0x08 with ATN, 0x09 without) [WD 7.6.1]: the
+  command phase register counts the steps (0x10 selected, 0x20 Identify
+  sent, 0x30 + the CDB bytes sent, 0x46 the data done, 0x47 status phase,
+  0x50 status received into the target LUN register, 0x60 Command
+  Complete); the Identify is 1r000ttt (r the source ID's ER bit, ttt the
+  target LUN register); the CDB comes from registers 3-14, 6, 10 or 12
+  bytes by its group (0, 1, 5), else in advanced mode the own ID
+  register's low 4 bits; a data phase is expected only with a nonzero
+  transfer count, its direction checked against the destination ID's DPD
+  in advanced mode; issued while connected it resumes from the command
+  phase register; success is 0x16 (with EDI clear a second interrupt
+  comes as the bus goes free); a phase the command doesn't expect ends it
+  "terminated" 0x48 | the phase (MCI: 0 data out, 1 data in, 2 command, 3
+  status, 6 message out, 7 message in), an unexpected bus free 0x41, a
+  selection timeout 0x42 with the command phase register 0. Transfer Info
+  (0x20; SBT bit 7 or a zero count: one byte) [WD 7.5.6]: successful
+  completion 0x18 | the next phase (only on the target's next REQ), a
+  Message In paused 0x20 with ACK held until Negate ACK (0x03), then the
+  bus free (0x85) or the next REQ (0x88 | phase); a phase change before the
+  count's end 0x48 | phase. After Select-With(out)-ATN (0x11) the target's
+  first REQ is a "service required" interrupt 0x8X [WD 6.2.19, 7.5]. Not
+  in the data sheet, decided (ours): a non-Command-Complete message where
+  Select-And-Transfer expects one ends it with 0x4F, the byte in the data
+  register and ACK held.
 - **Seeq 8003 EDLC** (IP12) and **80C03** (IP22/IP24): eight byte registers:
   0-5 station address (write), 6 RX command (write: interrupt enables, 7:6
   match mode 0 off, 1 all, 2 station/broadcast, 3 + multicast) / RX status

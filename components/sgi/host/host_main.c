@@ -25,6 +25,9 @@
  *   SGI_SCSI<id>=<kind>:<image>  a drive at SCSI ID 1-7: disk, cdrom (512-byte
  *                      blocks, read only) or floppy (removable); the image
  *                      read and written in place (cdrom: read only)
+ *   SGI_TIME=<seconds|now>   the clock at power-on, Unix seconds or the host's
+ *                      time (default 2026-12-05 00:00 UTC: runs that match;
+ *                      IRIX reconfigures its kernel when files are newer)
  *   SGI_SCSI_TRACE=1   each CDB and the WD33C93A's interrupts logged
  *   SGI_DIS=<va>:<n>   n instructions from va (kseg0/kseg1) disassembled at the
  *                      end (code IRIX loaded)
@@ -135,11 +138,15 @@ static void parse_type(const char *spec)
     }
 }
 
-/* The clock: 2026-12-05 00:00 UTC at power-on (runs that match) */
+/* The clock: 2026-12-05 00:00 UTC at power-on (runs that match), or SGI_TIME */
 static int64_t host_time(void *ctx)
 {
     (void)ctx;
-    return 1796428800;
+    const char *e = getenv("SGI_TIME");
+    if (e && !strcmp(e, "now")) {
+        return (int64_t)time(NULL);
+    }
+    return e ? (int64_t)strtoll(e, NULL, 10) : 1796428800;
 }
 
 static bool image_read(void *ctx, uint64_t offset, void *buf, uint32_t bytes)

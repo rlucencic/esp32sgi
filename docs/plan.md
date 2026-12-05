@@ -198,6 +198,37 @@ WD33C93A's selection timeout halved (chips_test, t_timer); a bank mirrored
 at 4 MB instead of its size (t_mem, the host memory checks, the PROM's
 hinv); SYSID saying no FPU (t_pic, the PROM's hinv).
 
+## Storage (phase 5, 2026-12-05)
+
+- **The targets are esp32emu's** (`components/scsi`, shared with
+  esp32sun's NCR 53C90): this repo has the controller (wd33c93.c), the DMA
+  (HPC1.5's channel in ip12.c), which drives SGI fitted (sgi_drives.c) and
+  the images (sgi_storage.c, one file for both hosts: POSIX calls, which
+  the ESP-IDF's VFS serves from the SD card).
+- **A transaction runs at once, its interrupt later**: the chip carries a
+  command through the target's phases as far as it can (a phase it waits
+  on: the DMA channel stopped, a byte for or from the processor) and plans
+  the interrupt at the time the bus would have taken (4 us to interpret
+  a command, 3 to select, 0.25 a byte: ours). Data reaches memory before
+  the interrupt says so, which software can't tell. The drives' seek and
+  rotation (the targets' busy_us) aren't added: IRIX would idle through
+  them on the Tab5's slow CPU.
+- **The WD33C93A's FIFO is larger** (512 bytes, not 12): data in from the
+  target waits there for the DMA channel; the HPC moves whole runs.
+- **ATN**: the targets have no ATN line, so the chip takes a target
+  waiting for its command while ATN is asserted as still in MESSAGE OUT
+  (SCSI-2's rule): the PROM's SDTR after its Identify gets MESSAGE REJECT.
+- **Ethernet as an empty segment**: sash and IRIX probe the Seeq 8003; it
+  and HPC1.5's channels are emulated, frames going nowhere, until phase 7
+  brings a host network.
+
+Planted bugs (2026-12-05), one at a time, each caught: the HPC ignoring
+the end of the chain (t_scsi); HPC3's descriptor order (t_scsi); the
+status byte not kept in the target LUN register; data in dropped when the
+DMA channel stops; a short data phase not terminated; the service
+required code without its bit 3 (chips_test); an interrupt taken before
+the next instruction's fetch (programs.py).
+
 ## Dependencies
 
 - **The boot PROM** (SGI's, now HPE's; never released): MAME's `indigo`
