@@ -26,6 +26,7 @@
  *   need them.
  * - The Bt479: Brooktree's 1991 data book (its tables 1-5).
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "lg1.h"
@@ -40,12 +41,16 @@
 #define CMD_STOPONX     0x00000100u
 #define CMD_STOPONY     0x00000200u
 #define CMD_ENZPATTERN  0x00000400u
+#define CMD_ENLSPATTERN 0x00000800u     /* LSPATTERN as a pattern (REX3's place for it is after ENZPATTERN's
+                                           too; the X server writes LSPATTERN with GO a row at a time: ours) */
 #define CMD_LOGICSRC    0x00080000u
 #define CMD_ZOPAQUE     0x00800000u
+#define CMD_LSOPAQUE    0x00400000u     /* (beside ZOPAQUE: COLORBACK where LSPATTERN's bit is 0; ours) */
 #define CMD_ZCONTINUE   0x01000000u
 #define CMD_HOSTDATA    0x00200000u     /* the pixels from or to RWAUX1 (IRIX: see host_go()) */
 #define CMD_KNOWN       (CMD_OPCODE | CMD_BLOCK | CMD_LENGTH32 | CMD_QUADMODE | CMD_XYCONTINUE | CMD_STOPONX | \
-                         CMD_STOPONY | CMD_ENZPATTERN | CMD_LOGICSRC | CMD_ZOPAQUE | CMD_ZCONTINUE | CMD_HOSTDATA | \
+                         CMD_STOPONY | CMD_ENZPATTERN | CMD_ENLSPATTERN | CMD_LOGICSRC | CMD_ZOPAQUE | CMD_LSOPAQUE | \
+                         CMD_ZCONTINUE | CMD_HOSTDATA | \
                          0xF0000000u)
 
 /* The planes AUX2's top bits choose (IRIX's lightSetDestinationPlanes(),
@@ -205,6 +210,40 @@ static uint8_t dac_read(lg1_t *g, int rs)
 
 /* ---- The VC1 (configuration select 0-6) ---- */
 
+/* The cursor: 32 x 32, two planes of 32 rows of 4 bytes from its entry
+ * pointer (registers 0x20-0x21; the X server's arrow fills plane 0,
+ * outlines plane 1), at registers 0x22-0x23 (x) and 0x24-0x25 (y), shown
+ * while system control bit 5 is set (NetBSD's CURSOR_ON). Its top left on
+ * the screen is (x - 140, y - 39): ours, from the X server's pointer at the
+ * screen's centre (651, 422 for an arrow whose tip is at 1, 1) and pushed
+ * into the top left corner (139, 38)
+ */
+#define CURSOR_DX       140
+#define CURSOR_DY       39
+
+static inline int cursor_x(const lg1_t *g) { return (g->vc1_reg[0x22] << 8 | g->vc1_reg[0x23]) - CURSOR_DX; }
+static inline int cursor_y(const lg1_t *g) { return (g->vc1_reg[0x24] << 8 | g->vc1_reg[0x25]) - CURSOR_DY; }
+static inline bool cursor_on(const lg1_t *g) { return (g->vc1_sysctl & 0x20) != 0; }
+
+static void rows_changed(lg1_t *g, int y0, int n)
+{
+    for (int y = y0 < 0 ? 0 : y0; y < y0 + n && y < LG1_HEIGHT; y++) {
+        g->line_ver[y]++;
+    }
+}
+
+/* The cursor's rows where it was and where it is now redrawn */
+static void cursor_moved(lg1_t *g)
+{
+    if (g->cursor_shown_y != INT32_MIN) {
+        rows_changed(g, g->cursor_shown_y, 32);
+    }
+    g->cursor_shown_y = cursor_on(g) ? cursor_y(g) : INT32_MIN;
+    if (g->cursor_shown_y != INT32_MIN) {
+        rows_changed(g, g->cursor_shown_y, 32);
+    }
+}
+
 /* Its registers are bytes, a wider one high byte first; the bits each
  * keeps, from the PROM's register test (its widths at 0xBFC08B00: 0x00,
  * 0x20, 0x40, 0x42 16 bits, 0x22 and 0x28 11, 0x24 12, 0x26, 0x27, 0x44,
@@ -222,19 +261,33 @@ static uint8_t vc1_mask(unsigned a)
 static void vc1_write(lg1_t *g, int sel, uint8_t v)
 {
     switch (sel) {
-    case 0: g->vc1_reg[g->vc1_addr & 0x7F] = v & vc1_mask(g->vc1_addr); g->vc1_addr++; break;
-    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->pal_ver++; break;
-    case 2:                                             /* (counts on: the PROM's tables) */
-        g->vc1_ram[g->vc1_addr++ & (LG1_VC1_RAM - 1)] = v;
-        g->pal_ver++;                                   /* (the display ID tables or the cursor may have changed) */
+    case 0:
+        g->vc1_reg[g->vc1_addr & 0x7F] = v & vc1_mask(g->vc1_addr);
+        if ((g->vc1_addr & 0x7F) >= 0x20 && (g->vc1_addr & 0x7F) <= 0x25) {
+            cursor_moved(g);
+        }
+        g->vc1_addr++;
         break;
+    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->pal_ver++; break;
+    case 2: {                                           /* (counts on: the PROM's tables) */
+        unsigned a = g->vc1_addr++ & (LG1_VC1_RAM - 1);
+        unsigned ep = (unsigned)(g->vc1_reg[0x20] << 8 | g->vc1_reg[0x21]);
+        g->vc1_ram[a] = v;
+        if (a - ep < 256) {
+            cursor_moved(g);                            /* (its pattern) */
+        } else {
+            g->pal_ver++;                               /* (the display ID tables may have changed) */
+        }
+        break;
+    }
     case 4: g->vc1_addr = (uint16_t)((g->vc1_addr & 0xFF00) | v); break;
     case 5: g->vc1_addr = (uint16_t)((g->vc1_addr & 0x00FF) | v << 8); break;
     case 6:
-        if ((v ^ g->vc1_sysctl) & 0x04) {
-            g->pal_ver++;                               /* (the video on or off: every row changes) */
+        if ((v ^ g->vc1_sysctl) & 0x0C) {
+            g->pal_ver++;                               /* (the video or the display IDs on or off: every row) */
         }
         g->vc1_sysctl = v;
+        cursor_moved(g);
         break;
     default:
         note(g, LOG_VC1, "LG1: VC1 select %u written %02X (not emulated)", (unsigned)sel, v);
@@ -385,6 +438,7 @@ static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
     int op = logic_op(g, c);
     uint8_t fg = (uint8_t)(g->color[0] >> 11), bg = (uint8_t)g->colorback;
     int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_HOSTDATA) && (c & CMD_QUADMODE) ? 4 : 1;
+    (void)0;
     bool to_end = (c & CMD_STOPONX) || (c & CMD_BLOCK);
     uint8_t *src = g->row;
     int count = 0;
@@ -405,12 +459,17 @@ static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
         bool write = true;
         if (c & CMD_HOSTDATA) {
             s = (c & CMD_QUADMODE) ? (uint8_t)(g->rwaux1 >> (24 - 8 * (i & 3))) : (uint8_t)g->rwaux1;
-        } else if (c & CMD_ENZPATTERN) {
-            bool on = (g->zpattern >> (31 - (*pat_bit & 31))) & 1;
+        } else if (c & (CMD_ENZPATTERN | CMD_ENLSPATTERN)) {
+            /* the patterns MSB first: ZPATTERN's 32 bits, LSPATTERN's LSMODE
+               length (19:16: 17-32, as REX3's); a clear bit COLORBACK when
+               opaque, else nothing */
+            int len = (int)((g->lsmode >> 16) & 15) + 17;
+            bool zon = !(c & CMD_ENZPATTERN) || ((g->zpattern >> (31 - (*pat_bit & 31))) & 1);
+            bool lon = !(c & CMD_ENLSPATTERN) || ((g->lspattern >> (31 - (*pat_bit % len))) & 1);
             (*pat_bit)++;
-            if (on) {
+            if (zon && lon) {
                 s = fg;
-            } else if (c & CMD_ZOPAQUE) {
+            } else if ((!zon && (c & CMD_ZOPAQUE)) || (zon && !lon && (c & CMD_LSOPAQUE))) {
                 s = bg;
             } else {
                 write = false;
@@ -469,7 +528,8 @@ static void rex_go(lg1_t *g)
             break;                                      /* a span, or a row the pattern or the host's word
                                                            didn't finish */
         }
-        if (next_row(g, c, &x, &y, ystep) || !(c & CMD_STOPONY) || (c & (CMD_HOSTDATA | CMD_ENZPATTERN))) {
+        if (next_row(g, c, &x, &y, ystep) || !(c & CMD_STOPONY) ||
+            (c & (CMD_HOSTDATA | CMD_ENZPATTERN | CMD_ENLSPATTERN))) {
             break;                                      /* one row a GO (glyphs: a ZPATTERN each; the host's
                                                            pixels: a word each) */
         }
@@ -741,6 +801,7 @@ void lg1_reset(lg1_t *g)
     g->latch = 0;
     g->vc1_addr = 0;
     g->vc1_sysctl = 0;
+    g->cursor_shown_y = INT32_MIN;
     g->dac_addr = g->dac_step = 0;
     g->dac_overlay = false;
     g->dac_mask = 0xFF;                                 /* (the Bt479's registers aren't initialized: ours) */
@@ -818,17 +879,41 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
         memset(dst, 0, LG1_WIDTH * sizeof(uint16_t));
         return;
     }
+    /* the colour planes through the display IDs' segments; the pop-up
+       planes (p, nonzero) and the cursor (c) as palette segment 3's
+       0x10 | p and 0x20 | c: where the X server keeps the pop-up menus'
+       colours and the cursor's (red 0x21, white 0x22 for its arrow), never
+       touching the Bt479's overlay colours (ours, from that) */
     const uint8_t *p = &g->vram[y * LG1_WIDTH], *o = &g->aux[y * LG1_WIDTH];
-    uint8_t m = g->dac_mask, om = g->dac_cr0 & 3;
+    const uint16_t *seg3 = &g->pal565[0x300];
+    uint8_t m = g->dac_mask;
     int xs[32], segs[32];
     int n = did_runs(g, y, xs, segs, 32);
     for (int k = 0; k < n; k++) {
         int x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
         const uint16_t *pal = &g->pal565[segs[k] << 8];
         for (int x = xs[k]; x < x1 && x < LG1_WIDTH; x++) {
-            uint8_t ol = o[x] & om;                     /* the pop-up planes on OL0, OL1 (ours: the Bt479's
-                                                           overlay inputs) */
-            dst[x] = ol ? g->pal565[1024 + ol] : pal[p[x] & m];
+            uint8_t pup = o[x] & 3;
+            dst[x] = pup ? seg3[0x10 | pup] : pal[p[x] & m];
+        }
+    }
+    if (cursor_on(g)) {
+        int cy = y - cursor_y(g), cx0 = cursor_x(g);
+        if (cy >= 0 && cy < 32) {
+            unsigned ep = (unsigned)(g->vc1_reg[0x20] << 8 | g->vc1_reg[0x21]);
+            const uint8_t *r = g->vc1_ram;
+            uint32_t p0 = 0, p1 = 0;
+            for (int i = 0; i < 4; i++) {
+                p0 = p0 << 8 | r[(ep + 4u * (unsigned)cy + (unsigned)i) & (LG1_VC1_RAM - 1)];
+                p1 = p1 << 8 | r[(ep + 128u + 4u * (unsigned)cy + (unsigned)i) & (LG1_VC1_RAM - 1)];
+            }
+            for (int i = 0; i < 32; i++) {
+                int c = (int)((p0 >> (31 - i)) & 1) | (int)((p1 >> (31 - i)) & 1) << 1;
+                int x = cx0 + i;
+                if (c && x >= 0 && x < LG1_WIDTH) {
+                    dst[x] = seg3[0x20 | c];
+                }
+            }
         }
     }
 }

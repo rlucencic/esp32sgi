@@ -1129,14 +1129,38 @@ static void test_lg1(void)
     latch_w(0x47E8, 0, 0x83);
     latch_w(0x47E8, 6, 0x08);                           /* 8-bit colours */
     latch_w(0x47E8, 0, 0x82);
-    latch_w(0x47E8, 6, 0x03);                           /* command register 0: OL0, OL1 enabled */
-    latch_w(0x47E8, 4, 0x02);
-    latch_w(0x47E8, 5, 0x00);
-    latch_w(0x47E8, 5, 0xFF);
-    latch_w(0x47E8, 5, 0x00);                           /* overlay colour 2: green */
+    latch_w(0x47E8, 6, 0x30);                           /* command register 0: palette segment 3 */
+    latch_w(0x47E8, 0, 0x12);                           /* the pop-up value 2's colour: green */
+    latch_w(0x47E8, 1, 0x00);
+    latch_w(0x47E8, 1, 0xFF);
+    latch_w(0x47E8, 1, 0x00);
+    latch_w(0x47E8, 0, 0x21);                           /* the cursor's plane 0 colour: red */
+    latch_w(0x47E8, 1, 0xFF);
+    latch_w(0x47E8, 1, 0x00);
+    latch_w(0x47E8, 1, 0x00);
+    latch_w(0x47E8, 0, 0x82);
+    latch_w(0x47E8, 6, 0x00);
     latch_w(0x47F0, 6, 0x04);
     lg1_render_line(&s_g, 40, line);
-    CHECK("LG1 picture: a pop-up pixel in its overlay colour", line[300], 0x07E0);
+    CHECK("LG1 picture: a pop-up pixel in palette segment 3's 0x10 | value", line[300], 0x07E0);
+    /* the cursor: plane 0's pixel at (cursor x - 140, cursor y - 39) */
+    latch_w(0x47F0, 5, 0x0A);
+    latch_w(0x47F0, 4, 0x00);
+    latch_w(0x47F0, 2, 0x80);                           /* row 0: its first pixel in plane 0 */
+    latch_w(0x47F0, 5, 0x00);
+    latch_w(0x47F0, 4, 0x20);
+    latch_w(0x47F0, 0, 0x0A);                           /* the entry pointer 0x0A00 */
+    latch_w(0x47F0, 0, 0x00);
+    latch_w(0x47F0, 0, (600 + 140) >> 8);               /* x 600 */
+    latch_w(0x47F0, 0, (600 + 140) & 0xFF);
+    latch_w(0x47F0, 0, (100 + 39) >> 8);                /* y 100 */
+    latch_w(0x47F0, 0, (100 + 39) & 0xFF);
+    uint32_t ck = lg1_line_key(&s_g, 100);
+    latch_w(0x47F0, 6, 0x24);                           /* video and cursor on */
+    CHECK("LG1 cursor: its row's key changed as it showed", lg1_line_key(&s_g, 100) != ck, 1);
+    lg1_render_line(&s_g, 100, line);
+    CHECK("LG1 cursor: its pixel in palette segment 3's 0x21", line[600], 0xF800);
+    CHECK("LG1 cursor: transparent elsewhere", line[601], 0);
     latch_w(0x47F0, 6, 0x00);
     /* host data: a word's pixels; with STOPONX repeated to XEND (no
        XYCONTINUE: from XSAVE, the last XSTART) */

@@ -67,6 +67,7 @@ typedef struct {
     uint8_t vc1_reg[128];
     uint8_t vc1_xmap[128];
     uint8_t vc1_sysctl;
+    int cursor_shown_y;             /* the cursor's top row as last shown (its rows redrawn when it moves) */
 
     /* Bt479 */
     uint8_t dac_addr, dac_step;     /* ADDR0-7, ADDRa,b (R, G, B) */
