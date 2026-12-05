@@ -8,8 +8,9 @@
 
 ## Status
 
-Phase 1 of [TODO.md](TODO.md): the project, its settings and the boot PROM. The machine doesn't run
-yet: the MIPS CPU is next. [docs/plan.md](docs/plan.md) has the plan,
+Phases 1 and 2 of [TODO.md](TODO.md): the project, its settings and the boot PROM; the MIPS CPU
+(MIPS I with the R3000's TLB and caches, the R3010 FPU) in `components/mips`, tested on the PC. The
+machine doesn't run yet: the IP12's chips around the CPU are next. [docs/plan.md](docs/plan.md) has the plan,
 [docs/hardware.md](docs/hardware.md) the hardware.
 
 ## Firmware and software

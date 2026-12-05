@@ -47,6 +47,7 @@ Sources:
 - **[WP]** https://en.wikipedia.org/wiki/SGI_Indy
 - **[WW]** https://winworldpc.com/product/irix
 - **[IA]** archive.org items, by identifier: `https://archive.org/details/<id>`
+- **[PSX]** nocash's PlayStation specifications (psx-spx; the PlayStation's CPU is an LSI R3000A licensee): https://psx-spx.consoledev.net/cpuspecifications/
 
 Not found freely: Kane and Heinrich's *MIPS RISC Architecture* (Prentice
 Hall, out of print, still copyrighted); [R30xx] covers the same ISA and
@@ -135,6 +136,23 @@ cache, R3010 FPU on board; sgistuff's page says an R3000A at 30 MHz,
   sgimips/machdep.c, dev/int.c, dev/pic.c]: Int0 (IP2) FPU, Int1 (IP3) INT2
   local 0, Int2 (IP4) local 1, Int3 (IP5) 8254 timer 0, Int4 (IP6) timer 1,
   Int5 (IP7) bus error (PIC). The R3000 has no Count/Compare timer.
+- Left undefined by the IDT manuals, decided for the emulator (2026-12-05,
+  `components/mips`): `DIV`/`DIVU` by zero give HI = the dividend, LO =
+  0xFFFFFFFF (`DIVU`, and `DIV` of a dividend >= 0) or 1 (`DIV` of a
+  negative one), `DIV` 0x80000000 / -1 gives HI 0, LO 0x80000000, no
+  exception: the LSI R3000A's results [PSX "Multiply/divide"; R30xx ch. 2:
+  "undefined"]. `REGIMM` with rt other than 0, 1, 0x10, 0x11 takes no RI
+  [R3051 §5]; what it does isn't documented anywhere found ([PSX] lists
+  only the four): ours, rt bit 0 picks BGEZ over BLTZ and (rt & 0x1E) ==
+  0x10 links. Whether `MTC0` writes Index's P, EPC or BadVAddr isn't stated
+  ([R3051] calls Index read-write and P "set when the last tlbp was
+  unsuccessful"): ours, P is tlbp's alone, EPC and BadVAddr read only. COP0
+  functions other than the TLB's and RFE, `CFC0`/`CTC0`, `LWC0`/`SWC0`
+  and COP2/3 with CUz set take no RI [R3051 §5]: ours, no effect (moves
+  from them give 0). A TLB shut down by two matches maps nothing (its
+  translations "undefined" [R3051 ch. 4]): ours, every mapped access a
+  miss. Stores with the R3000A's Store Partial reset option off: not
+  documented, not modelled (partial stores merge into a hit [R30xx ch. 5]).
 
 ## Physical address map (IP12)
 

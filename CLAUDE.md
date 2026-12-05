@@ -6,7 +6,7 @@ R3000 (IP12: a 33 MHz R3000A, MIPS I, IRIX 4.0.5-5.3) first, the Indy
 user's brief is `TODO.md` (written for the Indy); their direction
 (2026-12-04): the Tab5 first, then SDL; faster and later CPUs later; the
 Indigo R3000 first (their choice), named esp32sgi and sdlsgi. The plan:
-`docs/plan.md` (`docs/next-prompt.md` briefs another agent on phase 2); the hardware with sources: `docs/hardware.md` (the IP12's
+`docs/plan.md` (`docs/next-prompt.md` briefed phase 2, the CPU: done 2026-12-05); the hardware with sources: `docs/hardware.md` (the IP12's
 part first, the Indy's after; the documents' text in
 `~/Development/sgi-dl/2026-12-04/docs/`).
 
@@ -33,7 +33,15 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   either byte order) to the `prom_ip12` partition. The Tab5 is shared with
   the other projects: flashing ends the user's session, say so first.
 - NVS namespace `sgi`: `model`, `ram_mb`.
-- Tests: `make -C components/sgi/test test`.
+- Tests: `make -C components/sgi/test test`; the CPU's
+  `make -C components/mips/test test` (LLVM 18 at /usr/lib/llvm-18/bin;
+  `PYTHON` with Unicorn, default `~/.venvs/unicorn/bin/python`):
+  programs.py (assembled programs, exact results), roundtrip.py (the
+  disassembler through LLVM's assembler), diff.py (random instructions and
+  R3010 operations against Unicorn's MIPS32, an oracle only). Test
+  programs: `llvm-mc -triple=mips -mcpu=mips1` with `.set noreorder`,
+  `noat`, `nomacro` (no linker: branches, `.org`, numbers); LLVM 18 lacks
+  `rfe` (`.word 0x42000010`), `bc0f/t`, `cop2`.
 
 ## Layout
 
@@ -42,7 +50,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 | `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5) |
 | `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps by CRC-32); `test/` |
-| `components/mips/` | The CPU (phase 2, not written yet) |
+| `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
 | `docs/` | The plan, the hardware reference |
 
 ## Working with the user

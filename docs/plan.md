@@ -41,7 +41,7 @@ board's project built after a change there).
 |---|---|
 | `main/main.c`, `main/settings.c` | The Tab5's glue: memory, settings (NVS `sgi`), the boot PROM from its partition, status, console |
 | `../sdlsgi/src/main.c`, `src/settings.c` | The SDL glue: the same, the boot PROM from `~/sdlemu/sgi/roms` |
-| `components/mips/` | The CPU (phase 2): a MIPS interpreter, MIPS I with the R3000's CP0 (its TLB, the KU/IE stack, RFE, the cache isolation the PROM uses to size the caches) and the R3010's FPU first; MIPS III with the R4000's CP0 (its TLB, 64-bit modes, Count/Compare) later in the same core, chosen by the model. Knows nothing of SGI: memory and devices through the machine's callbacks, the six interrupt lines in |
+| `components/mips/` | The CPU (phase 2, below): a MIPS interpreter, MIPS I with the R3000's CP0 (its TLB, the KU/IE stack, RFE, the cache isolation the PROM uses to size the caches) and the R3010's FPU first; MIPS III with the R4000's CP0 (its TLB, 64-bit modes, Count/Compare) later in the same core, chosen by the model. Knows nothing of SGI: memory and devices through the machine's callbacks, the six interrupt lines in |
 | `components/sgi/` | The workstations: the models and their PROMs (`sgi.c`, phase 1), then the IP12 (phase 3 on): the PIC (memory banks, the bus error), INT2 and its 8254, HPC1.5 (SCSI and Ethernet DMA, the PBUS), the Z85C30s (serial ports, keyboard, mouse), the DP8573A clock, the 93C56 NVRAM, the WD33C93 SCSI, the Seeq 8003, LG1 graphics; `host/` a runner without SDL, `test/` tests |
 | `docs/` | This plan, the hardware reference |
 
@@ -64,6 +64,88 @@ board's project built after a change there).
    mouse; then the PROM's console on the screen.
 7. **Networking and speed**: the Seeq 8003 through HPC1.5, profiles, a
    translating core if the interpreter can't keep up.
+
+## The CPU (phase 2, 2026-12-05)
+
+`components/mips`: an interpreter, the reference any later translating
+core is checked against. Decisions and why:
+
+- **32-bit registers.** MIPS I is 32-bit and the Tab5's RISC-V is too;
+  MIPS III's 64-bit registers can be the R4000 model's, in the same
+  component, when the Indy comes.
+- **The machine through callbacks** with physical addresses (the CPU does
+  the segments, the TLB and the caches): fetch, read (1, 2, 4 bytes),
+  write (1-4: SWL/SWR's three-byte stores). A failed fetch or read is
+  IBE/DBE; a store can't take a bus error on the R3000 ([R30xx] table
+  3.2: the write buffer), so `write` returns nothing and the machine
+  reports a failed write itself (the IP12's PIC: an interrupt). Six
+  interrupt inputs and four CpCond inputs as levels; `mips_run(until)`,
+  `mips_end_run()` from a callback (esp32sun's pattern).
+- **Both delay slots exactly**, as the pipeline has them: `pc`/`npc` for
+  the branch's slot (`delay` marks it for EPC/BD); a load's value in
+  flight (`ld_reg`/`ld_val`) written after the next instruction read its
+  operands, that instruction's own write winning (it writes back a stage
+  later), LWL/LWR merging with the value in flight, MFC0/MFC1/CFC1 the
+  same, an exception letting the load in flight complete ([R30xx] §6's
+  refill handler relies on it).
+- **Exceptions precise**, taken by `mips_exception()`; interrupts between
+  instructions (EPC the interrupted one). The pipeline puts an
+  instruction's own data-TLB and address errors above an interrupt
+  arriving with it ([R3051] table 5.6); we take the interrupt first, the
+  other exception follows when the instruction is retried: the same two
+  exceptions, in the other order.
+- **The TLB**: a full compare of the 64 entries (two matches: TS), with
+  the last entry matched kept for fetches and for data (forgotten on any
+  TLB write or EntryHi write, so a duplicate is always found).
+- **The caches: modelled as the hardware has them**, which is how the
+  PROM's sizing and tests get the hardware's answers. Per word a tag
+  (the physical address), a valid bit and the data, direct mapped, the
+  sizes and the refill block (1-32 words, the R3000A's reset options)
+  from the model; the R3000A's external caches have a tag per word.
+  Write-through: a word store always updates the cache, a partial one
+  merges into a hit and leaves a miss alone; a miss refills its block
+  from memory; a hit is served from the cache without a bus access. IsC
+  sends every load and store to the D-cache (uncached ones too): loads
+  return the data whatever the tag, CM says whether the tag matched;
+  word stores write data and tag, partial ones invalidate. SwC swaps the
+  roles. Why the whole model and not only isolation: with isolation alone
+  [R30xx] ch. 5's `_size_cache` and `flush_cache` already come out right
+  (they write before they read), but a cache test that fills lines with
+  cached loads, or reads stale data after an uncached store, or a
+  probe of tags ([R30xx] ch. 5 "Testing and probing"), would get answers
+  no R3000 gives. The price: 8 bytes a cached word (128 KB for the
+  Indigo's 32 + 32 KB, the machine's memory); time: on the Linux PC a
+  loop of loads, stores and ALU ran 43.8 M instructions/s cached against
+  52.3 M/s uncached through a test bus that only indexes an array (the
+  IP12's bus decode, banks and devices, will cost more than that one;
+  measure on the Tab5 in phase 3); and memory changed
+  behind the caches (DMA) isn't seen until software invalidates, as on
+  the hardware. A translating core will have to keep the arrays right for
+  isolated reads (stale-instruction behaviour it may give up: correct
+  software flushes).
+- **Timing**: one clock an instruction; MFHI/MFLO wait for MULT's 12 and
+  DIV's 36 clocks ([R30xx] table 13.1's late results); the FPU's latencies
+  the same way (one wait for its last operation, before any FP access);
+  cache misses and uncached accesses cost what the machine's callbacks
+  add. Not counted: exception entry, a MULT/DIV started while another
+  runs.
+- **The R3010** through the host's IEEE arithmetic in the same format
+  under FCR31's rounding mode (`<fenv.h>`, `-frounding-math`); what it
+  leaves to the kernel's emulator ([R30xx] ch. 8: denormals, NaNs,
+  underflow, division by zero, invalid, conversions out of range) sets
+  UnImp and its interrupt. On the P4 doubles are libgcc's soft-float,
+  which follows the F extension's rounding mode and flags (frm, fflags):
+  not run on the board yet.
+
+Planted bugs (2026-12-05), one at a time, each caught by programs.py:
+no load delay; BLTZAL/BGEZAL linking only when taken; CM inverted (the
+[R30xx] ch. 3 erratum); RFE not popping the old pair; SWR's byte mask a
+byte short; DIV's remainder unsigned; SUB's overflow by ADD's rule; kseg2
+misses through the UTLB vector; EPC not backed up to the branch in a
+delay slot; partial stores invalidating a hit instead of merging; the
+FPU's round up and down swapped; the disassembler's branch targets from
+the branch instead of its slot. diff.py caught the five the ISA shows
+(the link, SWR, DIV, SUB, the rounding), roundtrip.py the disassembler's.
 
 ## Dependencies
 

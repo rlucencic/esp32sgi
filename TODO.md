@@ -77,25 +77,26 @@ Implement a modular MIPS CPU core.
 Initial architecture:
 - MIPS III (R4000/R4400).
 
-CPU features:
+CPU features (ticked for MIPS I, the R3000A and R3010, 2026-12-05: phase 2 below says how they were
+checked; the 64-bit ones wait for the R4000 model):
 
-- [ ] 32 general-purpose registers.
+- [x] 32 general-purpose registers.
 - [ ] 64-bit register architecture.
-- [ ] HI and LO registers.
-- [ ] Program counter and branch delay slots.
-- [ ] Integer arithmetic and logical instructions.
-- [ ] Load/store instructions.
-- [ ] Signed and unsigned operations.
+- [x] HI and LO registers.
+- [x] Program counter and branch delay slots.
+- [x] Integer arithmetic and logical instructions.
+- [x] Load/store instructions.
+- [x] Signed and unsigned operations.
 - [ ] 32-bit and 64-bit execution modes.
-- [ ] Multiply and divide instructions.
-- [ ] Exception and interrupt handling.
-- [ ] Privileged instructions.
-- [ ] CP0 system control registers.
-- [ ] TLB implementation.
-- [ ] Address translation.
-- [ ] FPU and floating-point registers.
-- [ ] Floating-point exceptions.
-- [ ] Cache-control instructions and relevant architectural behavior.
+- [x] Multiply and divide instructions.
+- [x] Exception and interrupt handling.
+- [x] Privileged instructions.
+- [x] CP0 system control registers.
+- [x] TLB implementation.
+- [x] Address translation.
+- [x] FPU and floating-point registers.
+- [x] Floating-point exceptions.
+- [x] Cache-control instructions and relevant architectural behavior. (the R3000's: isolation and swapping; MIPS III's CACHE instruction later)
 
 Implement instruction-level tests and validate against known MIPS III behavior.
 
@@ -250,14 +251,37 @@ call). In sdlemu's build matrix since 2026-12-05.
 Left: a Mac build.
 
 ### Phase 2 — MIPS CPU
-- [ ] MIPS III interpreter.
-- [ ] Register architecture.
-- [ ] Instruction decoder.
-- [ ] Branch delay slots.
-- [ ] Exceptions.
-- [ ] TLB.
-- [ ] FPU.
-- [ ] CPU tests.
+For the IP12 first (2026-12-05): MIPS I, the R3000A's CP0, the R3010
+(`components/mips`, docs/plan.md "The CPU"); the Indy's MIPS III later.
+Checked by `make -C components/mips/test test`: programs.py (1569 checks
+of LLVM-assembled programs, results worked out from the IDT manuals),
+roundtrip.py (20000 words through the disassembler and LLVM's assembler),
+diff.py (20000 random integer instructions and 5000 R3010 operations
+against Unicorn's MIPS32, an oracle only), all passing; twelve planted
+bugs each caught (docs/plan.md). Built for the Tab5 (not flashed: the CPU
+isn't wired into the machine yet).
+- [ ] MIPS III interpreter. (MIPS I's done: the R3000's; MIPS III for the Indy)
+- [x] Register architecture. (32 32-bit registers, HI/LO; 64-bit is the R4000 model's)
+- [x] Instruction decoder. (MIPS I complete; RI only where [R3051] §5 says)
+- [x] Branch delay slots. (and the load delay: the slot, its own write, LWL/LWR, MFC0/MFC1/CFC1, faults and interrupts in it)
+- [x] Exceptions. (all thirteen codes, EPC/BD/BadVAddr/Context/EntryHi, the KU/IE stack, RFE, UTLB vs general vectors, BEV, reset)
+- [x] TLB. (64 entries, TLBR/TLBWI/TLBWR/TLBP, Random 63-8, G/ASID/N/D/V, shutdown; a UTLB refill handler run)
+- [x] FPU. (the R3010: single/double, FCR0/FCR31, rounding modes, UnImp for what it leaves to the kernel, its interrupt)
+- [x] CPU tests.
+- [x] Caches. (not in the brief: tag/valid/data per word, write-through, block refill, isolation and swapping; the IDT manual's size_cache and flush_cache give the hardware's answers)
+
+Left in phase 2:
+- Speed on the Tab5: the interpreter measured there (phase 3 runs it);
+  the translating core is phase 7's.
+- The R3010 on the P4 itself: libgcc's soft-float doubles under the F
+  extension's rounding mode, not run on the board yet.
+- Not modelled: RE (reverse endianness in user mode), little-endian
+  configurations, the Store Partial reset option off, an FP load's delay
+  (the next instruction using it is invalid [R30xx] ch. 8; written at
+  once), exception entry's clocks, a MULT/DIV started while one runs.
+- The IP12's choices for the model (phase 3): the refill block sizes
+  (the PIC's MODE register), FCR0's revision, which input the FPU drives
+  (Int0), what drives CpCond0.
 
 ### Phase 3 — Indy machine
 - [ ] RAM.
