@@ -185,9 +185,11 @@ Decisions and why:
   every instruction of its data sheet (protect register included); a new
   one carries the PROM's own defaults and checksum (its algorithm read from
   the PROM, checked against its writes), the console on serial port 1.
-- **Speed on the host** (the Linux PC, -O2): the PROM runs at 39-58 M
-  instructions a second (with the trace hook's peek per instruction:
-  sgi_host always installs it), its 31 s of diagnostics in ~2 s.
+- **Speed on the host** (the Linux PC, -O2): the PROM to hinv (37 s of
+  machine time, 98 M instructions) in 1.1 s without a hook (86 M
+  instructions a second or more: machine_test), 2.2 s in sgi_host, whose
+  trace hook peeks every instruction (39-58 M a second). The Tab5's speed
+  isn't measured yet (not flashed).
 
 Planted bugs (2026-12-05), one at a time, each caught: the 8254's mode 2
 OUT rising a pulse early (chips_test); INT2's local 0 mask ignored
