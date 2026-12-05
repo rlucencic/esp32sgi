@@ -124,8 +124,7 @@ static void raise(wd33c93_t *w, uint8_t status)
 static void drop(wd33c93_t *w)
 {
     if (w->connected && w->t && w->t->phase != SCSI_PHASE_FREE) {
-        w->t->phase = SCSI_PHASE_FREE;
-        w->t->data_left = 0;
+        scsi_release(w->t);
     }
     w->connected = false;
     w->t = NULL;
