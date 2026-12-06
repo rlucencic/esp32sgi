@@ -20,15 +20,21 @@
  * fills it from the device, a plain read returns it.
  *
  * The drawing engine (lg1.c says what each command bit does here and how
- * sure that is): spans and blocks from (XSTART, YSTART) to (XEND, YEND) in
- * the colour index COLORREDI, or ZPATTERN's 32 bits (MSB first) with
- * COLORBACK where they're clear (ZOPAQUE), or copied from XYMOVE's offset
- * (LOGICSRC), or the host's pixels four a word through RWAUX1 (written, or
- * read back); a logic op (bits 31:28, OpenGL's order: 3 is the source),
- * the write mask (RWMASK); into the planes AUX2's top three bits choose
- * (IRIX's lightSetDestinationPlanes(): 1 the eight colour planes, 2 the
- * pop-up planes, 3 the clip ID planes). Unknown commands and registers are
- * logged once.
+ * sure that is; the bits' names are IRIX's sys/lg1hw.h): spans and blocks
+ * from (XSTART, YSTART) to (XEND, YEND) in the colour index COLORREDI, or
+ * ZPATTERN's 32 bits (MSB first) with COLORBACK where they're clear
+ * (ZOPAQUE), or copied from XYMOVE's offset (LOGICSRC), or the host's pixels
+ * four a word through RWAUX1 (written, or read back); lines stepping in x
+ * or y by MINORSLOPE, the line stipple (LSPATTERN, LSMODE); shading (the
+ * colours stepped by their slopes), RGB mode's dithered colours; a logic op
+ * (bits 31:28, OpenGL's order: 3 is the source), the write mask (XSTATE's
+ * or RWMASK's); at the coordinates plus XYWIN less 2048 (GL's windows),
+ * through the screen masks and the clip ID planes (AUX2's low bits: GL's
+ * clipping); into the planes AUX2's top three bits choose (IRIX's
+ * lightSetDestinationPlanes(): 1 the eight colour planes, 2 the pop-up
+ * planes, 3 the clip ID planes), the colour planes as two 4-bit buffers
+ * with AUX1's DOUBLEBUF (GL's double buffering; the display ID's mode
+ * shows one). Unknown commands and registers are logged once.
  *
  * Everything here may live in PSRAM on the Tab5 (lg1_t and its memory):
  * the CPU reaches it only through the bus's slow path.
@@ -59,15 +65,22 @@ typedef struct {
     uint32_t color[3], slopecolor[3], colorback, zpattern, lspattern, lsmode, aweight;
     uint32_t rwaux1, rwaux2, rwmask, smask[8], aux2, diagvram, diagcid, wclock, configsel, togglectxt;
     uint32_t xywin;
+    uint32_t xcur, ycur;            /* the drawing position (12.15) as the last command left it; XSTART and
+                                       YSTART above hold what was written */
     uint32_t readback;              /* a host read's next word (its pipeline) */
     uint8_t latch;                  /* the 8-bit latch to the DAC and the VC1 */
+    int32_t cur_color[3];           /* the colours as shading leaves them (SHADECONTINUE goes on from them) */
+    int ls_bit, ls_cnt;             /* the line stipple: its bit, the pixels left on it (LSCONTINUE) */
+    int ls_saved_bit, ls_saved_cnt; /* where a command without LSCONTINUE starts it (LSPATSAVE) */
+    int z_bit;                      /* ZPATTERN's next bit (ZCONTINUE) */
 
     /* VC1 */
     uint16_t vc1_addr;
     uint8_t vc1_reg[128];
     uint8_t vc1_xmap[128];
     uint8_t vc1_sysctl;
-    int cursor_shown_y;             /* the cursor's top row as last shown (its rows redrawn when it moves) */
+    uint8_t vc1_pending;            /* the last byte through the mode table or the RAM (read at 0x80) */
+    int cursor_shown_y;            /* the cursor's top row as last shown (its rows redrawn when it moves) */
     uint32_t cursor_ver;            /* the cursor's moves and pattern changes (in the picture's signature) */
 
     /* Bt479 */

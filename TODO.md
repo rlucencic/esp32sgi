@@ -448,15 +448,27 @@ in the picture's signature, by which the runtimes redraw).
 Left in phase 6 (graphics):
 - The icon views' colours (their 3-3-2 palette segment, the beige dither
   of their background) not checked against a real Indigo.
-- Not emulated: REX's screen masks (SMASK0-7: the X server clips its
-  lines with SMASK0/1, GL its windows), the clip ID planes as a test, lines
-  and their slopes (XSTATE's octants, MINORSLOPE), shading (the colour
-  slopes), REX revision 0/1's bit 16, the Bt479's window mode, the VC1's
-  video timing (60 Hz assumed). Each logs once when software uses it.
-- GL: the demos login (2026-12-06) starts buttonfly from its session. Its
-  window is drawn wrongly (no lines or shading) and over the windows on
-  top of it (no GL clipping). Its buffer swaps run now (the retrace
-  interrupt's polarity, fixed that day); not checked further.
+- Not emulated: REX's colour compares (COLORCOMP), INITFRAC, LSADVLAST,
+  the antialiased opcodes' weights (drawn plainly), REX revision 0/1's bit
+  16, the Bt479's window mode, the VC1's video timing (60 Hz assumed), the
+  odd XMAP bank (the even one shown for every pixel). Each logs once when
+  software uses it.
+- GL (2026-12-06, the user's request: "lines, shading and GL clipping"):
+  buttonfly draws as it should (its bevelled buttons, stroke lettering,
+  the flight to a submenu, double-buffered and swapped) and stays clipped
+  when the Notifier is raised over it (only its visible strip animates).
+  Lines, the stipple, shading, RGB mode, XYWIN, the screen masks and clip
+  IDs, double buffers and their display, from IRIX's sys/lg1hw.h, libgl,
+  lg1.so and lg1.a (docs/hardware.md). Electropaint (/usr/demos/bin/ep,
+  from buttonfly's Unix Command Shell) runs full screen in dithered RGB
+  (its tiles flat, their outlines the olive GL asks for); bongo shades its
+  tumbling solids in RGB (SHADE, RGBMODECMD, DITHER: smooth gradients in
+  its borderless 4-bit window, DID mode 0x034F). Not seen in use yet, so
+  checked by chips_test only: the clip ID planes (the X server chose
+  rectangles when buttonfly was overlapped), masks 3 and 4. INITFRAC
+  (bongo's spans carry it) isn't emulated. The demos installed are few
+  (buttonfly, electropaint, bongo, the colour tools, gr_osview); the rest
+  of the demos subsystems aren't on the image.
 - Fixed 2026-12-06: the PIC's graphics DMA (IRIX's Lg1PixelDma(): the
   desktop's backdrop, then the mouse: the X server stuck after the kernel's
   DMA timed out), the retrace latch's polarity (INT2 config bit 3).

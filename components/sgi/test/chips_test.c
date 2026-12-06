@@ -973,6 +973,225 @@ static void rect(int x0, int y0, int x1, int y1, uint8_t colour, uint32_t cmd)
     rex_r(0x800);                                       /* GO: the command register read */
 }
 
+/* 12.11 fixed point as GL writes XSTARTF, YSTARTF, XENDF, YENDF and the
+ * colours (a float plus 4096.0: the low 23 bits) */
+static uint32_t f11(double v)
+{
+    return (uint32_t)(v * 2048.0 + 0.5) & 0x7FFFFF;
+}
+
+/* A slope as GL writes it: sign and magnitude, the magnitude in bits 22:0
+ * with 15 fraction bits (MINORSLOPE) or 11 (the colours') */
+static uint32_t slope(double v, int frac)
+{
+    return (v < 0 ? 0x80000000u : 0) | ((uint32_t)((v < 0 ? -v : v) * (1 << frac) + 0.5) & 0x7FFFFF);
+}
+
+static uint16_t *line_buf(void)
+{
+    static uint16_t b[LG1_WIDTH];
+    return b;
+}
+
+static void span_at(int x0, int x1, int y, uint32_t cmd)
+{
+    rex_w(0x0C, (uint32_t)x0);
+    rex_w(0x1C, (uint32_t)y);
+    rex_w(0x84, (uint32_t)x1);
+    rex_w(0x00, cmd);
+    rex_r(0x800);
+}
+
+/* What IRIX's GL and X server draw (lg1.c: lines, the stipple, shading, RGB
+ * mode, XYWIN, the screen masks and clip IDs, double buffers, their display) */
+static void test_lg1_gl(void)
+{
+    memset(s_g.vram, 0, LG1_WIDTH * LG1_VRAM_ROWS);
+    rex_w(0x47A8, 0x20000000);
+    rex_w(0x08, 0x00FF0000);
+    rex_w(0x38, 7);
+    /* the latch: a GO write alone carries its byte (lightSetDisplayMode()) */
+    rex_w(0x47EC, 5);
+    rex_w(0x4FF0, 0x00);
+    rex_w(0x47EC, 4);
+    rex_w(0x4FF0, 0x02);
+    rex_w(0x47EC, 1);
+    rex_w(0x4FF0, 0x03);
+    rex_w(0x4FF0, 0x3F);
+    CHECK("VC1: GO writes alone carry their bytes (DID 1's mode 0x033F)",
+          s_g.vc1_xmap[2] == 0x03 && s_g.vc1_xmap[3] == 0x3F, 1);
+    latch_w(0x47F0, 5, 0x00);
+    latch_w(0x47F0, 4, 0x80);
+    CHECK("VC1: address 0x80 reads the mode table's last byte (lightPositionCursor())", latch_r(0x47F0, 0), 0x3F);
+    /* an x-major line from (100, 200) to x 110, dy/dx 0.5, started by
+       MINORSLOPE's GO write (GL's __line()) */
+    rex_w(0x00, 0x30000141);
+    rex_w(0x10, f11(100));
+    rex_w(0x20, f11(200));
+    rex_w(0x18, f11(110));
+    rex_w(0x830, slope(0.5, 15));
+    CHECK("REX x-major line: its start", px(100, 200), 7);
+    CHECK("REX x-major line: y by MINORSLOPE (x 102: y 201, x 105: y 202)", px(102, 201) == 7 && px(105, 202) == 7 &&
+          px(102, 200) == 0 && px(105, 203) == 0, 1);
+    CHECK("REX x-major line: its end drawn, not past", px(110, 205) == 7 && px(111, 205) == 0 && px(99, 200) == 0, 1);
+    /* a y-major line upwards, slope -0.25 (sign and magnitude), then its
+       wide line's pass by a GO write of XSTARTF alone: from the same YSTART */
+    rex_w(0x00, 0x30000201);
+    rex_w(0x20, f11(100));
+    rex_w(0x10, f11(300));
+    rex_w(0x28, f11(90));
+    rex_w(0x830, slope(-0.25, 15));
+    CHECK("REX y-major line: x by MINORSLOPE's sign and magnitude", px(300, 100) == 7 && px(299, 99) == 7 &&
+          px(299, 96) == 7 && px(298, 95) == 7 && px(297, 90) == 7, 1);
+    CHECK("REX y-major line: not past YEND", px(297, 89) == 0 && px(300, 101) == 0, 1);
+    rex_w(0x810, f11(301));
+    CHECK("REX wide line: a pass from YSTART as written, not where the last line left it",
+          px(301, 100) == 7 && px(298, 90) == 7, 1);
+    /* the stipple: 0xFF00FF00, 32 bits, a pixel a bit */
+    rex_w(0x64, 0xFF00FF00);
+    rex_w(0x68, 0x000F0101);
+    rex_w(0x00, 0x30000941);
+    rex_w(0x10, f11(100));
+    rex_w(0x20, f11(300));
+    rex_w(0x18, f11(111));
+    rex_w(0x830, slope(0, 15));
+    CHECK("REX stipple: bits set drawn, clear ones not", px(100, 300) == 7 && px(107, 300) == 7 && px(108, 300) == 0 &&
+          px(111, 300) == 0, 1);
+    rex_w(0x00, 0x30002941);                            /* LSCONTINUE: from bit 12 (clear) */
+    rex_w(0x20, f11(301));
+    rex_w(0x10, f11(100));
+    rex_w(0x18, f11(103));
+    rex_w(0x830, slope(0, 15));
+    CHECK("REX stipple: LSCONTINUE goes on from where it stopped", px(100, 301), 0);
+    rex_w(0x00, 0x30002941);
+    rex_w(0x20, f11(302));
+    rex_w(0x10, f11(100));
+    rex_w(0x18, f11(107));
+    rex_w(0x830, slope(0, 15));                         /* (bits 16-23: set) */
+    CHECK("REX stipple: LSCONTINUE on into the next set bits", px(100, 302) == 7 && px(107, 302) == 7, 1);
+    rex_w(0x800, 0x00002002);                           /* LSPATSAVE (at bit 24) */
+    rex_w(0x00, 0x30000941);
+    rex_w(0x20, f11(303));
+    rex_w(0x10, f11(100));
+    rex_w(0x18, f11(103));
+    rex_w(0x830, slope(0, 15));
+    CHECK("REX stipple: LSPATSAVE, then a line without LSCONTINUE from there (bit 24: clear)", px(100, 303), 0);
+    /* shading: COLORREDF 10, SLOPERED 1.0 a pixel (GL's polygon spans);
+       then -1.0 */
+    rex_w(0x3C, f11(10));
+    rex_w(0x50, slope(1.0, 11));
+    span_at(500, 505, 310, 0x30020121);
+    CHECK("REX shading: the colour steps by SLOPERED", px(500, 310) == 10 && px(503, 310) == 13 && px(505, 310) == 15 &&
+          px(506, 310) == 0, 1);
+    rex_w(0x3C, f11(10));
+    rex_w(0x50, slope(-1.0, 11));
+    span_at(500, 505, 311, 0x30020121);
+    CHECK("REX shading: a negative slope (sign and magnitude)", px(505, 311), 5);
+    /* RGB mode: red 255, green 0, blue 255 as 3-3-2 (red 7:5, blue 4:3) */
+    rex_w(0x3C, f11(255));
+    rex_w(0x44, f11(0));
+    rex_w(0x4C, f11(255));
+    span_at(510, 510, 312, 0x30004121);
+    CHECK("REX RGB mode: the index from red, green and blue", px(510, 312), 0xF8);
+    rex_w(0x38, 7);
+    /* GL's polygon spans (LRQPOLY): a right edge left of the start is empty */
+    span_at(520, 515, 313, 0x32000121);
+    CHECK("REX polygon span: right edge left of XSTART: nothing", px(515, 313) == 0 && px(520, 313) == 0, 1);
+    span_at(520, 525, 313, 0x32000121);
+    CHECK("REX polygon span: drawn to XEND", px(520, 313) == 7 && px(525, 313) == 7 && px(526, 313) == 0, 1);
+    /* XSTATE's top bits as command bits: COLORAUX (the X server's 0x13FF0000) */
+    rex_w(0x08, 0x13FF0000);
+    rex_w(0x0C, 530);
+    rex_w(0x1C, 350);
+    rex_w(0x84, 533);
+    rex_w(0x00, 0x00000121);
+    rex_w(0x870, 0x0A0B0C0D);
+    rex_w(0x08, 0x00FF0000);
+    CHECK("REX XSTATE's COLORAUX: the host's pixels", px(530, 350) == 0x0A && px(533, 350) == 0x0D, 1);
+    rex_w(0x38, 7);
+    /* the X server's clipped spans: SMASK1 with its 2048, AUX2 0x20000F11 */
+    rex_w(0x7C, (uint32_t)(2048 + 610) << 16 | (2048 + 600));
+    rex_w(0x80, (uint32_t)(2048 + 320) << 16 | (2048 + 320));
+    rex_w(0x47A8, 0x20000F11);
+    span_at(590, 620, 320, 0x30000121);
+    CHECK("REX screen mask: drawn inside", px(600, 320) == 7 && px(610, 320) == 7, 1);
+    CHECK("REX screen mask: not outside", px(599, 320) == 0 && px(611, 320) == 0, 1);
+    /* a GL window: XYWIN its origin (400, 400), its coordinates plus 2048,
+       its mask the kernel's (no 2048), AUX2 0x20000FF1 */
+    rex_w(0x47FC, 400 << 16 | 400);
+    rex_w(0x7C, 415 << 16 | 405);
+    rex_w(0x80, 420 << 16 | 400);
+    rex_w(0x47A8, 0x20000FF1);
+    span_at(2048, 2048 + 30, 2048, 0x30000121);
+    rex_w(0x47FC, 0x08000800);
+    CHECK("REX XYWIN: a GL window's pixels at its origin plus their coordinates less 2048",
+          px(405, 400) == 7 && px(415, 400) == 7, 1);
+    CHECK("REX XYWIN: clipped by the kernel's mask", px(404, 400) == 0 && px(416, 400) == 0 && px(0, 0) == 0, 1);
+    /* clip IDs: CID 1 at 700-709 (AUX2 3: the clip ID planes), then a span
+       through planes | 0xF1 | (1 << 1) << 8 (lightValidateClip()) */
+    rex_w(0x47A8, 0x60000000);
+    rect(700, 330, 709, 330, 1, 0x30000329);
+    rex_w(0x38, 7);
+    rex_w(0x7C, (uint32_t)720 << 16 | 690);
+    rex_w(0x80, (uint32_t)330 << 16 | 330);
+    rex_w(0x47A8, 0x200002F1);
+    span_at(690, 720, 330, 0x30000121);
+    CHECK("REX clip IDs: drawn where the CID planes match", px(700, 330) == 7 && px(709, 330) == 7, 1);
+    CHECK("REX clip IDs: not elsewhere in the mask", px(699, 330) == 0 && px(710, 330) == 0, 1);
+    /* the kernel's clip rectangles: the first mask the screen mask, the
+       next ones the window's visible rectangles, a pixel in any of them */
+    rex_w(0x7C, (uint32_t)760 << 16 | 730);
+    rex_w(0x80, (uint32_t)335 << 16 | 335);
+    rex_w(0x4790, (uint32_t)735 << 16 | 730);
+    rex_w(0x4794, (uint32_t)335 << 16 | 335);
+    rex_w(0x4798, (uint32_t)760 << 16 | 755);
+    rex_w(0x479C, (uint32_t)335 << 16 | 335);
+    rex_w(0x47A8, 0x200FFFF7);                          /* (each enabled mask its clip IDs, as the kernel's 0x2000FFF3) */
+    span_at(725, 765, 335, 0x30000121);
+    CHECK("REX clip rectangles: drawn in either", px(730, 335) == 7 && px(735, 335) == 7 && px(760, 335) == 7, 1);
+    CHECK("REX clip rectangles: not between them, nor outside the screen mask",
+          px(736, 335) == 0 && px(754, 335) == 0 && px(761, 335) == 0 && px(729, 335) == 0, 1);
+    rex_w(0x47A8, 0x00000000);                          /* (no planes) */
+    span_at(725, 765, 336, 0x30000121);
+    CHECK("REX AUX2 planes 0: nothing drawn", px(730, 336), 0);
+    rex_w(0x47A8, 0x20000000);
+    /* double buffers: the high nibble (DBLDST1), the low (DBLDST0), a copy
+       from the high one (DBLSRC) into the low */
+    rex_w(0x04, 0x28);
+    rect(800, 340, 803, 340, 5, 0x30000329);
+    rex_w(0x04, 0x24);
+    rect(800, 340, 803, 340, 3, 0x30000329);
+    CHECK("REX double buffers: each nibble its buffer's", px(800, 340), 0x53);
+    rex_w(0x04, 0x34);
+    rex_w(0x0C, 810);
+    rex_w(0x1C, 340);
+    rex_w(0x84, 813);
+    rex_w(0x88, 340);
+    rex_w(0x00, 0x30080329);
+    rex_w(0x834, (uint32_t)((-10 & 0xFFFF) << 16));
+    rex_w(0x04, 0);
+    CHECK("REX double buffers: a copy from the high nibble into the low", px(810, 340), 0x05);
+    /* their display: DID 1's mode 0x033F (4-bit, the high nibble, segment
+       3, its colours from 0x30), then 0x033D (the low nibble) */
+    s_g.vc1_reg[0x40] = 0x10;
+    s_g.vc1_reg[0x41] = 0x00;
+    s_g.vc1_ram[0x1000 + 2 * 340] = 0x20;
+    s_g.vc1_ram[0x1000 + 2 * 340 + 1] = 0x00;
+    s_g.vc1_ram[0x2000] = 0;
+    s_g.vc1_ram[0x2001] = 1;
+    s_g.vc1_ram[0x2002] = 0;
+    s_g.vc1_ram[0x2003] = 1;                            /* x 0: DID 1 */
+    s_g.pal565[0x335] = 0x1234;
+    s_g.pal565[0x333] = 0x4321;
+    latch_w(0x47F0, 6, 0x0C);                           /* video, DIDs */
+    lg1_render_line(&s_g, 340, line_buf());
+    CHECK("LG1 picture: a 4-bit window shows its nibble from its colours' place", line_buf()[800], 0x1234);
+    s_g.vc1_xmap[3] = 0x3D;
+    lg1_render_line(&s_g, 340, line_buf());
+    CHECK("LG1 picture: the swap's bit 1 shows the other nibble", line_buf()[800], 0x4321);
+    latch_w(0x47F0, 6, 0x00);
+}
+
 static void test_lg1(void)
 {
     uint8_t *mem = malloc(LG1_MEM_BYTES);
@@ -993,8 +1212,10 @@ static void test_lg1(void)
     CHECK("LG1: CFGSEL three bits", rex_r(0x47EC), 7);
     rex_w(0x04, 0xFFFFFFFF);
     CHECK("LG1: AUX1 ten bits", rex_r(0x04), 0x3FF);
+    rex_w(0x04, 0);                                     /* (no double buffers: the PROM's AUX1) */
     rex_w(0x47FC, 0xFFFFFFFF);
     CHECK("LG1: XYWIN 0x0FFF0FFF", rex_r(0x47FC), 0x0FFF0FFF);
+    rex_w(0x47FC, 0x08000800);                          /* (as the PROM and the X server draw: screen positions) */
     rex_w(0x47E4, 0xA5);
     CHECK("LG1: WCLOCK keeps its byte", rex_r(0x47E4), 0xA5);
     rex_w(0x47EC, 4);
@@ -1223,6 +1444,7 @@ static void test_lg1(void)
     rex_r(0x870);
     CHECK("REX host read: the second read gives the pixels", rex_r(0x870), 0x10101010);
     CHECK("REX host read: and on", rex_r(0x870), 0x20202020);
+    test_lg1_gl();
     /* video off: black */
     latch_w(0x47F0, 6, 0x00);
     lg1_render_line(&s_g, 6, line);

@@ -608,16 +608,23 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     0x03FF00nn for copy fills, 0x13FF0000 with a host-data fill. With a
     nonzero logic op in the command (0x30000121: its lines) that one. The
     PROM writes XSTATE 0x03FF0000 too, and its colour through COLORREDI.
-    RWMASK is 0 under IRIX (written by the kernel's context switch): not a
-    write mask.
+    XSTATE's top four bits are command bits for X: 28 COLORAUX, 29
+    LOGICSRC, 30 LSOPAQUE, 31 ZOPAQUE [IRIX sys/lg1hw.h] (its tile copies
+    0x23FF0000, host fills 0x13FF0000). RWMASK ("readmask#writemask") is
+    0 in the X server's contexts and 0xFF in GL's (gl_rex_init(); the
+    kernel's context switch restores it): GL's write mask (the emulator:
+    XSTATE's 23:16 or RWMASK's 7:0).
   - AUX2's top three bits choose the destination planes
     (lightSetDestinationPlanes()): 1 the colour planes, 2 the pop-up planes
     (rexClearOverlays(): command 0x329 with XSTATE 0x03FF0000), 3 the clip
     ID planes (cleared once at start).
-  - The kernel's context switch (lightPcxSwitch) reads and restores XSTART,
-    YSTART, XENDF, YENDF, XSAVE, the colours, patterns and RWAUX1 around
-    the X server's work: XSTART/YSTART hold the current position, XSAVE a
-    block's row start (the emulator's reading).
+  - The kernel's context switch (lightPcxSwap()) reads REX's current
+    registers (XSTART, YSTART, the colours, patterns, XSAVE, RWAUX1), writes
+    TOGGLECTXT and reads the next ones; it restores the current ones,
+    toggles and writes the next ones. The emulator keeps one set, with the
+    drawing position apart: reading XSTART/YSTART gives the position,
+    writing them sets both, and a command without XYCONTINUE starts at XSAVE
+    (a block's row start) and YSTART as written.
   - Rows run from XSTART towards XEND, as from YSTART towards YEND: the
     X server's tile fills (rexTileRects(), command 0x00080329 with XSTATE
     0x23FF0000) put a 16 x 16 tile through RWAUX1, then double it with
@@ -638,6 +645,79 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   - After every register write the X server writes 0 to offset 0x7FC (no
     register there; ignored here). The kernel's retrace handler waits for
     CONFIGMODE bits 28:24 to clear.
+  - The DAC's and VC1's latch: a GO write carries its own byte (the
+    kernel's lightSetDisplayMode() writes the XMAP with GO writes alone;
+    the PROM and the X server write the byte both ways). VC1 address 0x80
+    (select 0) reads the byte last written through the mode table or the
+    RAM: lightPositionCursor(), interrupting the X server between an
+    entry's two bytes, reads it and writes it again before putting the
+    address back (ours, from that).
+- REX's command bits, AUX1's and AUX2's, by name [IRIX sys/lg1hw.h, in
+  IRIX 5.3's development headers]: opcode in 2:0 (0 NOP, 1 DRAW, 2
+  LSPATSAVE, 3 LDPIXEL, 4/5 ANTITOP/ANTIBOT, 6 ANTIAUX, 7 NOP); 3 BLOCK, 4
+  LENGTH32, 5 QUADMODE, 6 XMAJOR, 7 XYCONTINUE, 8 STOPONX, 9 STOPONY, 10
+  ENZPATTERN, 11 ENLSPATTERN, 12 LSADVLAST, 13 LSCONTINUE, 14 RGBMODECMD, 15
+  DITHER, 16 COLORCOMP, 17 SHADE, 18 INITFRAC, 19 LOGICSRC, 20
+  SHADECONTINUE, 21 COLORAUX, 22 LSOPAQUE, 23 ZOPAQUE, 24 ZCONTINUE, 25
+  LRQPOLY; 31:28 the logic op. AUX1: 0/1 FRACTION0/1, 2 DBLDST0, 3
+  DBLDST1, 4 DBLSRC, 5 DOUBLEBUF, 6-8 COLORCOMPLT/EQ/GT, 9 DITHERRANGE.
+  AUX2: 3:0 SMASK0-3 enables (the registers smask1-4), 7:4 each one's
+  "inside", 11:8 to 23:20 CIDMATCH1-4, 31:29 the planes (0 none). The
+  header's register struct calls the fixed-point formats fixed12 (XSTARTI),
+  fixed12_11 (XSTARTF), fixed12_15 (XSTART), fixed9_11 (the colours) and
+  DDAslope (MINORSLOPE, the colour slopes), unions with a float: the
+  software adds a magic float and the board takes the low bits.
+- How IRIX's GL draws (2026-12-06) [IRIX: /usr/gfx/arch/IP12LG1/libgl.so,
+  not stripped; its REX traffic traced under buttonfly]:
+  - Base commands (gl_init_wstate()): points 0x30040001, lines 0x30040801,
+    polygon spans 0x32040121 (LRQPOLY), characters 0x300405A1, clears
+    0x30040129, pixel writes 0x30240089, reads 0x0004008B; its drawing
+    then runs without INITFRAC (0x30000001, 0x30000941, 0x30000A01,
+    0x32000121).
+  - Lines (__line()): |dx| > |dy| (x-major) adds XMAJOR | STOPONX and
+    writes XSTARTF, YSTARTF, XENDF; else STOPONY and YENDF. MINORSLOPE is
+    dy / |dx| (dx / |dy|) plus 256.0 with the slope's sign: sign and
+    magnitude, 15 fraction bits; its GO write starts the line. Wide lines
+    draw passes by GO writes of YSTARTF (XSTARTF) a pixel apart, each from
+    the same other coordinate, LSPATSAVE first with LSCONTINUE (the
+    emulator: both ends drawn, each pixel at the coordinates' integer
+    parts, the drawing position apart from XSTART/YSTART as written).
+  - Shaded lines and polygons (__line_shade(), __subtri_sh()): COLORREDF
+    the start, SLOPERED (and green, blue with RGBMODECMD) the step a pixel,
+    plus 4096.0 with its sign (11 fraction bits); polygon spans as
+    XSTARTI, YSTARTI, COLORREDF, then a GO write of XENDF (the right
+    edge), the polygon stipple a rotated ZPATTERN with GO.
+  - Coordinates: GL draws at its window's position plus 2048, the kernel
+    sets XYWIN to the window's origin on the screen (lightValidateClip():
+    buttonfly's 0x01C9009E at (457, 158)); the X server and the PROM draw
+    at screen positions with XYWIN 0x08000800. So a pixel lands at the
+    coordinates plus XYWIN less 2048 (in 12 bits). The screen masks
+    compare in 11 bits: the X server's carry the 2048 (0x0A2B094B for
+    331-555), the kernel's for GL windows don't (lightComputeSmask1():
+    0x038A01C9 for 457-906).
+  - Clipping: the kernel gives a GL window AUX2 planes | 0xF1 | (1 << cid)
+    << 8 with a clip ID, or the X server's bits; buttonfly got 0x20000FF1
+    (mask 1 its window, every clip ID) and, with the Notifier raised over
+    it, 0x2000FFF3 (mask 2 its visible rectangle). The X server clips its
+    own lines with mask 1 and AUX2 0x20000F11. The emulator: a pixel passes
+    mask 1 if enabled and one of masks 2-4 if any is, each inside or out as
+    its polarity says, the pixel's clip ID in that mask's CIDMATCH (ours).
+  - Double buffering: the kernel's lightAux1Register() sets AUX1 (DBLSRC
+    for reading the front, DBLDST0 drawing the front, DBLDST1 the back);
+    buttonfly alternates 0x2E6 and 0x2FA, drawing a nibble each frame. The
+    XMAP mode's low byte: bit 0 4-bit pixels, bit 1 the nibble shown (the
+    retrace handler's swap toggles it), bits 3:2 the segment, bits 7:4
+    the 16 colours' place in it (buttonfly's DID 0x033F: its map at
+    segment 3's 0x30-0x3F; a 1-2-1 RGB map at 0x40 for 0x034D). The
+    emulator: 4-bit writes into the selected nibbles, the high one for
+    DBLDST1 and bit 1 (ours).
+  - RGB mode (ours, from the maps X loads for its RGB visuals): 8-bit
+    pixels 3-3-2 as red 7:5, blue 4:3, green 2:0 (segment 0); 4-bit ones
+    1-2-1 as red 3, green 2:1, blue 0. Dithering: a 4 x 4 ordered dither
+    (ours). Electropaint draws flat RGB spans and lines dithered
+    (0x3200C121, 0x3000E941, 0x3000EA01, its clears 0x3000C329); bongo
+    Gouraud-shaded ones (0x3206C121: SHADE, INITFRAC, RGBMODECMD, DITHER)
+    in a borderless double-buffered window (DID mode 0x034F).
   - The VC1 (X's tables, read back from its RAM): DID entry pointer
     (registers 0x40-0x41) 0x0900, a 16-bit pointer per row (768, to
     0x0F00); a row's table a 16-bit count and that many (x << 5 | DID)

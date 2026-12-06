@@ -17,9 +17,15 @@
  *   rows from YSTART towards YEND, the software choosing the end that
  *   overlaps safely), glyphs a row per GO of ZPATTERN (MSB first; ZOPAQUE:
  *   COLORBACK where a bit is clear) with XYCONTINUE and STOPONX but not
- *   STOPONY, the next row's x back at XSTART. How the rest behaves is ours,
- *   each marked "(ours)" below; commands with bits this doesn't know are
- *   logged once.
+ *   STOPONY, the next row's x back at XSTART.
+ * - The rest of the command bits, AUX1's and AUX2's and XSTATE's top four
+ *   by name and place: IRIX 5.3's own sys/lg1hw.h (in its development
+ *   headers); the opcodes in bits 2:0 the same. What they do: from how
+ *   IRIX's GL (libgl.so for IP12LG1: its lines, polygons, shading, double
+ *   buffers), its X server (lg1.so) and kernel driver (lg1.a: the windows'
+ *   clipping) drive them, read with llvm-objdump and traced on the emulator
+ *   (docs/hardware.md). How the rest behaves is ours, each marked "(ours)"
+ *   below; commands with bits this doesn't emulate are logged once.
  * - The VC1's configuration select codes 0-3 (registers, the XMAP mode
  *   table, its RAM, a test register): MAME's vc1.cpp (compared); the VC1's
  *   own registers are kept, not interpreted, until software is seen to
@@ -31,30 +37,62 @@
 #include <string.h>
 #include "lg1.h"
 
-/* Command bits (NetBSD's lightreg.h) */
-#define CMD_DRAW        0x00000001u
-#define CMD_OPCODE      0x00000003u     /* (bits 1:0: 1 DRAW, 3 a read for the host: IRIX's lightInitInfo()) */
+/* Command bits (sys/lg1hw.h) */
+#define CMD_OPCODE      0x00000007u     /* 0 NOP, 1 DRAW, 2 LSPATSAVE, 3 LDPIXEL (a read for the host), 4 and 5 an
+                                           antialiased line's top and bottom, 6 an antialiased point, 7 NOP */
+#define OP_DRAW         1
+#define OP_LSPATSAVE    2
+#define OP_LDPIXEL      3
+#define OP_ANTITOP      4
+#define OP_ANTIAUX      6
 #define CMD_BLOCK       0x00000008u
 #define CMD_LENGTH32    0x00000010u
 #define CMD_QUADMODE    0x00000020u
+#define CMD_XMAJOR      0x00000040u     /* a line stepping in x (with STOPONX); STOPONY alone: in y */
 #define CMD_XYCONTINUE  0x00000080u
 #define CMD_STOPONX     0x00000100u
 #define CMD_STOPONY     0x00000200u
 #define CMD_ENZPATTERN  0x00000400u
-#define CMD_ENLSPATTERN 0x00000800u     /* LSPATTERN as a pattern (REX3's place for it is after ENZPATTERN's
-                                           too; the X server writes LSPATTERN with GO a row at a time: ours) */
+#define CMD_ENLSPATTERN 0x00000800u     /* the line stipple (the X server also writes LSPATTERN with GO a row
+                                           at a time) */
+#define CMD_LSADVLAST   0x00001000u
+#define CMD_LSCONTINUE  0x00002000u     /* the stipple on from where the last command left it */
+#define CMD_RGBMODE     0x00004000u     /* RGBMODECMD: the colour from the red, green and blue registers */
+#define CMD_DITHER      0x00008000u
+#define CMD_COLORCOMP   0x00010000u
+#define CMD_SHADE       0x00020000u     /* the colours stepped by the slopes each pixel */
+#define CMD_INITFRAC    0x00040000u
 #define CMD_LOGICSRC    0x00080000u
+#define CMD_SHADECONTINUE 0x00100000u   /* the colours on from where the last command left them */
+#define CMD_COLORAUX    0x00200000u     /* the pixels from or to RWAUX1 (see span() and host_read()) */
+#define CMD_LSOPAQUE    0x00400000u     /* COLORBACK where the stipple's bit is 0 */
 #define CMD_ZOPAQUE     0x00800000u
-#define CMD_LSOPAQUE    0x00400000u     /* (beside ZOPAQUE: COLORBACK where LSPATTERN's bit is 0; ours) */
 #define CMD_ZCONTINUE   0x01000000u
-#define CMD_HOSTDATA    0x00200000u     /* the pixels from or to RWAUX1 (IRIX: see host_go()) */
-#define CMD_KNOWN       (CMD_OPCODE | CMD_BLOCK | CMD_LENGTH32 | CMD_QUADMODE | CMD_XYCONTINUE | CMD_STOPONX | \
-                         CMD_STOPONY | CMD_ENZPATTERN | CMD_ENLSPATTERN | CMD_LOGICSRC | CMD_ZOPAQUE | CMD_LSOPAQUE | \
-                         CMD_ZCONTINUE | CMD_HOSTDATA | \
-                         0xF0000000u)
+#define CMD_LRQPOLY     0x02000000u     /* GL's polygon spans (see span()) */
+/* Not emulated (logged once): LSADVLAST (the stipple advanced on a line's
+ * last pixel), COLORCOMP (AUX1's colour compares), INITFRAC (GL's commands
+ * as it starts carry it, its drawing then doesn't) */
+#define CMD_IGNORED     (CMD_LSADVLAST | CMD_COLORCOMP | CMD_INITFRAC)
+#define CMD_UNKNOWN     0x0C000000u
+
+/* XSTATE's top four bits: command bits as the X server sets them there
+ * ("remapping for X": its tile copies 0x23FF0000, its host fills 0x13FF0000) */
+#define XSTATE_COLORAUX 0x10000000u
+#define XSTATE_LOGICSRC 0x20000000u
+#define XSTATE_LSOPAQUE 0x40000000u
+#define XSTATE_ZOPAQUE  0x80000000u
+
+/* AUX1 (sys/lg1hw.h; the kernel's lightAux1Register() sets the buffers:
+ * DBLSRC for reading the front, DBLDST0 drawing the front, DBLDST1 the
+ * back) */
+#define AUX1_DBLDST0    0x004u
+#define AUX1_DBLDST1    0x008u
+#define AUX1_DBLSRC     0x010u
+#define AUX1_DOUBLEBUF  0x020u
 
 /* The planes AUX2's top bits choose (IRIX's lightSetDestinationPlanes(),
- * its X server's rexClearOverlays(): 2 cleared with logic op 0) */
+ * its X server's rexClearOverlays(): 2 cleared with logic op 0); 0 none */
+#define PLANES_NONE     0
 #define PLANES_COLOUR   1
 #define PLANES_PUP      2
 #define PLANES_CID      3
@@ -269,9 +307,10 @@ static void vc1_write(lg1_t *g, int sel, uint8_t v)
         }
         g->vc1_addr++;
         break;
-    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->pal_ver++; break;
+    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->vc1_pending = v; g->pal_ver++; break;
     case 2: {                                           /* (counts on: the PROM's tables) */
         unsigned a = g->vc1_addr++ & (LG1_VC1_RAM - 1);
+        g->vc1_pending = v;
         unsigned ep = (unsigned)(g->vc1_reg[0x20] << 8 | g->vc1_reg[0x21]);
         g->vc1_ram[a] = v;
         if (a - ep < 256) {
@@ -299,7 +338,17 @@ static void vc1_write(lg1_t *g, int sel, uint8_t v)
 static uint8_t vc1_read(lg1_t *g, int sel)
 {
     switch (sel) {
-    case 0: return g->vc1_reg[g->vc1_addr++ & 0x7F];
+    case 0:
+        if ((g->vc1_addr & 0xFF) == 0x80) {
+            /* the byte written last through the mode table or the RAM:
+               IRIX's lightPositionCursor(), interrupting the X server
+               between an entry's two bytes, reads it here and writes it
+               again before putting the address back (ours, from that: the
+               VC1 holds a pair's first byte until its second comes) */
+            g->vc1_addr++;
+            return g->vc1_pending;
+        }
+        return g->vc1_reg[g->vc1_addr++ & 0x7F];
     case 1: return g->vc1_xmap[g->vc1_addr++ & 0x7F];
     case 2: return g->vc1_ram[g->vc1_addr++ & (LG1_VC1_RAM - 1)];
     case 3: return 0;                                   /* (the test register: ours) */
@@ -314,8 +363,6 @@ static uint8_t vc1_read(lg1_t *g, int sel)
 
 /* ---- REX: drawing ---- */
 
-static inline int xstarti(const lg1_t *g) { return (int)((g->xstart >> 15) & 0xFFF); }
-static inline int ystarti(const lg1_t *g) { return (int)((g->ystart >> 15) & 0xFFF); }
 static inline int xendi(const lg1_t *g) { return (int)((g->xend >> 15) & 0xFFF); }
 static inline int yendi(const lg1_t *g) { return (int)((g->yend >> 15) & 0xFFF); }
 
@@ -350,78 +397,312 @@ static void log_command(lg1_t *g, uint32_t c)
     }
     if (g->seen_n < (int)(sizeof(g->seen_cmd) / sizeof(g->seen_cmd[0]))) {
         g->seen_cmd[g->seen_n++] = c;
-        if (c & ~CMD_KNOWN) {
-            logf_(g, "LG1: REX command %08X: bits %08X not known (drawn without them)", c, c & ~CMD_KNOWN);
+        if (c & (CMD_IGNORED | CMD_UNKNOWN)) {
+            logf_(g, "LG1: REX command %08X: bits %08X not emulated (drawn without them)", c,
+                  c & (CMD_IGNORED | CMD_UNKNOWN));
         } else {
             logf_(g, "LG1: REX command %08X", c, 0);
         }
     }
 }
 
-/* The planes being drawn (AUX2's top bits): a pixel's value there and its
- * write; -1 for planes this board hasn't (logged, nothing drawn)
+/* The planes being drawn (AUX2's top bits): -1 for planes this board
+ * hasn't (logged, nothing drawn); 0 none (nothing drawn)
  */
 static int planes(lg1_t *g)
 {
     int p = (int)(g->aux2 >> 29);
-    if (p != PLANES_COLOUR && p != PLANES_PUP && p != PLANES_CID) {
+    if (p > PLANES_CID) {
         note(g, LOG_PLANES, "LG1: AUX2 chooses planes %u (not known: nothing drawn)", (unsigned)p, 0);
         return -1;
     }
     return p;
 }
 
-static inline uint8_t pixel_get(const lg1_t *g, int p, int x, int y)
-{
-    if (x < 0 || x >= LG1_WIDTH || y < 0 || y >= LG1_VRAM_ROWS) {
-        return 0;
-    }
-    int i = y * LG1_WIDTH + x;
-    return p == PLANES_COLOUR ? g->vram[i] : p == PLANES_PUP ? (g->aux[i] & 3) : (g->aux[i] >> 2) & 3;
-}
-
-/* A pixel through the logic op and the write mask (XSTATE's bits 23:16;
- * the pop-up and clip ID planes their low two); false if outside
- */
-static inline bool pixel_put(lg1_t *g, int p, int x, int y, uint8_t s, int op)
-{
-    if (x < 0 || x >= LG1_WIDTH || y < 0 || y >= LG1_VRAM_ROWS) {
-        return false;
-    }
-    int i = y * LG1_WIDTH + x;
-    uint8_t mask = (uint8_t)(g->xstate >> 16);
-    if (p == PLANES_COLOUR) {
-        uint8_t *q = &g->vram[i];
-        *q = (uint8_t)((*q & ~mask) | (logic(op, s, *q) & mask));
-    } else {
-        int sh = p == PLANES_PUP ? 0 : 2;
-        uint8_t d = (g->aux[i] >> sh) & 3, v = logic(op, s, d) & mask & 3;
-        g->aux[i] = (uint8_t)((g->aux[i] & ~((mask & 3) << sh)) | v << sh);
-    }
-    g->pixels++;
-    return true;
-}
-
-/* The drawing position: XSTART and YSTART are the current pixel (their
- * integer parts), XSAVE the x a block's next row starts at (set with
- * XSTART: ours, from IRIX's context switch, which saves and restores
- * XSTART, YSTART and XSAVE around a GO's work)
- */
-static inline int cur_x(const lg1_t *g) { return (int)((g->xstart >> 15) & 0xFFF); }
-static inline int cur_y(const lg1_t *g) { return (int)((g->ystart >> 15) & 0xFFF); }
-static inline void set_cur(lg1_t *g, int x, int y)
-{
-    g->xstart = ((uint32_t)x & 0xFFF) << 15;
-    g->ystart = ((uint32_t)y & 0xFFF) << 15;
-}
-
 /* The logic op: the command's bits 31:28, or with those 0 XSTATE's bits
  * 27:24 (IRIX's X server puts GC's alu there with command 0x329: its fills,
- * its overlay clears; the PROM uses 3 in the command); ours, from those
+ * its overlay clears; the PROM and GL use 3 in the command); ours, from those
  */
 static inline int logic_op(const lg1_t *g, uint32_t c)
 {
     return (c >> 28) ? (int)(c >> 28) : (int)((g->xstate >> 24) & 15);
+}
+
+/* A slope register: sign and magnitude, the magnitude in bits 22:0 (GL
+ * writes a float plus 256.0 to MINORSLOPE, plus 4096.0 to the colour
+ * slopes, its sign the slope's: the low bits carry it in fixed point)
+ */
+static inline int32_t slope_of(uint32_t v)
+{
+    int32_t m = (int32_t)(v & 0x7FFFFF);
+    return (v & 0x80000000u) ? -m : m;
+}
+
+/* What one command draws with, worked out as it starts */
+typedef struct {
+    uint32_t c;                 /* the command, XSTATE's command bits in */
+    int p, op;                  /* the planes, the logic op */
+    uint8_t wmask;              /* the write mask */
+    int xoff, yoff;             /* XYWIN */
+    uint32_t aux2;              /* the screen masks and their clip ID matches */
+    bool db;                    /* the colour planes as two 4-bit buffers (AUX1's DOUBLEBUF) */
+    uint8_t db_dst;             /* their nibbles written: bit 0 the low one, bit 1 the high one */
+    int db_src;                 /* the nibble read (its shift: 0 or 4) */
+    int32_t slope[3];           /* the colour slopes (11 fraction bits, as the colours) */
+    int row;                    /* the screen row being written (its line key bumped as the drawing leaves
+                                   it, and at the end: after its pixels, for the presenter) */
+} draw_t;
+
+static void setup(lg1_t *g, draw_t *d, uint32_t c)
+{
+    c |= ((g->xstate & XSTATE_COLORAUX) ? CMD_COLORAUX : 0) | ((g->xstate & XSTATE_LOGICSRC) ? CMD_LOGICSRC : 0) |
+         ((g->xstate & XSTATE_LSOPAQUE) ? CMD_LSOPAQUE : 0) | ((g->xstate & XSTATE_ZOPAQUE) ? CMD_ZOPAQUE : 0);
+    d->c = c;
+    d->p = planes(g);
+    d->op = logic_op(g, c);
+    /* the write mask: XSTATE's bits 23:16 (the X server's: its plane
+       masks, RWMASK 0 in its contexts) or RWMASK's low byte (GL writes 0xFF
+       there; the kernel restores it per context); ours, either */
+    d->wmask = (uint8_t)(g->xstate >> 16) | (uint8_t)g->rwmask;
+    d->xoff = (int)(g->xywin >> 16) & 0xFFF;
+    d->yoff = (int)g->xywin & 0xFFF;
+    d->aux2 = g->aux2;
+    d->db = (g->aux1 & AUX1_DOUBLEBUF) && d->p == PLANES_COLOUR;
+    d->db_dst = (uint8_t)(((g->aux1 & AUX1_DBLDST0) ? 1 : 0) | ((g->aux1 & AUX1_DBLDST1) ? 2 : 0));
+    d->db_src = (g->aux1 & AUX1_DBLSRC) ? 4 : 0;
+    d->row = -1;
+    for (int k = 0; k < 3; k++) {
+        d->slope[k] = slope_of(g->slopecolor[k]);
+        if (!(c & CMD_SHADECONTINUE)) {
+            g->cur_color[k] = (int32_t)g->color[k];
+        }
+    }
+    if (!(c & CMD_LSCONTINUE)) {
+        g->ls_bit = g->ls_saved_bit;
+        g->ls_cnt = g->ls_saved_cnt;
+    }
+}
+
+/* Drawing coordinates to the screen's: plus XYWIN less 2048, in 12 bits.
+ * The X server and the PROM draw at screen positions with XYWIN 0x08000800
+ * (its value at reset); GL at its window's position plus 2048 with XYWIN
+ * the window's origin on the screen (the kernel's lightValidateClip()):
+ * buttonfly's spans at x 2242 with XYWIN 0x01C9009E. False outside the
+ * video RAM
+ */
+static inline bool to_screen(const draw_t *d, int x, int y, int *sx, int *sy)
+{
+    *sx = ((x + d->xoff) & 0xFFF) - 2048;
+    *sy = ((y + d->yoff) & 0xFFF) - 2048;
+    return (unsigned)*sx < LG1_WIDTH && (unsigned)*sy < LG1_VRAM_ROWS;
+}
+
+/* The screen masks (AUX2 bits 3:0 enable SMASK1-4's rectangles, bits 7:4
+ * each one's inside, bits 23:8 four bits each: the clip ID values each
+ * passes; sys/lg1hw.h). Each rectangle right << 16 | left, bottom << 16 |
+ * top, compared in 11 bits: the X server's own (its clipped lines, AUX2
+ * 0x20000F11) carry its 2048, the kernel's for a GL window (AUX2
+ * 0x20000FF1, or planes | 0xF1 | (1 << its clip ID) << 8 with clip IDs)
+ * don't. A pixel passes the first mask if it's enabled, and one of the
+ * other three if any is (ours: the kernel puts the GL window's screen mask
+ * in the first, its clip rectangles in the rest)
+ */
+static bool masks_pass(const lg1_t *g, const draw_t *d, int sx, int sy)
+{
+    unsigned en = d->aux2 & 15;
+    if (!en) {
+        return true;
+    }
+    int cid = (g->aux[sy * LG1_WIDTH + sx] >> 2) & 3;
+    bool any = false, passed = false;
+    for (int n = 0; n < 4; n++) {
+        if (!(en & (1u << n))) {
+            continue;
+        }
+        uint32_t mx = g->smask[2 * n], my = g->smask[2 * n + 1];
+        int x = sx & 0x7FF, y = sy & 0x7FF;
+        bool inside = x >= (int)(mx & 0x7FF) && x <= (int)((mx >> 16) & 0x7FF) &&
+                      y >= (int)(my & 0x7FF) && y <= (int)((my >> 16) & 0x7FF);
+        bool pass = inside == (((d->aux2 >> (4 + n)) & 1) != 0) && ((d->aux2 >> (8 + 4 * n + cid)) & 1);
+        if (n == 0) {
+            if (!pass) {
+                return false;
+            }
+        } else {
+            any = true;
+            passed |= pass;
+        }
+    }
+    return !any || passed;
+}
+
+/* A pixel's value at drawing coordinates (a copy's source, a host read):
+ * the planes', the double buffer's nibble (DBLSRC: the high one)
+ */
+static uint8_t pixel_get(const lg1_t *g, const draw_t *d, int x, int y)
+{
+    int sx, sy;
+    if (d->p <= 0 || !to_screen(d, x, y, &sx, &sy)) {
+        return 0;
+    }
+    int i = sy * LG1_WIDTH + sx;
+    if (d->p == PLANES_COLOUR) {
+        return d->db ? (uint8_t)((g->vram[i] >> d->db_src) & 15) : g->vram[i];
+    }
+    return d->p == PLANES_PUP ? (g->aux[i] & 3) : (g->aux[i] >> 2) & 3;
+}
+
+/* A pixel at drawing coordinates: through XYWIN, the screen masks, the
+ * logic op and the write mask. With double buffers the value's low four
+ * bits go into the low nibble (DBLDST0), the high one (DBLDST1) or both,
+ * each nibble under its four bits of the write mask (ours: GL draws its
+ * back buffer so and the swap shows that nibble, see did_mode()). The
+ * pop-up and clip ID planes take the low two bits
+ */
+static void pixel_put(lg1_t *g, draw_t *d, int x, int y, uint8_t s)
+{
+    int sx, sy;
+    if (d->p <= 0 || !to_screen(d, x, y, &sx, &sy) || !masks_pass(g, d, sx, sy)) {
+        return;
+    }
+    int i = sy * LG1_WIDTH + sx;
+    uint8_t mask = d->wmask;
+    if (d->p == PLANES_COLOUR) {
+        uint8_t *q = &g->vram[i];
+        if (d->db) {
+            uint8_t v = *q;
+            for (int k = 0; k < 2; k++) {
+                if (d->db_dst & (1 << k)) {
+                    int sh = 4 * k;
+                    uint8_t m = (uint8_t)((mask >> sh) & 15), dn = (uint8_t)((v >> sh) & 15);
+                    uint8_t r = (uint8_t)((dn & ~m) | (logic(d->op, s & 15, dn) & m));
+                    v = (uint8_t)((v & ~(15 << sh)) | (r & 15) << sh);
+                }
+            }
+            *q = v;
+        } else {
+            *q = (uint8_t)((*q & ~mask) | (logic(d->op, s, *q) & mask));
+        }
+    } else {
+        int sh = d->p == PLANES_PUP ? 0 : 2;
+        uint8_t dv = (g->aux[i] >> sh) & 3, v = logic(d->op, s, dv) & mask & 3;
+        g->aux[i] = (uint8_t)((g->aux[i] & ~((mask & 3) << sh)) | v << sh);
+    }
+    g->pixels++;
+    if (sy != d->row) {
+        if ((unsigned)d->row < LG1_HEIGHT) {
+            g->line_ver[d->row]++;
+        }
+        d->row = sy;
+    }
+}
+
+/* The drawing's last row's line key, at its end */
+static void rows_done(lg1_t *g, draw_t *d)
+{
+    if ((unsigned)d->row < LG1_HEIGHT) {
+        g->line_ver[d->row]++;
+    }
+    d->row = -1;
+}
+
+/* An ordered dither's threshold at a screen position, in sixteenths (ours:
+ * where REX's dither puts its steps isn't known; a 4 x 4 Bayer matrix) */
+static const uint8_t s_bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
+/* A colour channel's top n bits: the integer part (0-255, 11 fraction
+ * bits), dithered from the bits below (DITHER) */
+static inline unsigned channel(int32_t v, int n, int dither)
+{
+    int i = v < 0 ? 0 : (v >> 11) > 255 ? 255 : (int)(v >> 11);
+    int r = (i + ((dither << (8 - n)) >> 4)) >> (8 - n);
+    return (unsigned)(r > (1 << n) - 1 ? (1 << n) - 1 : r);
+}
+
+/* The colour of the pixel at drawing coordinates (x, y): the colour index
+ * (COLORREDI's integer; with DITHER its fraction dithered), or in RGB mode
+ * an index made from the red, green and blue registers: 3-3-2 as bits 7:5
+ * red, 4:3 blue, 2:0 green, with double buffers 1-2-1 as bit 3 red, 2:1
+ * green, 0 blue (ours, from the colour maps IRIX loads for its RGB
+ * visuals: palette segment 0's, segment 3's from 0x40). Then shading steps
+ * the colours by their slopes
+ */
+static uint8_t colour_at(lg1_t *g, draw_t *d, int x, int y)
+{
+    int dith = (d->c & CMD_DITHER) ? s_bayer[(y + d->yoff) & 3][(x + d->xoff) & 3] : 0;
+    uint8_t v;
+    if (d->c & CMD_RGBMODE) {
+        if (d->db) {
+            v = (uint8_t)(channel(g->cur_color[0], 1, dith) << 3 | channel(g->cur_color[1], 2, dith) << 1 |
+                          channel(g->cur_color[2], 1, dith));
+        } else {
+            v = (uint8_t)(channel(g->cur_color[0], 3, dith) << 5 | channel(g->cur_color[2], 2, dith) << 3 |
+                          channel(g->cur_color[1], 3, dith));
+        }
+    } else {
+        v = (uint8_t)((g->cur_color[0] + (dith << 7)) >> 11);
+    }
+    if (d->c & CMD_SHADE) {
+        for (int k = 0; k < ((d->c & CMD_RGBMODE) ? 3 : 1); k++) {
+            g->cur_color[k] += d->slope[k];
+        }
+    }
+    return v;
+}
+
+/* The line stipple's bit now (LSPATTERN MSB first, LSMODE's bits 19:16 its
+ * length less 17), then on: each bit for LSMODE's repeat count of pixels
+ * (bits 7:0; GL writes its linestyle's repeat there and in bits 15:8, the
+ * count a command starts with); 0 counts as 1 (ours)
+ */
+static bool ls_next(lg1_t *g)
+{
+    int len = (int)((g->lsmode >> 16) & 15) + 17;
+    bool on = (g->lspattern >> (31 - (g->ls_bit % len))) & 1;
+    if (--g->ls_cnt <= 0) {
+        int rep = (int)(g->lsmode & 0xFF);
+        g->ls_cnt = rep ? rep : 1;
+        g->ls_bit = (g->ls_bit + 1) % len;
+    }
+    return on;
+}
+
+/* The source at a pattern-drawn pixel: the colour where both patterns'
+ * bits are set, COLORBACK where ZPATTERN's is clear (ZOPAQUE) or the
+ * stipple's (LSOPAQUE), else none (-1)
+ */
+static int patterned(lg1_t *g, draw_t *d, int x, int y)
+{
+    uint32_t c = d->c;
+    bool zon = !(c & CMD_ENZPATTERN) || ((g->zpattern >> (31 - (g->z_bit++ & 31))) & 1);
+    bool lon = !(c & CMD_ENLSPATTERN) || ls_next(g);
+    if (zon && lon) {
+        return colour_at(g, d, x, y);
+    }
+    if (c & CMD_SHADE) {
+        colour_at(g, d, x, y);                         /* (the colours step on all the same: ours) */
+    }
+    if ((!zon && (c & CMD_ZOPAQUE)) || (zon && !lon && (c & CMD_LSOPAQUE))) {
+        return d->db ? g->colorback & 15 : (int)(g->colorback & 0xFF);
+    }
+    return -1;
+}
+
+/* The drawing position (12.15 fixed point): where the last command left
+ * it, or XSTART and YSTART as written (writing them sets it too). A command
+ * with XYCONTINUE goes on from it; one without starts at XSAVE (the x a
+ * block's rows start at, set with XSTART) and YSTART, so the position
+ * written stays for the next: GL's wide lines draw their passes by GO
+ * writes of XSTARTF alone, each from the same YSTART (ours, from that: IRIX's
+ * context switch saves and restores REX's current and next registers both,
+ * TOGGLECTXT between them; one set here, the drawing position apart)
+ */
+static inline int cur_x(const lg1_t *g) { return (int)((g->xcur >> 15) & 0xFFF); }
+static inline int cur_y(const lg1_t *g) { return (int)((g->ycur >> 15) & 0xFFF); }
+static inline void set_cur(lg1_t *g, int x, int y)
+{
+    g->xcur = ((uint32_t)x & 0xFFF) << 15;
+    g->ycur = ((uint32_t)y & 0xFFF) << 15;
 }
 
 /* Which way a row goes: from XSAVE (its start) towards XEND when it stops
@@ -430,11 +711,13 @@ static inline int logic_op(const lg1_t *g, uint32_t c)
  * double a 16 x 16 tile with copies such as XSTARTI 229 to XENDI 214 from
  * 16 to the left (rexTileRects()), the icon views' and labels' background.
  * As y goes from YSTART towards YEND; ours, from that (REX3's blocks run
- * the same way)
+ * the same way). GL's polygon spans (LRQPOLY) only run rightwards (ours:
+ * GL sends them left edge first, and a span whose right edge is left of it
+ * is empty)
  */
 static inline int x_dir(const lg1_t *g, uint32_t c)
 {
-    return (c & (CMD_STOPONX | CMD_BLOCK)) && (int)(g->xsave & 0xFFF) > xendi(g) ? -1 : 1;
+    return !(c & CMD_LRQPOLY) && (c & (CMD_STOPONX | CMD_BLOCK)) && (int)(g->xsave & 0xFFF) > xendi(g) ? -1 : 1;
 }
 
 static inline bool past_xend(const lg1_t *g, int x, int xdir)
@@ -443,69 +726,89 @@ static inline bool past_xend(const lg1_t *g, int x, int xdir)
 }
 
 /* One span at row y from x: to XEND (STOPONX, and in a block never past
- * it), or 32 pixels (LENGTH32), or the host's word (HOSTDATA: RWAUX1's
+ * it), or 32 pixels (LENGTH32), or the host's word (COLORAUX: RWAUX1's
  * four bytes, MSB first, with QUADMODE, its low byte without; with STOPONX
  * the word repeats to XEND: the X server's patterned fills), or one pixel
- * (ours), in the row's direction (x_dir()). Returns the x after it. Pixels
- * outside the 1024 x 1024 video RAM are dropped (ours)
+ * (a point: GL's, command 0x30000001), in the row's direction (x_dir()).
+ * GL's polygons: a span a GO of XENDF (its right edge) from XSTARTI, the
+ * colour from COLORREDF stepped by SLOPERED (SHADE), the polygon stipple
+ * through ZPATTERN. Returns the x after it
  */
-static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
+static int span(lg1_t *g, draw_t *d, int x, int y)
 {
-    int p = planes(g);
+    uint32_t c = d->c;
     int xdir = x_dir(g, c);
     int dx = (int16_t)(g->xymove >> 16), dy = (int16_t)g->xymove;
-    int op = logic_op(g, c);
-    uint8_t fg = (uint8_t)(g->color[0] >> 11), bg = (uint8_t)g->colorback;
-    int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_HOSTDATA) && (c & CMD_QUADMODE) ? 4 : 1;
+    int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_COLORAUX) && (c & CMD_QUADMODE) ? 4 : 1;
     bool to_end = (c & CMD_STOPONX) || (c & CMD_BLOCK);
     uint8_t *src = g->row;
     int count = 0;
     for (int xx = x; count < limit && (!to_end || !past_xend(g, xx, xdir)) && xx >= 0 && xx < 4096; xx += xdir) {
         count++;
     }
-    if (p < 0) {
+    if (d->p <= 0) {
         return x + xdir * count;
     }
     if ((c & CMD_LOGICSRC) && count) {                  /* the source row read first: overlaps either way (ours) */
         for (int i = 0; i < count; i++) {
-            src[i] = pixel_get(g, p, x + xdir * i + dx, y + dy);
+            src[i] = pixel_get(g, d, x + xdir * i + dx, y + dy);
         }
     }
-    bool touched = false;
     for (int i = 0; i < count; i++) {
-        uint8_t s;
-        bool write = true;
-        if (c & CMD_HOSTDATA) {
+        int xi = x + xdir * i, s;
+        if (c & CMD_COLORAUX) {
             s = (c & CMD_QUADMODE) ? (uint8_t)(g->rwaux1 >> (24 - 8 * (i & 3))) : (uint8_t)g->rwaux1;
         } else if (c & (CMD_ENZPATTERN | CMD_ENLSPATTERN)) {
-            /* the patterns MSB first: ZPATTERN's 32 bits, LSPATTERN's LSMODE
-               length (19:16: 17-32, as REX3's); a clear bit COLORBACK when
-               opaque, else nothing */
-            int len = (int)((g->lsmode >> 16) & 15) + 17;
-            bool zon = !(c & CMD_ENZPATTERN) || ((g->zpattern >> (31 - (*pat_bit & 31))) & 1);
-            bool lon = !(c & CMD_ENLSPATTERN) || ((g->lspattern >> (31 - (*pat_bit % len))) & 1);
-            (*pat_bit)++;
-            if (zon && lon) {
-                s = fg;
-            } else if ((!zon && (c & CMD_ZOPAQUE)) || (zon && !lon && (c & CMD_LSOPAQUE))) {
-                s = bg;
-            } else {
-                write = false;
-                s = 0;
-            }
+            s = patterned(g, d, xi, y);
         } else if (c & CMD_LOGICSRC) {
             s = src[i];
         } else {
-            s = fg;
+            s = colour_at(g, d, xi, y);
         }
-        if (write) {
-            touched |= pixel_put(g, p, x + xdir * i, y, s, op);
+        if (s >= 0) {
+            pixel_put(g, d, xi, y, (uint8_t)s);
         }
-    }
-    if (touched && y >= 0 && y < LG1_HEIGHT) {
-        g->line_ver[y]++;
     }
     return x + xdir * count;
+}
+
+/* A line (XMAJOR with STOPONX: x steps by one towards XEND, y by
+ * MINORSLOPE; STOPONY alone: y steps towards YEND, x by MINORSLOPE), from
+ * (XSTART, YSTART) with their fractions, both ends drawn (ours), each
+ * pixel at the coordinates' integer parts (GL's lines, __line() in its
+ * libgl: dy / |dx| plus 256.0 as MINORSLOPE, the line started by MINORSLOPE's
+ * GO write, its wide lines' passes by GO writes of YSTARTF or XSTARTF);
+ * the stipple, shading and patterns as in spans. The drawing position is
+ * left a step past the end
+ */
+static void line(lg1_t *g, draw_t *d)
+{
+    uint32_t c = d->c;
+    bool xmajor = (c & CMD_XMAJOR) != 0;
+    int32_t step = slope_of(g->minorslope);
+    /* without XYCONTINUE from XSAVE (and XSTART's fraction: ours) and YSTART */
+    int32_t xs = (c & CMD_XYCONTINUE) ? (int32_t)g->xcur : (int32_t)((g->xsave & 0xFFF) << 15 | (g->xstart & 0x7FFF));
+    int32_t ys = (c & CMD_XYCONTINUE) ? (int32_t)g->ycur : (int32_t)g->ystart;
+    int maj = (int)((xmajor ? xs : ys) >> 15), end = xmajor ? xendi(g) : yendi(g);
+    int32_t minor = xmajor ? ys : xs;
+    int dir = end >= maj ? 1 : -1;
+    bool stops = (c & (xmajor ? CMD_STOPONX : CMD_STOPONY)) != 0;
+    for (int n = 0; n < 4096; n++) {
+        int x = xmajor ? maj : (int)(minor >> 15), y = xmajor ? (int)(minor >> 15) : maj;
+        int s = (c & (CMD_ENZPATTERN | CMD_ENLSPATTERN)) ? patterned(g, d, x, y) : colour_at(g, d, x, y);
+        if (s >= 0) {
+            pixel_put(g, d, x, y, (uint8_t)s);
+        }
+        bool last = !stops || maj == end;
+        maj += dir;
+        minor += step;
+        if (last) {
+            break;
+        }
+    }
+    int32_t mx = (int32_t)(((uint32_t)maj & 0xFFF) << 15);
+    g->xcur = (uint32_t)(xmajor ? mx : minor) & 0x7FFFFFF;
+    g->ycur = (uint32_t)(xmajor ? minor : mx) & 0x7FFFFFF;
 }
 
 /* A block's next row when this one is done (x past XEND): x back to
@@ -523,39 +826,63 @@ static bool next_row(lg1_t *g, uint32_t c, int *x, int *y, int ystep)
 /* GO: the command in COMMAND. It starts at XSAVE (the last XSTART
  * written), or with XYCONTINUE where the last one stopped; rows go from y
  * towards YEND. A block with STOPONY does all its rows in one GO unless
- * each span takes the host's data (ZPATTERN, RWAUX1: a span a GO)
+ * each span takes the host's data (ZPATTERN, RWAUX1: a span a GO). Lines:
+ * XMAJOR, or STOPONY without BLOCK. LSPATSAVE keeps the stipple where it
+ * is for the commands after it without LSCONTINUE (GL's wide lines: each
+ * pass from the same place). The antialiased opcodes draw as DRAW does
+ * (ours: their weights not applied)
  */
 static void rex_go(lg1_t *g)
 {
     uint32_t c = g->command;
-    if ((c & CMD_OPCODE) != CMD_DRAW) {
-        return;                                         /* (a NOP) */
+    int op = (int)(c & CMD_OPCODE);
+    if (op == OP_LSPATSAVE) {
+        g->ls_saved_bit = g->ls_bit;
+        g->ls_saved_cnt = g->ls_cnt;
+        return;
+    }
+    if (op != OP_DRAW && (op < OP_ANTITOP || op > OP_ANTIAUX)) {
+        return;                                         /* (a NOP; LDPIXEL is a host read's: host_read()) */
+    }
+    if (op != OP_DRAW) {
+        note(g, LOG_LINE, "LG1: REX's antialiased opcode %u drawn as DRAW (no weights)", (unsigned)op, 0);
     }
     log_command(g, c);
     g->draws++;
+    draw_t d;
+    setup(g, &d, c);
+    c = d.c;
+    if ((c & CMD_XMAJOR) || ((c & CMD_STOPONY) && !(c & CMD_BLOCK))) {
+        line(g, &d);
+        rows_done(g, &d);
+        return;
+    }
     int x = (c & CMD_XYCONTINUE) ? cur_x(g) : (int)(g->xsave & 0xFFF);
-    int y = cur_y(g);
+    int y = (c & CMD_XYCONTINUE) ? cur_y(g) : (int)((g->ystart >> 15) & 0xFFF);
     int ystep = yendi(g) >= y ? 1 : -1;
-    int pat = 0;
+    if (!(c & CMD_ZCONTINUE)) {
+        g->z_bit = 0;
+    }
     for (int rows = 0; rows < 4096; rows++) {
         if (!(c & CMD_ZCONTINUE)) {
-            pat = 0;                                    /* (each span from the pattern's first bit: ours) */
+            g->z_bit = 0;                               /* (each span from the pattern's first bit: ours) */
         }
-        x = span(g, c, x, y, &pat);
+        x = span(g, &d, x, y);
         if (!(c & CMD_BLOCK) || !past_xend(g, x, x_dir(g, c))) {
             break;                                      /* a span, or a row the pattern or the host's word
                                                            didn't finish */
         }
         if (next_row(g, c, &x, &y, ystep) || !(c & CMD_STOPONY) ||
-            (c & (CMD_HOSTDATA | CMD_ENZPATTERN | CMD_ENLSPATTERN))) {
+            (c & (CMD_COLORAUX | CMD_ENZPATTERN | CMD_ENLSPATTERN))) {
             break;                                      /* one row a GO (glyphs: a ZPATTERN each; the host's
                                                            pixels: a word each) */
         }
     }
+    rows_done(g, &d);
     set_cur(g, x, y);
 }
 
-/* A GO read of RWAUX1 with the read opcode (3): the next four pixels for
+/* A GO read of RWAUX1 with LDPIXEL (opcode 3): the next four pixels for
  * the host. IRIX's lightInitInfo() reads twice and takes the second: a
  * read gives the word the read before it fetched (ours: a pipeline of one,
  * from that)
@@ -563,11 +890,12 @@ static void rex_go(lg1_t *g)
 static uint32_t host_read(lg1_t *g)
 {
     uint32_t c = g->command, prev = g->readback, w = 0;
-    int p = planes(g);
+    draw_t d;
+    setup(g, &d, c);
     int n = (c & CMD_QUADMODE) ? 4 : 1;
     int x = cur_x(g), y = cur_y(g);
     for (int i = 0; i < n; i++) {
-        uint8_t v = p < 0 ? 0 : pixel_get(g, p, x + i, y);
+        uint8_t v = pixel_get(g, &d, x + i, y);
         w = n == 4 ? w | (uint32_t)v << (24 - 8 * i) : v;
     }
     g->readback = w;
@@ -581,6 +909,15 @@ static uint32_t host_read(lg1_t *g)
 
 /* ---- REX: registers ---- */
 
+/* A new stipple: the next command without LSCONTINUE starts at its first
+ * bit, LSMODE's count (bits 15:8) its pixels on it (0 as 1: ours) */
+static void ls_restart(lg1_t *g)
+{
+    int n = (int)((g->lsmode >> 8) & 0xFF);
+    g->ls_saved_bit = 0;
+    g->ls_saved_cnt = n ? n : 1;
+}
+
 /* A drawing register's value as written (the fixed-point ones converted) */
 static void page0_write(lg1_t *g, uint32_t reg, uint32_t v)
 {
@@ -592,13 +929,14 @@ static void page0_write(lg1_t *g, uint32_t reg, uint32_t v)
         g->xstate = v;
         g->color[0] = (v & 0xFF) << 11;
         break;
-    case 0x0C: g->xstart = (v & 0xFFF) << 15; g->xsave = v & 0xFFF; break;
-    case 0x10: g->xstart = (v & 0x7FFFFF) << 4; g->xsave = (v >> 11) & 0xFFF; break;
-    case 0x14: g->xstart = v & 0x7FFFFFF; g->xsave = (g->xstart >> 15) & 0xFFF; break;
+    /* (XSTART and YSTART written set the drawing position too) */
+    case 0x0C: g->xcur = g->xstart = (v & 0xFFF) << 15; g->xsave = v & 0xFFF; break;
+    case 0x10: g->xcur = g->xstart = (v & 0x7FFFFF) << 4; g->xsave = (v >> 11) & 0xFFF; break;
+    case 0x14: g->xcur = g->xstart = v & 0x7FFFFFF; g->xsave = (g->xstart >> 15) & 0xFFF; break;
     case 0x18: g->xend = (v & 0x7FFFFF) << 4; break;
-    case 0x1C: g->ystart = (v & 0xFFF) << 15; break;
-    case 0x20: g->ystart = (v & 0x7FFFFF) << 4; break;
-    case 0x24: g->ystart = v & 0x7FFFFFF; break;
+    case 0x1C: g->ycur = g->ystart = (v & 0xFFF) << 15; break;
+    case 0x20: g->ycur = g->ystart = (v & 0x7FFFFF) << 4; break;
+    case 0x24: g->ycur = g->ystart = v & 0x7FFFFFF; break;
     case 0x28: g->yend = (v & 0x7FFFFF) << 4; break;
     case 0x2C: g->xsave = v & 0xFFF; break;
     case 0x30: g->minorslope = v; break;
@@ -608,13 +946,13 @@ static void page0_write(lg1_t *g, uint32_t reg, uint32_t v)
     case 0x50: case 0x54: case 0x58: g->slopecolor[(reg - 0x50) >> 2] = v; break;
     case 0x5C: g->colorback = v & 0xFF; break;
     case 0x60: g->zpattern = v; break;
-    case 0x64: g->lspattern = v; break;
-    case 0x68: g->lsmode = v & 0xFFFFF; break;
+    case 0x64: g->lspattern = v; ls_restart(g); break;
+    case 0x68: g->lsmode = v & 0xFFFFF; ls_restart(g); break;
     case 0x6C: g->aweight = v; break;
     case 0x70: g->rwaux1 = v; break;
     case 0x74: g->rwaux2 = v; break;
     case 0x78: g->rwmask = v & 0xFFFF; break;
-    case 0x7C: case 0x80: g->smask[(reg - 0x7C) >> 2] = v & 0x03FF03FF; break;
+    case 0x7C: case 0x80: g->smask[(reg - 0x7C) >> 2] = v & 0x0FFF0FFF; break;
     case 0x84: g->xend = (v & 0xFFF) << 15; break;
     case 0x88: g->yend = (v & 0xFFF) << 15; break;
     default:
@@ -629,13 +967,15 @@ static uint32_t page0_read(lg1_t *g, uint32_t reg)
     case 0x00: return g->command;
     case 0x04: return g->aux1;
     case 0x08: return g->xstate;
-    case 0x0C: return g->xstart >> 15;
-    case 0x10: return g->xstart >> 4;
-    case 0x14: return g->xstart;
+    /* (XSTART and YSTART read: the drawing position; IRIX's context switch
+       saves it so) */
+    case 0x0C: return g->xcur >> 15;
+    case 0x10: return g->xcur >> 4;
+    case 0x14: return g->xcur;
     case 0x18: return g->xend >> 4;
-    case 0x1C: return g->ystart >> 15;
-    case 0x20: return g->ystart >> 4;
-    case 0x24: return g->ystart;
+    case 0x1C: return g->ycur >> 15;
+    case 0x20: return g->ycur >> 4;
+    case 0x24: return g->ycur;
     case 0x28: return g->yend >> 4;
     case 0x2C: return g->xsave;
     case 0x30: return g->minorslope;
@@ -680,18 +1020,19 @@ static uint32_t *page1_reg(lg1_t *g, uint32_t reg)
 static void page1_write(lg1_t *g, uint32_t reg, uint32_t v, bool go)
 {
     switch (reg) {
-    case 0x47E8:                                        /* the DAC through the latch */
+    case 0x47E8:                                        /* the DAC through the latch: a GO write's own byte
+                                                           (IRIX's lightSetDisplayMode() writes the VC1 with
+                                                           GO writes alone; the PROM writes the byte both
+                                                           ways) */
+        g->latch = (uint8_t)v;
         if (go) {
             dac_write(g, (int)(g->configsel & 7), g->latch);
-        } else {
-            g->latch = (uint8_t)v;
         }
         return;
     case 0x47F0:                                        /* the VC1 through the latch */
+        g->latch = (uint8_t)v;
         if (go) {
             vc1_write(g, (int)(g->configsel & 7), g->latch);
-        } else {
-            g->latch = (uint8_t)v;
         }
         return;
     case 0x47F8:
@@ -712,7 +1053,7 @@ static void page1_write(lg1_t *g, uint32_t reg, uint32_t v, bool go)
     } else if (r == &g->configsel) {
         g->configsel &= 7;                              /* (three bits: the PROM's register test) */
     } else if (r >= &g->smask[2] && r <= &g->smask[7]) {
-        *r &= 0x03FF03FF;
+        *r &= 0x0FFF0FFF;                               /* (12 bits a half: the X server's carry its 2048) */
     }
 }
 
@@ -756,7 +1097,7 @@ uint32_t lg1_read(lg1_t *g, uint32_t off, int size)
     bool go = (off & GO) != 0;
     uint32_t reg = (off & ~GO & 0x7FFF) & ~3u, w;
     if (reg < 0x100) {
-        if (go && reg == 0x70 && (g->command & CMD_OPCODE) == CMD_OPCODE) {
+        if (go && reg == 0x70 && (g->command & CMD_OPCODE) == OP_LDPIXEL) {
             w = host_read(g);                           /* the host's pixels */
         } else {
             if (go) {
@@ -812,7 +1153,12 @@ void lg1_reset(lg1_t *g)
     memset(g->smask, 0, sizeof(g->smask));
     g->rwaux1 = g->rwaux2 = g->diagvram = g->diagcid = g->wclock = g->configsel = g->togglectxt = 0;
     g->aux2 = PLANES_COLOUR << 29;                      /* (the colour planes: what the PROM writes first; ours) */
+    g->xcur = g->ycur = 0;
     g->readback = 0;
+    memset(g->cur_color, 0, sizeof(g->cur_color));
+    g->ls_bit = g->z_bit = 0;
+    ls_restart(g);
+    g->ls_cnt = g->ls_saved_cnt;
     g->rwmask = 0;                                      /* (not a write mask: IRIX keeps it 0; what it is isn't known) */
     g->xywin = XYWIN_RESET;
     g->xstate = 0xFF0000;                               /* (all planes written: ours; the PROM sets 0x03FF0000) */
@@ -848,17 +1194,14 @@ void lg1_vblank(lg1_t *g)
  * format VC2's [VC2 3.4.3] but byte-addressed and counted): a frame table
  * at the DID entry pointer (registers 0x40-0x41) of 16-bit pointers, one a
  * row; a row's table a 16-bit count, then that many (x << 5 | DID) records
- * in x's order, each DID from its x on. A DID's XMAP mode entry (two bytes)
- * gives the colour map: bits 3:2 of its low byte the Bt479's palette
- * segment (OL3, OL2 in its normal mode: the X server loads its default map
- * into segment 1 and gives the screen DID 4, 0x0304; the PROM's 0x0300 and
- * segment 0). Returns the runs: their x starts and segments; without DIDs
- * (system control bit 3 clear: ours) one run of segment 0
+ * in x's order, each DID from its x on. Returns the runs: their x starts
+ * and their DIDs' modes (did_mode()); without DIDs (system control bit 3
+ * clear: ours) one run of mode 0
  */
-static int did_runs(const lg1_t *g, int y, int *xs, int *segs, int max)
+static int did_runs(const lg1_t *g, int y, int *xs, uint8_t *modes, int max)
 {
     xs[0] = 0;
-    segs[0] = 0;
+    modes[0] = 0;
     if (!(g->vc1_sysctl & 0x08)) {
         return 1;
     }
@@ -874,21 +1217,38 @@ static int did_runs(const lg1_t *g, int y, int *xs, int *segs, int max)
         if (x >= 2047) {
             break;
         }
-        int seg = (g->vc1_xmap[2 * did + 1] >> 2) & 3;
+        uint8_t mode = g->vc1_xmap[2 * did + 1];
         if (n && x <= xs[n - 1]) {
-            segs[n - 1] = seg;                          /* (a record at the same x replaces the last) */
+            modes[n - 1] = mode;                        /* (a record at the same x replaces the last) */
             continue;
         }
         xs[n] = x;
-        segs[n++] = seg;
+        modes[n++] = mode;
     }
     if (!n) {
         xs[0] = 0;
-        segs[0] = 0;
+        modes[0] = 0;
         return 1;
     }
     xs[0] = 0;                                          /* ("the first X location must be 0") */
     return n;
+}
+
+/* A DID's XMAP mode (the low byte of its entry in the even bank, 0x00-0x3F:
+ * the kernel's lightSetDisplayMode() and its buffer swaps write only those;
+ * the X server's initial table puts the same in both): bits 3:2 the Bt479's
+ * palette segment (OL3, OL2 in its normal mode: the X server loads its
+ * default map into segment 1 and gives the screen DID 4, 0x0304; the PROM's
+ * 0x0300 and segment 0); bit 0 a double-buffered window's 4-bit pixels, bit
+ * 1 the buffer shown (its nibble: 0 the low one; the kernel's
+ * lightRetraceHandler() swaps by toggling it), bits 7:4 the 16 colours' place
+ * in the segment (buttonfly's DID 0x033F, its colour map at segment 3's
+ * 0x30-0x3F; a 1-2-1 RGB map at 0x40 for 0x034D). The colour index a pixel
+ * shows; ours, from those
+ */
+static inline uint8_t did_index(uint8_t mode, uint8_t pixel)
+{
+    return (mode & 1) ? (uint8_t)((mode & 0xF0) | ((pixel >> ((mode & 2) ? 4 : 0)) & 15)) : pixel;
 }
 
 void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
@@ -897,22 +1257,24 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
         memset(dst, 0, LG1_WIDTH * sizeof(uint16_t));
         return;
     }
-    /* the colour planes through the display IDs' segments; the pop-up
-       planes (p, nonzero) and the cursor (c) as palette segment 3's
-       0x10 | p and 0x20 | c: where the X server keeps the pop-up menus'
-       colours and the cursor's (red 0x21, white 0x22 for its arrow), never
-       touching the Bt479's overlay colours (ours, from that) */
+    /* the colour planes through the display IDs' modes; the pop-up planes
+       (p, nonzero) and the cursor (c) as palette segment 3's 0x10 | p and
+       0x20 | c: where the X server keeps the pop-up menus' colours and the
+       cursor's (red 0x21, white 0x22 for its arrow), never touching the
+       Bt479's overlay colours (ours, from that) */
     const uint8_t *p = &g->vram[y * LG1_WIDTH], *o = &g->aux[y * LG1_WIDTH];
     const uint16_t *seg3 = &g->pal565[0x300];
     uint8_t m = g->dac_mask;
-    int xs[32], segs[32];
-    int n = did_runs(g, y, xs, segs, 32);
+    int xs[32];
+    uint8_t modes[32];
+    int n = did_runs(g, y, xs, modes, 32);
     for (int k = 0; k < n; k++) {
         int x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
-        const uint16_t *pal = &g->pal565[segs[k] << 8];
+        uint8_t mode = modes[k];
+        const uint16_t *pal = &g->pal565[((mode >> 2) & 3) << 8];
         for (int x = xs[k]; x < x1 && x < LG1_WIDTH; x++) {
             uint8_t pup = o[x] & 3;
-            dst[x] = pup ? seg3[0x10 | pup] : pal[p[x] & m];
+            dst[x] = pup ? seg3[0x10 | pup] : pal[did_index(mode, p[x]) & m];
         }
     }
     if (cursor_on(g)) {
