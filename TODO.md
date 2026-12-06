@@ -478,8 +478,16 @@ Left in phase 6 (graphics):
   console's `T`: the desktop and buttonfly within 5 min, its flight to the
   submenu after a click (`M`), the same pictures as the host's. 3-7% of
   real time (core 1 at 100%, 1.8 million instructions a second); IRIX's
-  freemem 1.3 MB of 16 MB at the desktop. Mid-animation pictures tear (the
-  presenter's strips catch a buffer swap halfway); the settled ones don't.
+  freemem 1.3 MB of 16 MB at the desktop. Pictures taken mid-animation came
+  out torn: partly the console's `lcd`, which streams the live panel over
+  ~3 s (the console's `H` now holds the machine for a still), partly the
+  presenter's passes, which read LG1 live while GL's swap (in the retrace
+  handler, right after the presenter is woken) landed inside them. Since
+  2026-12-06 the presenter shows a copy taken at each retrace
+  (lg1_frames(): 3 MB of PSRAM, 5 MB left; the speed the same, 5-7%):
+  buttonfly's flight, held and photographed, clean either way, as the
+  hold settles the board; that a pass shows one retrace is the tests'
+  (chips_test), not seen on the panel by a camera.
 - [ ] Audio.
 - [ ] Graphics acceleration research.
 

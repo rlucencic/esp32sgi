@@ -88,7 +88,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 | Path | What |
 |---|---|
-| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, the SCSI drives (the disks page, `sgi_storage.c`), status |
+| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, `H` (the emulation held: a still picture for `L`), `C 0|1` (LG1's copies for the presenter off, as before, or on), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5), the graphics (`gfx`: 0 none, 1 LG1) |
 | `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
 | `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
@@ -142,6 +142,22 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   (2026-12-05): IRIX writes identical duplicate TLB entries thousands of
   times a minute; taking them for a TLB shutdown killed X within seconds
   (and once an install). SGI_TLBLOG's trace showed the path.
+- **IRIX's own headers document LG1** (2026-12-06): /usr/include/sys/
+  lg1hw.h on the installed image names every REX command bit, AUX1's and
+  AUX2's (lines, shading, double buffers, the screen masks); GL's libgl.so
+  (not stripped) shows how they're driven. Look in the OS's development
+  headers before reverse-engineering a register.
+- **The presenter reads the machine from another core: a pass must show
+  one moment** (2026-12-06): GL's buffer swap runs in the retrace handler
+  at the start of an emulated frame, right after the presenter was woken
+  for the last one, so read live its pass mixed two frames (buttonfly's
+  flight). LG1 now copies its picture at each retrace and the presenter
+  pins the latest (lg1_frames(); the Archimedes and the Amiga do the same).
+- **A console picture of the panel isn't a still** (2026-12-06): `lcd`
+  (and `s`) stream the live picture 12 rows at a time over ~3 s while the
+  presenter redraws, so a moving picture comes out torn whatever the
+  panel showed. Hold the machine first (the console's `H`, then `L`/`lcd`,
+  then `H`).
 
 ## Working with the user
 

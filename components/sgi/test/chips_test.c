@@ -1192,6 +1192,70 @@ static void test_lg1_gl(void)
     latch_w(0x47F0, 6, 0x00);
 }
 
+/* The presenter's copies (lg1_frames()): what it shows changes only at a
+ * retrace and its next pass; a copy it shows stays as it was while the
+ * board goes on (a GL buffer swap in the middle of its pass) */
+static void test_lg1_frames(void)
+{
+    static lg1_t g;
+    uint8_t *mem = malloc(LG1_MEM_BYTES), *fmem = malloc(LG1_FRAME_BYTES);
+    uint16_t line[LG1_WIDTH];
+    lg1_init(&g, mem, NULL, NULL);
+    lg1_frames(&g, fmem);
+    lg1_write(&g, 0x47EC, 4, 6);                        /* the video on (VC1 system control) */
+    lg1_write(&g, 0x47F0, 4, 0x04);
+    lg1_write(&g, 0x4FF0, 4, 0x04);
+    g.pal565[0x05] = 0x1111;
+    g.pal565[0x09] = 0x2222;
+    g.pal565[0x00] = 0x0000;
+    g.pal_ver++;
+    lg1_write(&g, 0x08, 4, 0x00FF0000);
+    lg1_write(&g, 0x38, 4, 5);
+    lg1_write(&g, 0x0C, 4, 200);
+    lg1_write(&g, 0x1C, 4, 50);
+    lg1_write(&g, 0x84, 4, 200);
+    lg1_write(&g, 0x00, 4, 0x30000121);
+    lg1_read(&g, 0x800, 4);                             /* pixels of colour 5 at (200, 50), */
+    lg1_write(&g, 0x0C, 4, 100);
+    lg1_write(&g, 0x1C, 4, 50);
+    lg1_write(&g, 0x84, 4, 100);
+    lg1_read(&g, 0x800, 4);                             /* (100, 50) */
+    lg1_signature(&g);
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: nothing before the first retrace", line[100], 0);
+    lg1_vblank(&g);
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: the copy shown only from the presenter's next pass", line[100], 0);
+    uint32_t sig = lg1_signature(&g);
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: the retrace's copy in the next pass", line[100], 0x1111);
+    uint32_t key = lg1_line_key(&g, 50), key_other = lg1_line_key(&g, 51);
+    /* the board goes on in the pass: a new colour, a retrace (its copy into
+       the other one), the palette changed */
+    lg1_write(&g, 0x38, 4, 9);
+    lg1_write(&g, 0x0C, 4, 100);
+    lg1_write(&g, 0x1C, 4, 50);
+    lg1_read(&g, 0x800, 4);
+    lg1_vblank(&g);
+    g.pal565[0x05] = 0x7777;
+    g.pal_ver++;
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: the pass's copy stays as it was", line[100] == 0x1111 && lg1_line_key(&g, 50) == key, 1);
+    CHECK("LG1 frames: a new signature for the next pass", lg1_signature(&g) != sig, 1);
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: the next pass shows the last retrace's copy", line[100], 0x2222);
+    CHECK("LG1 frames: its palette as that retrace found it", line[200], 0x1111);
+    CHECK("LG1 frames: the changed row's key changed", lg1_line_key(&g, 50) != key, 1);
+    CHECK("LG1 frames: an unchanged row's key the same in the other copy", lg1_line_key(&g, 51), key_other);
+    lg1_vblank(&g);
+    lg1_signature(&g);
+    lg1_render_line(&g, 50, line);
+    CHECK("LG1 frames: the palette changed since, at the next retrace", line[200], 0x7777);
+    CHECK("LG1 frames: a row changed two copies ago in this copy too", line[100], 0x2222);
+    free(mem);
+    free(fmem);
+}
+
 static void test_lg1(void)
 {
     uint8_t *mem = malloc(LG1_MEM_BYTES);
@@ -1462,6 +1526,7 @@ int main(void)
     test_escc();
     test_kbd();
     test_lg1();
+    test_lg1_frames();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

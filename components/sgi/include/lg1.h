@@ -51,6 +51,19 @@
  * VC1's RAM
  */
 #define LG1_MEM_BYTES   (2 * LG1_WIDTH * LG1_VRAM_ROWS + LG1_VC1_RAM)
+/* The memory lg1_frames() takes: two copies of the shown picture (its rows'
+ * colour, pop-up and clip ID planes, the VC1's RAM) */
+#define LG1_FRAME_BYTES (2 * (2 * LG1_WIDTH * LG1_HEIGHT + LG1_VC1_RAM))
+
+/* A copy of the shown picture as a retrace left it (lg1_frames()) */
+typedef struct {
+    uint8_t *vram, *aux, *vc1_ram;  /* the shown rows (in lg1_frames()' memory) and the VC1's RAM */
+    uint8_t vc1_reg[128], xmap[128];
+    uint16_t pal565[1024 + 16];
+    uint8_t dac_mask, sysctl;
+    uint32_t row_ver[LG1_HEIGHT];   /* each row's line_ver when copied */
+    uint32_t pal_ver, vc1_ram_ver, signature;
+} lg1_frame_t;
 
 typedef struct {
     uint8_t *vram;                  /* 1024 x 1024 pixels, row by row: the colour planes */
@@ -96,6 +109,10 @@ typedef struct {
     /* video */
     uint32_t frames;                /* vertical retraces so far */
     uint32_t line_ver[LG1_HEIGHT];  /* each shown row's changes (the presenter's line keys) */
+    uint32_t vc1_ram_ver;           /* the VC1's RAM's writes */
+    bool framed;                    /* the presenter shows copies (lg1_frames()) */
+    lg1_frame_t frame[2];
+    uint32_t frame_state;           /* bits 1:0 the latest copy, 3:2 the presenter's (atomic) */
     uint32_t pal_ver;               /* palette changes */
     uint32_t draws, pixels;         /* commands done, pixels written */
     uint32_t logged_regs;           /* unknown registers' first accesses logged (by bit) */
@@ -113,16 +130,26 @@ uint32_t lg1_read(lg1_t *g, uint32_t off, int size);
 void lg1_write(lg1_t *g, uint32_t off, int size, uint32_t v);
 /* A vertical retrace (the machine's 60 Hz) */
 void lg1_vblank(lg1_t *g);
+/* The presenter (on another core or thread) shows copies of the picture,
+ * each taken at a retrace, LG1_FRAME_BYTES of mem for them; after
+ * lg1_init(). Without, it reads the board as it is (and tears when a
+ * program changes the picture meanwhile: a GL program's buffer swap)
+ */
+void lg1_frames(lg1_t *g, uint8_t *mem);
 /* The video is on (the VC1's system control) */
 static inline bool lg1_video_on(const lg1_t *g)
 {
     return (g->vc1_sysctl & 0x04) != 0;
 }
+/* The presenter's side. A value that changes whenever the picture does;
+ * with lg1_frames() it also takes the latest copy for the presenter's
+ * pass: what lg1_render_line() and lg1_line_key() then describe (so call
+ * it first, as the runtimes' presenters do)
+ */
+uint32_t lg1_signature(lg1_t *g);
 /* A shown row as RGB565 (1024 pixels): the video RAM through the read mask
  * and the palette (black with the video off)
  */
-void lg1_render_line(const lg1_t *g, int y, uint16_t *dst);
-/* A value that changes whenever the picture does */
-uint32_t lg1_signature(const lg1_t *g);
+void lg1_render_line(lg1_t *g, int y, uint16_t *dst);
 /* A value that changes whenever the row's picture does */
-uint32_t lg1_line_key(const lg1_t *g, int y);
+uint32_t lg1_line_key(lg1_t *g, int y);

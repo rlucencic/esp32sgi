@@ -48,10 +48,12 @@ static uint8_t *s_bank[2];
 static ip12_t *s_mach;
 static lg1_t *s_gfx;                   /* LG1 and its memory, in PSRAM (1 MB of video RAM, the VC1's 32 KB) */
 static uint8_t *s_gfx_mem;
+static uint8_t *s_gfx_frames;          /* the copies of its picture the presenter shows (lg1_frames()) */
 static bool s_show_gfx;                /* the screen shows LG1's picture (else the terminal); keys follow */
 static void *s_icache, *s_dcache;      /* apart: two 64 KB blocks fit where one of 128 doesn't */
 static uint32_t *s_sram;
 static bool s_running;
+static volatile bool s_hold;            /* the console's H: the emulation held between frames */
 static uint32_t s_frame_rem;
 
 /* Internal RAM the runtime takes after power-on on the Tab5 (WiFi,
@@ -86,13 +88,14 @@ static void reserve_memory(void)
     s_sram = heap_caps_malloc(IP12_SRAM_WORDS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
+    s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the I- and D-cache (%u + %u KB) in %s and %s, "
-             "DSP SRAM %s, LG1 %s; internal RAM left %u KB",
+             "DSP SRAM %s, LG1 %s, its picture's copies %s; internal RAM left %u KB",
              s_bank[0] ? "ok" : "MISSING", s_bank[1] ? "ok" : "MISSING", (unsigned)(sizeof(*s_mach) >> 10),
              mach_int ? "internal RAM" : "PSRAM", (unsigned)(ip12_icache_bytes() >> 10),
              (unsigned)(ip12_dcache_bytes() >> 10), ic_int ? "internal RAM" : "PSRAM",
              dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING", s_gfx && s_gfx_mem ? "ok" : "MISSING",
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
+             s_gfx_frames ? "ok" : "MISSING (the picture tears)", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
 }
 
 /* ---- The SCSI drives (sgi_storage.h): images in the SD card's sgi/
@@ -437,6 +440,9 @@ static bool start(void)
     nvram_console(settings.gfx != 0);
     if (settings.gfx) {
         lg1_init(s_gfx, s_gfx_mem, machine_log, NULL);
+        if (s_gfx_frames) {
+            lg1_frames(s_gfx, s_gfx_frames);            /* (the presenter on core 0 shows each retrace's copy) */
+        }
         cfg.gfx = s_gfx;
     }
     term_init(&s_term, 1024, 768, 0xC618, 0x0000);
@@ -459,7 +465,7 @@ static void reset(void)
 /* A frame of the 60 Hz screen: the CPU's clocks in it */
 static void run_frame(void)
 {
-    if (!s_running) {
+    if (!s_running || s_hold) {
         return;
     }
     uint32_t hz = s_mach->info->cpu_hz;
@@ -766,6 +772,18 @@ static bool console_command(const char *line)
         } else {
             type_text(text);
         }
+        return true;
+    }
+    if (!strcmp(line, "H")) {                           /* the emulation held between frames, or on again: what
+                                                           the presenter last drew stays for a picture (L) */
+        s_hold = !s_hold;
+        emu_console_printf("%s\n", s_hold ? "held" : "running");
+        return true;
+    }
+    if (line[0] == 'C' && (line[1] == ' ') && s_gfx_frames && s_running) {
+        s_gfx->framed = atoi(line + 2) != 0;            /* the presenter shows LG1's copies (1), or the board as
+                                                           it is (0: tearing as before, for comparison) */
+        emu_console_printf("LG1's copies %s\n", s_gfx->framed ? "on" : "off");
         return true;
     }
     if (line[0] == 'V' && (line[1] == 0 || line[1] == ' ')) {

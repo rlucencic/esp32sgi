@@ -311,6 +311,7 @@ static void vc1_write(lg1_t *g, int sel, uint8_t v)
     case 2: {                                           /* (counts on: the PROM's tables) */
         unsigned a = g->vc1_addr++ & (LG1_VC1_RAM - 1);
         g->vc1_pending = v;
+        g->vc1_ram_ver++;
         unsigned ep = (unsigned)(g->vc1_reg[0x20] << 8 | g->vc1_reg[0x21]);
         g->vc1_ram[a] = v;
         if (a - ep < 256) {
@@ -1185,9 +1186,134 @@ void lg1_init(lg1_t *g, uint8_t *mem, void (*log)(void *ctx, const char *text), 
     lg1_reset(g);
 }
 
+/* ---- What the presenter shows ----
+ *
+ * The presenter runs on another core (the Tab5) or thread (sdlsgi) beside
+ * the emulation, a pass over the changed rows taking longer than a
+ * retrace's worth of the emulated machine: read live, a GL program's
+ * buffer swap (its retrace handler toggling the XMAP mode, then its next
+ * frame drawn into the buffer just shown) falls inside a pass, and the
+ * picture tears (buttonfly's flight on the Tab5: a doubled button, bands).
+ * With lg1_frames() each retrace copies the picture as it stands (the rows
+ * changed since that copy was last made, the display state) into the copy
+ * the presenter isn't showing; lg1_signature() takes the latest for the
+ * presenter's pass. Two copies: the presenter's and the other; while one
+ * is being made, the latest is the presenter's (so it can't take one half
+ * made). As the Archimedes and the Amiga in esp32arc and esp32ami.
+ */
+#define LATEST(st)      ((st) & 3u)
+#define SHOWN(st)       (((st) >> 2) & 3u)
+
+/* The picture's state, live or a copy's */
+typedef struct {
+    const uint8_t *vram, *aux, *vc1_ram, *vc1_reg, *xmap;
+    const uint16_t *pal565;
+    uint8_t dac_mask, sysctl;
+} view_t;
+
+static void live_view(const lg1_t *g, view_t *v)
+{
+    v->vram = g->vram;
+    v->aux = g->aux;
+    v->vc1_ram = g->vc1_ram;
+    v->vc1_reg = g->vc1_reg;
+    v->xmap = g->vc1_xmap;
+    v->pal565 = g->pal565;
+    v->dac_mask = g->dac_mask;
+    v->sysctl = g->vc1_sysctl;
+}
+
+static void frame_view(const lg1_frame_t *f, view_t *v)
+{
+    v->vram = f->vram;
+    v->aux = f->aux;
+    v->vc1_ram = f->vc1_ram;
+    v->vc1_reg = f->vc1_reg;
+    v->xmap = f->xmap;
+    v->pal565 = f->pal565;
+    v->dac_mask = f->dac_mask;
+    v->sysctl = f->sysctl;
+}
+
+/* The picture's signature: what's drawn, the palette, system control and
+ * the cursor (the runtimes redraw only when it changes: without the cursor
+ * the pointer moved on the screen only when something else was drawn)
+ */
+static uint32_t live_signature(const lg1_t *g)
+{
+    return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl ^ g->cursor_ver * 0x9E3779B9u;
+}
+
+/* A copy of the picture (on the emulation's side, at a retrace) */
+static void frame_copy(lg1_t *g)
+{
+    /* the latest the presenter's own while the other is made: it can take
+       nothing half made, and its own copy is then the one it shows */
+    uint32_t st = __atomic_load_n(&g->frame_state, __ATOMIC_ACQUIRE), want;
+    do {
+        want = (st & ~3u) | SHOWN(st);
+    } while (!__atomic_compare_exchange_n(&g->frame_state, &st, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    int c = (int)SHOWN(want) ^ 1;
+    lg1_frame_t *f = &g->frame[c];
+    for (int y = 0; y < LG1_HEIGHT; y++) {
+        if (f->row_ver[y] != g->line_ver[y]) {
+            memcpy(f->vram + y * LG1_WIDTH, g->vram + y * LG1_WIDTH, LG1_WIDTH);
+            memcpy(f->aux + y * LG1_WIDTH, g->aux + y * LG1_WIDTH, LG1_WIDTH);
+            f->row_ver[y] = g->line_ver[y];
+        }
+    }
+    if (f->vc1_ram_ver != g->vc1_ram_ver) {
+        memcpy(f->vc1_ram, g->vc1_ram, LG1_VC1_RAM);
+        f->vc1_ram_ver = g->vc1_ram_ver;
+    }
+    if (f->pal_ver != g->pal_ver) {
+        memcpy(f->pal565, g->pal565, sizeof(f->pal565));
+        memcpy(f->xmap, g->vc1_xmap, sizeof(f->xmap));
+        f->pal_ver = g->pal_ver;
+    }
+    memcpy(f->vc1_reg, g->vc1_reg, sizeof(f->vc1_reg));
+    f->dac_mask = g->dac_mask;
+    f->sysctl = g->vc1_sysctl;
+    f->signature = live_signature(g);
+    st = __atomic_load_n(&g->frame_state, __ATOMIC_ACQUIRE);
+    do {
+        want = (st & ~3u) | (uint32_t)c;
+    } while (!__atomic_compare_exchange_n(&g->frame_state, &st, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+}
+
+void lg1_frames(lg1_t *g, uint8_t *mem)
+{
+    for (int i = 0; i < 2; i++) {
+        lg1_frame_t *f = &g->frame[i];
+        uint8_t *m = mem + (size_t)i * (LG1_FRAME_BYTES / 2);
+        memset(m, 0, LG1_FRAME_BYTES / 2);
+        f->vram = m;
+        f->aux = m + LG1_WIDTH * LG1_HEIGHT;
+        f->vc1_ram = m + 2 * LG1_WIDTH * LG1_HEIGHT;
+        memset(f->row_ver, 0xFF, sizeof(f->row_ver));   /* (every row copied the first time) */
+        f->pal_ver = f->vc1_ram_ver = ~0u;
+        f->signature = 0;
+    }
+    g->frame_state = 0;
+    g->framed = true;
+}
+
 void lg1_vblank(lg1_t *g)
 {
     g->frames++;
+    if (g->framed) {
+        frame_copy(g);
+    }
+}
+
+/* The presenter's view: its copy, or the board as it is */
+static void shown_view(const lg1_t *g, view_t *v)
+{
+    if (g->framed) {
+        frame_view(&g->frame[SHOWN(__atomic_load_n(&g->frame_state, __ATOMIC_ACQUIRE))], v);
+    } else {
+        live_view(g, v);
+    }
 }
 
 /* The display IDs along a row (the VC1, as IRIX's X server uses it; the
@@ -1195,18 +1321,18 @@ void lg1_vblank(lg1_t *g)
  * at the DID entry pointer (registers 0x40-0x41) of 16-bit pointers, one a
  * row; a row's table a 16-bit count, then that many (x << 5 | DID) records
  * in x's order, each DID from its x on. Returns the runs: their x starts
- * and their DIDs' modes (did_mode()); without DIDs (system control bit 3
+ * and their DIDs' modes (did_index()); without DIDs (system control bit 3
  * clear: ours) one run of mode 0
  */
-static int did_runs(const lg1_t *g, int y, int *xs, uint8_t *modes, int max)
+static int did_runs(const view_t *v, int y, int *xs, uint8_t *modes, int max)
 {
     xs[0] = 0;
     modes[0] = 0;
-    if (!(g->vc1_sysctl & 0x08)) {
+    if (!(v->sysctl & 0x08)) {
         return 1;
     }
-    const uint8_t *r = g->vc1_ram;
-    unsigned ep = (unsigned)(g->vc1_reg[0x40] << 8 | g->vc1_reg[0x41]);
+    const uint8_t *r = v->vc1_ram;
+    unsigned ep = (unsigned)(v->vc1_reg[0x40] << 8 | v->vc1_reg[0x41]);
     unsigned line = (ep + 2u * (unsigned)y) & (LG1_VC1_RAM - 2);
     unsigned p = (unsigned)(r[line] << 8 | r[line + 1]) & (LG1_VC1_RAM - 1);
     int count = r[p] << 8 | r[(p + 1) & (LG1_VC1_RAM - 1)];
@@ -1217,7 +1343,7 @@ static int did_runs(const lg1_t *g, int y, int *xs, uint8_t *modes, int max)
         if (x >= 2047) {
             break;
         }
-        uint8_t mode = g->vc1_xmap[2 * did + 1];
+        uint8_t mode = v->xmap[2 * did + 1];
         if (n && x <= xs[n - 1]) {
             modes[n - 1] = mode;                        /* (a record at the same x replaces the last) */
             continue;
@@ -1251,9 +1377,11 @@ static inline uint8_t did_index(uint8_t mode, uint8_t pixel)
     return (mode & 1) ? (uint8_t)((mode & 0xF0) | ((pixel >> ((mode & 2) ? 4 : 0)) & 15)) : pixel;
 }
 
-void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
+void lg1_render_line(lg1_t *g, int y, uint16_t *dst)
 {
-    if (y < 0 || y >= LG1_HEIGHT || !lg1_video_on(g)) {
+    view_t v;
+    shown_view(g, &v);
+    if (y < 0 || y >= LG1_HEIGHT || !(v.sysctl & 0x04)) {
         memset(dst, 0, LG1_WIDTH * sizeof(uint16_t));
         return;
     }
@@ -1262,26 +1390,27 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
        0x20 | c: where the X server keeps the pop-up menus' colours and the
        cursor's (red 0x21, white 0x22 for its arrow), never touching the
        Bt479's overlay colours (ours, from that) */
-    const uint8_t *p = &g->vram[y * LG1_WIDTH], *o = &g->aux[y * LG1_WIDTH];
-    const uint16_t *seg3 = &g->pal565[0x300];
-    uint8_t m = g->dac_mask;
+    const uint8_t *p = &v.vram[y * LG1_WIDTH], *o = &v.aux[y * LG1_WIDTH];
+    const uint16_t *seg3 = &v.pal565[0x300];
+    uint8_t m = v.dac_mask;
     int xs[32];
     uint8_t modes[32];
-    int n = did_runs(g, y, xs, modes, 32);
+    int n = did_runs(&v, y, xs, modes, 32);
     for (int k = 0; k < n; k++) {
         int x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
         uint8_t mode = modes[k];
-        const uint16_t *pal = &g->pal565[((mode >> 2) & 3) << 8];
+        const uint16_t *pal = &v.pal565[((mode >> 2) & 3) << 8];
         for (int x = xs[k]; x < x1 && x < LG1_WIDTH; x++) {
             uint8_t pup = o[x] & 3;
             dst[x] = pup ? seg3[0x10 | pup] : pal[did_index(mode, p[x]) & m];
         }
     }
-    if (cursor_on(g)) {
-        int cy = y - cursor_y(g), cx0 = cursor_x(g);
+    if (v.sysctl & 0x20) {                              /* (the cursor shown: cursor_on()) */
+        int cy = y - ((v.vc1_reg[0x24] << 8 | v.vc1_reg[0x25]) - CURSOR_DY);
+        int cx0 = (v.vc1_reg[0x22] << 8 | v.vc1_reg[0x23]) - CURSOR_DX;
         if (cy >= 0 && cy < 32) {
-            unsigned ep = (unsigned)(g->vc1_reg[0x20] << 8 | g->vc1_reg[0x21]);
-            const uint8_t *r = g->vc1_ram;
+            unsigned ep = (unsigned)(v.vc1_reg[0x20] << 8 | v.vc1_reg[0x21]);
+            const uint8_t *r = v.vc1_ram;
             uint32_t p0 = 0, p1 = 0;
             for (int i = 0; i < 4; i++) {
                 p0 = p0 << 8 | r[(ep + 4u * (unsigned)cy + (unsigned)i) & (LG1_VC1_RAM - 1)];
@@ -1298,16 +1427,23 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
     }
 }
 
-/* The picture's signature: what's drawn, the palette, system control and
- * the cursor (the runtimes redraw only when it changes: without the cursor
- * the pointer moved on the screen only when something else was drawn)
- */
-uint32_t lg1_signature(const lg1_t *g)
+uint32_t lg1_signature(lg1_t *g)
 {
-    return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl ^ g->cursor_ver * 0x9E3779B9u;
+    if (!g->framed) {
+        return live_signature(g);
+    }
+    uint32_t st = __atomic_load_n(&g->frame_state, __ATOMIC_ACQUIRE), want;
+    do {
+        want = (st & ~(3u << 2)) | LATEST(st) << 2;
+    } while (!__atomic_compare_exchange_n(&g->frame_state, &st, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return g->frame[LATEST(st)].signature;
 }
 
-uint32_t lg1_line_key(const lg1_t *g, int y)
+uint32_t lg1_line_key(lg1_t *g, int y)
 {
+    if (g->framed) {
+        const lg1_frame_t *f = &g->frame[SHOWN(__atomic_load_n(&g->frame_state, __ATOMIC_ACQUIRE))];
+        return y >= 0 && y < LG1_HEIGHT ? f->row_ver[y] * 2654435761u ^ f->pal_ver : f->pal_ver;
+    }
     return y >= 0 && y < LG1_HEIGHT ? g->line_ver[y] * 2654435761u ^ g->pal_ver : g->pal_ver;
 }
