@@ -48,7 +48,10 @@
  *   SGI_KTYPE=<ms>:<text>[;...]  typed on the Indigo's keyboard (US layout,
  *                      \r Return, \e Escape), a key every 40 ms
  *   SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>[;...]  the mouse (dy down; buttons
- *                      1 left, 2 right, 4 middle)
+ *                      1 left, 2 right, 4 middle). Under X (IRIX 5.3,
+ *                      a move every 100 ms) a move of c counts, |c| > 4,
+ *                      takes the pointer 2c - 4 pixels; it starts at
+ *                      (511, 383)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
