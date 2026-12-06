@@ -225,7 +225,7 @@ static void events(ip12_t *m)
                                                            VC1's timing isn't read) */
         lg1_vblank(m->cfg.gfx);
         m->next_vblank += m->info->cpu_hz / 60;
-        if (!(m->int2_config & 0x08)) {
+        if (m->int2_config & 0x08) {                    /* (the latch runs while config bit 3 is set) */
             m->vr_pending = true;
             update_irq(m);
         }
@@ -431,8 +431,12 @@ static void int2_write(ip12_t *m, int reg, uint32_t pa, uint8_t v)
     case 6: m->map_mask1 = v; break;
     case 7:                                             /* SCC clock and line selects, LEDs: kept; bit 3 */
         m->int2_config = v;
-        if (v & 0x08) {
-            m->vr_pending = false;                      /* clears and holds off the retrace's interrupt */
+        if (!(v & 0x08)) {
+            m->vr_pending = false;                      /* the retrace's latch cleared and held, active low:
+                                                           IRIX's lightRetrace() acknowledges by writing bit 3
+                                                           0 then 1, its retrace setup sets it before unmasking
+                                                           local 1 bit 7 */
+            update_irq(m);
         }
         break;
     case 8:                                             /* timer clear: bit 0 timer 0, bit 1 timer 1 */

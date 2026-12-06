@@ -287,7 +287,14 @@ dev/int2reg.h; MAME ip12.cpp umask]:
   status & mask is non-zero; masks reset 0 [MAME int2.cpp].
 - Config register (IP12): 0 SCC clock select (external clock for port 0),
   1 port 0 RTS/TX+ select, 2 port 1 select, 3 clear (disable) vertical
-  retrace interrupt, 4 power off [MAME ip12.cpp comment].
+  retrace interrupt, 4 power off [MAME ip12.cpp comment]. Bit 3's clear is
+  active low: IRIX 5.3's LG1 code sets it (0x16 to 0x1E) just before
+  unmasking local 1 bit 7, and its interrupt routine (lightRetrace())
+  acknowledges by clearing bit 3 and setting it again [IRIX lg1.a]. Taken
+  the other way round, the retrace latch stayed cleared from then on: no
+  retrace interrupts, so a GL program's buffer swap (done by the retrace
+  handler) never came and the program slept for good (buttonfly under the
+  demos login, 2026-12-06).
 - The PROM at reset: masks 0, 0x1FB801DF written 0x16, three bytes (2,
   0x42, 0x42) to 0x1FB801F0 (byte 0 of counter 0's word: what they do on
   the hardware isn't known; the emulator decodes INT2 by A5:2 in any lane,
