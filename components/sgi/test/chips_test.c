@@ -1183,6 +1183,13 @@ static void test_lg1(void)
     lg1_render_line(&s_g, 100, line);
     CHECK("LG1 cursor: its pixel in palette segment 3's 0x21", line[600], 0xF800);
     CHECK("LG1 cursor: transparent elsewhere", line[601], 0);
+    uint32_t sig = lg1_signature(&s_g);
+    latch_w(0x47F0, 5, 0x00);
+    latch_w(0x47F0, 4, 0x22);
+    latch_w(0x47F0, 0, (601 + 140) >> 8);               /* x 601: nothing drawn, the pointer moved */
+    latch_w(0x47F0, 0, (601 + 140) & 0xFF);
+    CHECK("LG1 cursor: a move changes the picture's signature (the runtimes redraw by it)",
+          lg1_signature(&s_g) != sig, 1);
     latch_w(0x47F0, 6, 0x00);
     /* host data: a word's pixels; with STOPONX repeated to XEND (no
        XYCONTINUE: from XSAVE, the last XSTART) */

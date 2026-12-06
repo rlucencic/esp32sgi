@@ -235,6 +235,7 @@ static void rows_changed(lg1_t *g, int y0, int n)
 /* The cursor's rows where it was and where it is now redrawn */
 static void cursor_moved(lg1_t *g)
 {
+    g->cursor_ver++;
     if (g->cursor_shown_y != INT32_MIN) {
         rows_changed(g, g->cursor_shown_y, 32);
     }
@@ -935,9 +936,13 @@ void lg1_render_line(const lg1_t *g, int y, uint16_t *dst)
     }
 }
 
+/* The picture's signature: what's drawn, the palette, system control and
+ * the cursor (the runtimes redraw only when it changes: without the cursor
+ * the pointer moved on the screen only when something else was drawn)
+ */
 uint32_t lg1_signature(const lg1_t *g)
 {
-    return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl;
+    return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl ^ g->cursor_ver * 0x9E3779B9u;
 }
 
 uint32_t lg1_line_key(const lg1_t *g, int y)

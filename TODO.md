@@ -439,7 +439,9 @@ read from their code (docs/hardware.md). And the TLB shutdown of the
 install's "Open" found: IRIX makes identical duplicate entries.
 Fixed 2026-12-06: the icon views' background and the boxes behind their
 labels (REX's copies right to left, XSTART past XEND: the X server's tile
-fills double their tile that way; they drew nothing).
+fills double their tile that way; they drew nothing), and the pointer
+moving on the screen only when something else was drawn (the cursor wasn't
+in the picture's signature, by which the runtimes redraw).
 - [x] Framebuffer. (LG1: the PROM's console, IRIX's textport, the X server and 4Dwm: docs/hardware.md)
 - [x] Keyboard and mouse. (the keyboard checked by the PROM and IRIX, X's login; the mouse by X's pointer and menus)
 
