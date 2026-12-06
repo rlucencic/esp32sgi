@@ -437,13 +437,15 @@ in the pop-up planes: on the host and in sdlsgi (screenshots in the
 session's scratch folder). REX as IRIX's kernel driver and X server use it,
 read from their code (docs/hardware.md). And the TLB shutdown of the
 install's "Open" found: IRIX makes identical duplicate entries.
+Fixed 2026-12-06: the icon views' background and the boxes behind their
+labels (REX's copies right to left, XSTART past XEND: the X server's tile
+fills double their tile that way; they drew nothing).
 - [x] Framebuffer. (LG1: the PROM's console, IRIX's textport, the X server and 4Dwm: docs/hardware.md)
 - [x] Keyboard and mouse. (the keyboard checked by the PROM and IRIX, X's login; the mouse by X's pointer and menus)
 
 Left in phase 6 (graphics):
-- Icon labels in the file manager's icon views show part of a highlight
-  box (some draw not understood); colours of the views' 3-3-2 segment not
-  checked against a real Indigo.
+- The icon views' colours (their 3-3-2 palette segment, the beige dither
+  of their background) not checked against a real Indigo.
 - Not emulated: REX's screen masks (SMASK0-7: clipping), lines and their
   slopes (XSTATE's octants, MINORSLOPE), shading (the colour slopes), the
   PIC's graphics DMA (light_dma.c's Lg1PixelDma), REX revision 0/1's bit 16,

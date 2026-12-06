@@ -1075,6 +1075,28 @@ static void test_lg1(void)
     rex_w(0x00, 0x30080329);
     rex_w(0x834, (uint32_t)((-2 & 0xFFFF) << 16));
     CHECK("REX copy: an overlap to the right reads the source first", px(104, 50) == 3 && px(105, 50) == 4, 1);
+    /* the X server's tile doubling (rexTileRects()): rows right to left,
+       XSTARTI past XENDI, the source a tile's width to the left (XSTATE's
+       logic op, command 0x00080329) */
+    for (int i = 0; i < 4; i++) {
+        rect(500 + i, 80, 500 + i, 81, (uint8_t)(1 + i), 0x30000329);
+    }
+    rex_w(0x08, 0x23FF0000);
+    for (int w = 4; w <= 8; w *= 2) {
+        rex_w(0x0C, (uint32_t)(500 + 2 * w - 1));
+        rex_w(0x84, (uint32_t)(500 + w));
+        rex_w(0x1C, 80);
+        rex_w(0x88, 81);
+        rex_w(0x00, 0x00080329);
+        rex_w(0x834, (uint32_t)((-w & 0xFFFF) << 16));
+    }
+    rex_w(0x08, 0x00FF0000);
+    bool tiled = true;
+    for (int x = 500; x < 516; x++) {
+        tiled &= px(x, 80) == 1 + (x - 500) % 4 && px(x, 81) == 1 + (x - 500) % 4;
+    }
+    CHECK("REX copy right to left (XSTART past XEND): the tile doubled", tiled, 1);
+    CHECK("REX copy right to left: not past XEND", px(516, 80) == 0 && px(499, 80) == 0, 1);
     /* glyph rows: ZPATTERN with GO, MSB first, ZOPAQUE's COLORBACK, rows from
        YSTART towards YEND (the PROM's: downwards in y), x back at XSTART */
     rex_w(0x0C, 200);

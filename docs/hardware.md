@@ -596,6 +596,14 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     YSTART, XENDF, YENDF, XSAVE, the colours, patterns and RWAUX1 around
     the X server's work: XSTART/YSTART hold the current position, XSAVE a
     block's row start (the emulator's reading).
+  - Rows run from XSTART towards XEND, as from YSTART towards YEND: the
+    X server's tile fills (rexTileRects(), command 0x00080329 with XSTATE
+    0x23FF0000) put a 16 x 16 tile through RWAUX1, then double it with
+    copies from XSTARTI 229 to XENDI 214 with XYMOVE's dx -16, 261 to 230
+    with -32, ..., and downwards from YSTARTI 101 to YENDI 86 with dy -16,
+    ...: a copy to the right runs right to left (the icon views' beige
+    dither and their labels' background; ours, from that: REX3's blocks
+    go the same way).
   - Host pixels through RWAUX1: command bit 21 (0x00200121, 0x302000A9)
     with a GO write per word, four pixels MSB first; with STOPONX and no
     LENGTH32 one GO fills to XEND repeating the word (the root window:

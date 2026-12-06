@@ -423,34 +423,51 @@ static inline int logic_op(const lg1_t *g, uint32_t c)
     return (c >> 28) ? (int)(c >> 28) : (int)((g->xstate >> 24) & 15);
 }
 
+/* Which way a row goes: from XSAVE (its start) towards XEND when it stops
+ * there (STOPONX, a block), so leftwards when XEND is left of it, else
+ * rightwards. IRIX's X server copies to the right that way: its tile fills
+ * double a 16 x 16 tile with copies such as XSTARTI 229 to XENDI 214 from
+ * 16 to the left (rexTileRects()), the icon views' and labels' background.
+ * As y goes from YSTART towards YEND; ours, from that (REX3's blocks run
+ * the same way)
+ */
+static inline int x_dir(const lg1_t *g, uint32_t c)
+{
+    return (c & (CMD_STOPONX | CMD_BLOCK)) && (int)(g->xsave & 0xFFF) > xendi(g) ? -1 : 1;
+}
+
+static inline bool past_xend(const lg1_t *g, int x, int xdir)
+{
+    return xdir > 0 ? x > xendi(g) : x < xendi(g);
+}
+
 /* One span at row y from x: to XEND (STOPONX, and in a block never past
  * it), or 32 pixels (LENGTH32), or the host's word (HOSTDATA: RWAUX1's
  * four bytes, MSB first, with QUADMODE, its low byte without; with STOPONX
  * the word repeats to XEND: the X server's patterned fills), or one pixel
- * (ours). Returns the x after it. Pixels outside the 1024 x 1024 video RAM
- * are dropped (ours)
+ * (ours), in the row's direction (x_dir()). Returns the x after it. Pixels
+ * outside the 1024 x 1024 video RAM are dropped (ours)
  */
 static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
 {
     int p = planes(g);
-    int xe = xendi(g);
+    int xdir = x_dir(g, c);
     int dx = (int16_t)(g->xymove >> 16), dy = (int16_t)g->xymove;
     int op = logic_op(g, c);
     uint8_t fg = (uint8_t)(g->color[0] >> 11), bg = (uint8_t)g->colorback;
     int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_HOSTDATA) && (c & CMD_QUADMODE) ? 4 : 1;
-    (void)0;
     bool to_end = (c & CMD_STOPONX) || (c & CMD_BLOCK);
     uint8_t *src = g->row;
     int count = 0;
-    for (int xx = x; count < limit && (!to_end || xx <= xe) && xx < 4096; xx++) {
+    for (int xx = x; count < limit && (!to_end || !past_xend(g, xx, xdir)) && xx >= 0 && xx < 4096; xx += xdir) {
         count++;
     }
     if (p < 0) {
-        return x + count;
+        return x + xdir * count;
     }
     if ((c & CMD_LOGICSRC) && count) {                  /* the source row read first: overlaps either way (ours) */
         for (int i = 0; i < count; i++) {
-            src[i] = pixel_get(g, p, x + i + dx, y + dy);
+            src[i] = pixel_get(g, p, x + xdir * i + dx, y + dy);
         }
     }
     bool touched = false;
@@ -481,13 +498,13 @@ static int span(lg1_t *g, uint32_t c, int x, int y, int *pat_bit)
             s = fg;
         }
         if (write) {
-            touched |= pixel_put(g, p, x + i, y, s, op);
+            touched |= pixel_put(g, p, x + xdir * i, y, s, op);
         }
     }
     if (touched && y >= 0 && y < LG1_HEIGHT) {
         g->line_ver[y]++;
     }
-    return x + count;
+    return x + xdir * count;
 }
 
 /* A block's next row when this one is done (x past XEND): x back to
@@ -524,7 +541,7 @@ static void rex_go(lg1_t *g)
             pat = 0;                                    /* (each span from the pattern's first bit: ours) */
         }
         x = span(g, c, x, y, &pat);
-        if (!(c & CMD_BLOCK) || x <= xendi(g)) {
+        if (!(c & CMD_BLOCK) || !past_xend(g, x, x_dir(g, c))) {
             break;                                      /* a span, or a row the pattern or the host's word
                                                            didn't finish */
         }
