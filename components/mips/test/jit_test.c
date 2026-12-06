@@ -1,0 +1,548 @@
+/*
+ * The translating core against the interpreter (docs/jit-design-2026-12-06.md):
+ * random programs of the instructions it translates and their neighbours,
+ * each run by the interpreter and then, from the same state, with every
+ * block translated at once (through rvsim.c, the code the Tab5 runs); the
+ * registers, HI/LO, the PC, the clock, the instructions counted, CP0,
+ * memory, the D-cache and the devices' accesses compared.
+ *
+ *   jit_test [cases] [seed]        JIT_TEST_SHOW=<case>: that case's program
+ *
+ * A program: a body of random instructions (forward branches and jumps
+ * only, delay slots of any kind, loads and stores through kseg0, kseg1, a
+ * TLB page that's valid, one that's read only and one that's invalid, a
+ * device that counts its reads, misaligned at times; ADD/SUB that overflow,
+ * MULT/DIV and HI/LO, LWL/LWR, a load whose next instruction reads it,
+ * instructions left to the interpreter), run three times (a loop at its
+ * end), then a store to the device's stop address and a SYSCALL: the
+ * block ends after the store, so both runs stop at the same instruction.
+ * Exceptions go to a handler that returns past the instruction (past the
+ * branch in a delay slot). The I-cache holds the program beforehand: the
+ * interpreter's clock is then the translator's rule (every cached fetch a
+ * hit); code in kseg1 a quarter of the time (uncached fetches' waits).
+ *
+ * The second half of the cases: a CPU without an I-cache (every fetch from
+ * memory, so no stale code and the same fetch costs on both sides), whose
+ * programs also overwrite instructions behind them with other ALU
+ * instructions: the blocks there must be dropped and translated again when
+ * the next pass comes round.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mips.h"
+#include "../mips_jit.h"
+
+#define RAM_SIZE    (1u << 20)
+#define DEV_BASE    0x1F000000u
+#define DEV_STOP    0x1F000100u
+#define CODE_PA     0x11000u                /* (not on the vectors' lines in the 32 KB I-cache) */
+#define DATA_PA     0x40000u
+#define DATA_SIZE   0x10000u
+#define WAIT_RAM    2
+#define WAIT_DEV    5
+
+static struct {
+    mips_t cpu;
+    uint8_t ram[RAM_SIZE];
+    uint32_t dev_count, dev_hash;
+} s;
+
+static uint32_t cache_mem[2 * 2 * 8192];
+
+static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
+{
+    (void)ctx;
+    if (pa < RAM_SIZE) {
+        s.cpu.clk += WAIT_RAM;
+        uint32_t x = 0;
+        for (int i = 0; i < size; i++) {
+            x = x << 8 | s.ram[pa + (uint32_t)i];
+        }
+        *v = x;
+        return 0;
+    }
+    if (pa >= DEV_BASE && pa < DEV_BASE + 0x1000) {
+        s.cpu.clk += WAIT_DEV;
+        *v = (s.dev_count++ * 0x01010101u ^ pa) & (size == 4 ? 0xFFFFFFFFu : size == 2 ? 0xFFFFu : 0xFFu);
+        s.dev_hash = (s.dev_hash ^ pa ^ (uint32_t)size << 28) * 16777619u;
+        return 0;
+    }
+    return 1;
+}
+
+static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
+{
+    return bus_read(ctx, pa, 4, insn);
+}
+
+static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
+{
+    (void)ctx;
+    if (pa < RAM_SIZE) {
+        s.cpu.clk += WAIT_RAM;
+        for (int i = size - 1; i >= 0; i--) {
+            s.ram[pa + (uint32_t)i] = (uint8_t)v;
+            v >>= 8;
+        }
+        return;
+    }
+    if (pa >= DEV_BASE && pa < DEV_BASE + 0x1000) {
+        s.cpu.clk += WAIT_DEV;
+        s.dev_hash = (s.dev_hash ^ pa ^ v ^ (uint32_t)size << 28 ^ 0x80000000u) * 16777619u;
+        if (pa == DEV_STOP) {
+            mips_end_run(&s.cpu);
+        }
+    }
+}
+
+static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
+{
+    (void)ctx;
+    if (pa + 4 > RAM_SIZE) {
+        return 1;
+    }
+    pa &= ~3u;
+    *word = (uint32_t)s.ram[pa] << 24 | (uint32_t)s.ram[pa + 1] << 16 | (uint32_t)s.ram[pa + 2] << 8 | s.ram[pa + 3];
+    return 0;
+}
+
+/* ---- Random programs ---- */
+
+static uint64_t s_rng;
+
+static uint32_t rnd(void)
+{
+    s_rng ^= s_rng << 13;
+    s_rng ^= s_rng >> 7;
+    s_rng ^= s_rng << 17;
+    return (uint32_t)(s_rng >> 16);
+}
+
+static uint32_t below(uint32_t n)
+{
+    return rnd() % n;
+}
+
+static uint32_t enc_r(uint32_t rs, uint32_t rt, uint32_t rd, uint32_t sa, uint32_t fn)
+{
+    return rs << 21 | rt << 16 | rd << 11 | sa << 6 | fn;
+}
+
+static uint32_t enc_i(uint32_t op, uint32_t rs, uint32_t rt, uint32_t imm)
+{
+    return op << 26 | rs << 21 | rt << 16 | (imm & 0xFFFF);
+}
+
+/* registers: 1-15 for anything, 16-21 bases (16 kseg0 data, 17 kseg1 data,
+   18 a TLB page, 19 a jump target, 20 the loop's count, 21 the device),
+   22-25 and 28-31 sources, 26-27 the handler's */
+static uint32_t dst(void) { return 1 + below(15); }
+static uint32_t src(void)
+{
+    static const uint8_t pick[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 24, 25, 28, 29, 30, 31 };
+    return pick[below(sizeof(pick))];
+}
+static uint32_t base(void)
+{
+    static const uint8_t pick[] = { 16, 16, 16, 17, 17, 18, 18, 21 };
+    return pick[below(sizeof(pick))];
+}
+
+#define BODY    96
+static uint32_t s_prog[BODY + 16];
+static int s_nprog;
+static bool s_noicache;                                 /* (the second half: stores into the code) */
+
+static uint32_t mem_offset(int size)
+{
+    int32_t off = (int32_t)below(0x200) - 0x100;
+    if (below(10)) {
+        off &= ~(size - 1);                             /* (aligned nine times in ten) */
+    }
+    return (uint32_t)off;
+}
+
+/* One instruction, not a branch (a delay slot's or the body's) */
+static uint32_t plain(int k)
+{
+    (void)k;
+    uint32_t r = below(100);
+    if (r < 40) {                                       /* ALU */
+        static const uint8_t fns[] = { 0x00, 0x02, 0x03, 0x04, 0x06, 0x07, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B };
+        if (below(2)) {
+            uint32_t fn = fns[below(sizeof(fns))];
+            return enc_r(src(), src(), below(8) ? dst() : 0, below(32), fn);
+        }
+        static const uint8_t ops[] = { 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F };
+        uint32_t imm = below(4) ? below(0x10000) : below(2) ? below(64) : 0xFFFF - below(64);
+        return enc_i(ops[below(sizeof(ops))], src(), below(8) ? dst() : 0, imm);
+    }
+    if (r < 58) {                                       /* loads */
+        static const uint8_t ops[] = { 0x20, 0x21, 0x23, 0x23, 0x24, 0x25, 0x22, 0x26 };
+        uint32_t op = ops[below(sizeof(ops))];
+        int size = op == 0x23 ? 4 : (op == 0x21 || op == 0x25) ? 2 : 1;
+        return enc_i(op, base(), below(10) ? dst() : 0, mem_offset(size));
+    }
+    if (r < 70) {                                       /* stores */
+        static const uint8_t ops[] = { 0x28, 0x29, 0x2B, 0x2B, 0x2A, 0x2E };
+        uint32_t op = ops[below(sizeof(ops))];
+        int size = op == 0x2B ? 4 : op == 0x29 ? 2 : 1;
+        uint32_t b = base();
+        return enc_i(op, b == 21 ? 16 : b, src(), mem_offset(size));    /* (stores not to the device's stop) */
+    }
+    if (r < 78) {                                       /* MULT/DIV and HI/LO */
+        static const uint8_t fns[] = { 0x18, 0x19, 0x1A, 0x1B, 0x10, 0x12, 0x10, 0x12, 0x11, 0x13 };
+        uint32_t fn = fns[below(sizeof(fns))];
+        return enc_r(src(), src(), (fn == 0x10 || fn == 0x12) ? dst() : 0, 0, fn);
+    }
+    if (r < 86) {                                       /* ADD, SUB, ADDI: overflow */
+        uint32_t x = below(3);
+        if (x == 2) {
+            return enc_i(0x08, src(), dst(), below(0x10000));
+        }
+        return enc_r(src(), src(), dst(), 0, x ? 0x22 : 0x20);
+    }
+    if (r < 92) {                                       /* left to the interpreter */
+        switch (below(4)) {
+        case 0: return 0x0000000Cu;                     /* SYSCALL */
+        case 1: return 0x0000000Du;                     /* BREAK */
+        case 2: return 0x40006000u | dst() << 16;       /* MFC0 rt, Status */
+        default: return 0x44000000u | dst() << 16;      /* MFC1: no CU1, CpU */
+        }
+    }
+    return 0;                                           /* NOP */
+}
+
+static void make_program(void)
+{
+    int n = 0;
+    while (n < BODY) {
+        uint32_t r = below(100);
+        int left = BODY - n;
+        if (r < 12 && left >= 3) {                      /* a branch forward, its slot */
+            static const uint8_t ops[] = { 0x04, 0x05, 0x06, 0x07, 0x01, 0x01 };
+            uint32_t op = ops[below(sizeof(ops))];
+            uint32_t to = 1 + below((uint32_t)(left - 1 < 12 ? left - 1 : 12));    /* (slot + 1 .. ) */
+            uint32_t rt = op == 0x01 ? (below(4) == 0 ? 0x10 : 0) | below(2) : src();
+            s_prog[n] = enc_i(op, src(), rt, to);
+            s_prog[n + 1] = plain(n + 1);
+            n += 2;
+        } else if (r < 15 && left >= 3) {               /* J, JAL forward; JR, JALR to the loop's end */
+            uint32_t x = below(4);
+            uint32_t at = CODE_PA + 4u * (uint32_t)n;
+            uint32_t to = at + 4 * (2 + below((uint32_t)(left - 1)));
+            if (x < 2) {
+                s_prog[n] = (x ? 0x0C000000u : 0x08000000u) | ((to >> 2) & 0x03FFFFFFu);
+            } else {
+                s_prog[n] = enc_r(19, 0, x == 3 ? dst() : 0, 0, x == 3 ? 0x09 : 0x08);
+            }
+            s_prog[n + 1] = plain(n + 1);
+            n += 2;
+        } else if (r < 23 && s_noicache && n > 0) {     /* an instruction behind overwritten (r23's word) */
+            s_prog[n] = enc_i(0x2B, 22, 23, 4 * below((uint32_t)n));
+            n++;
+        } else if (r < 20 && left >= 2) {               /* a load, then an instruction reading it */
+            uint32_t rt = dst();
+            s_prog[n] = enc_i(below(2) ? 0x23 : 0x22, base(), rt, mem_offset(4));
+            switch (below(4)) {
+            case 0: s_prog[n + 1] = enc_r(rt, src(), dst(), 0, 0x21); break;
+            case 1: s_prog[n + 1] = enc_r(src(), rt, rt, 0, 0x25); break;          /* (reads and writes it) */
+            case 2: s_prog[n + 1] = enc_i(0x26, base(), rt, mem_offset(4)); break; /* (LWR merging) */
+            default: s_prog[n + 1] = enc_i(0x2B, 16, rt, mem_offset(4)); break;    /* (stores the old value) */
+            }
+            n += 2;
+        } else {
+            s_prog[n] = plain(n);
+            n++;
+        }
+    }
+    s_prog[n++] = enc_i(0x09, 20, 20, 0xFFFF);          /* addiu r20, r20, -1 */
+    s_prog[n] = enc_i(0x07, 20, 0, (uint32_t)(-(n + 1)) & 0xFFFF);  /* bgtz r20, start */
+    n++;
+    s_prog[n] = plain(n);
+    n++;
+    s_prog[n++] = enc_i(0x2B, 21, 0, 0x100);            /* sw zero, 0x100(r21): the stop */
+    s_prog[n++] = 0x0000000Cu;                          /* SYSCALL (never reached) */
+    s_nprog = n;
+}
+
+static void put_word(uint32_t pa, uint32_t w)
+{
+    s.ram[pa] = (uint8_t)(w >> 24);
+    s.ram[pa + 1] = (uint8_t)(w >> 16);
+    s.ram[pa + 2] = (uint8_t)(w >> 8);
+    s.ram[pa + 3] = (uint8_t)w;
+}
+
+static const uint32_t s_handler[] = {
+    0x401A7000u,    /* mfc0 k0, epc */
+    0x401B6800u,    /* mfc0 k1, cause */
+    0x00000000u,    /* nop */
+    0x07600003u,    /* bltz k1, +3 (bd) */
+    0x275A0004u,    /* addiu k0, k0, 4 */
+    0x03400008u,    /* jr k0 */
+    0x42000010u,    /* rfe */
+    0x275A0004u,    /* bd: addiu k0, k0, 4 */
+    0x03400008u,    /* jr k0 */
+    0x42000010u,    /* rfe */
+};
+
+/* ---- One case ---- */
+
+typedef struct {
+    uint32_t r[32], hi, lo, pc, npc, ld_reg, ld_val, status, cause, epc, badvaddr, context, entryhi;
+    uint64_t clk, hilo, insns, exceptions;
+    bool delay;
+    uint32_t dev_count, dev_hash, ram_hash, dtag_hash;
+} result_t;
+
+static uint32_t hash_bytes(const void *p, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
+    }
+    return h;
+}
+
+static void take(result_t *r)
+{
+    memcpy(r->r, s.cpu.r, sizeof(r->r));
+    r->hi = s.cpu.hi;
+    r->lo = s.cpu.lo;
+    r->pc = s.cpu.pc;
+    r->npc = s.cpu.npc;
+    r->delay = s.cpu.delay;
+    r->ld_reg = s.cpu.ld_reg;
+    r->ld_val = s.cpu.ld_reg ? s.cpu.ld_val : 0;
+    r->status = s.cpu.status;
+    r->cause = s.cpu.cause;
+    r->epc = s.cpu.epc;
+    r->badvaddr = s.cpu.badvaddr;
+    r->context = s.cpu.context;
+    r->entryhi = s.cpu.entryhi;
+    r->clk = s.cpu.clk;
+    r->hilo = s.cpu.hilo_ready;
+    r->insns = s.cpu.insns;
+    r->exceptions = s.cpu.exceptions;
+    r->dev_count = s.dev_count;
+    r->dev_hash = s.dev_hash;
+    r->ram_hash = hash_bytes(s.ram + DATA_PA, DATA_SIZE);
+    r->dtag_hash = hash_bytes(s.cpu.dc.tag, (s.cpu.dc.mask + 1) * 4) ^ hash_bytes(s.cpu.dc.data, (s.cpu.dc.mask + 1) * 4);
+}
+
+static int compare(const result_t *a, const result_t *b, int c)
+{
+    int bad = 0;
+#define CMP(f) do { if (a->f != b->f) { if (bad++ < 12) printf("case %d: %s: interpreter %llx, translated %llx\n", c, #f, \
+                                                         (unsigned long long)a->f, (unsigned long long)b->f); } } while (0)
+    for (int i = 0; i < 32; i++) {
+        if (a->r[i] != b->r[i] && bad++ < 12) {
+            printf("case %d: r%d: interpreter %08x, translated %08x\n", c, i, a->r[i], b->r[i]);
+        }
+    }
+    CMP(hi); CMP(lo); CMP(pc); CMP(npc); CMP(delay); CMP(ld_reg); CMP(ld_val); CMP(status); CMP(cause); CMP(epc);
+    CMP(badvaddr); CMP(context); CMP(entryhi); CMP(clk); CMP(hilo); CMP(insns); CMP(exceptions); CMP(dev_count);
+    CMP(dev_hash); CMP(ram_hash); CMP(dtag_hash);
+#undef CMP
+    return bad;
+}
+
+static uint8_t s_ram0[RAM_SIZE];
+static mips_t s_cpu0;
+static uint32_t s_cache0[sizeof(cache_mem) / 4];
+
+int main(int argc, char **argv)
+{
+    int cases = argc > 1 ? atoi(argv[1]) : 2000;
+    s_rng = argc > 2 ? strtoull(argv[2], NULL, 0) : 0x9E3779B97F4A7C15ull;
+    if (!s_rng) {
+        s_rng = 1;
+    }
+    const char *e = getenv("JIT_TEST_SHOW");
+    int show = e ? atoi(e) : -1;
+    mips_model_t model = { .prid = 0x0230, .icache_kb = 32, .dcache_kb = 32, .iblock = 16, .dblock = 4,
+                           .fpu = false, .fcr0 = 0, .fpu_irq = 0 };
+    mips_bus_t bus = { .ctx = NULL, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek };
+    if (mips_cache_bytes(&model) > sizeof(cache_mem)) {
+        printf("cache memory too small\n");
+        return 2;
+    }
+    mips_init(&s.cpu, &model, &bus, cache_mem);
+    static void *state;
+    state = malloc(mips_jit_state_bytes());
+    uint32_t arena_bytes = 1u << 20;
+    void *arena = malloc(arena_bytes);
+    if (!state || !arena || !mips_jit_init(&s.cpu, state, arena, arena_bytes)) {
+        printf("no translator\n");
+        return 2;
+    }
+    s.cpu.jit->hot = 0;
+    int failed = 0;
+    uint64_t insns_all = 0, blocks_all = 0;
+    for (int c = 0; c < cases; c++) {
+        if (c == cases / 2) {                           /* (the second half: no I-cache, code overwritten) */
+            s_noicache = true;
+            model.icache_kb = 0;
+            mips_init(&s.cpu, &model, &bus, cache_mem);
+            if (!mips_jit_init(&s.cpu, state, arena, arena_bytes)) {
+                printf("no translator\n");
+                return 2;
+            }
+            s.cpu.jit->hot = 0;
+        }
+        /* the machine */
+        memset(s.ram, 0, sizeof(s.ram));
+        for (uint32_t a = DATA_PA; a < DATA_PA + DATA_SIZE; a += 4) {
+            put_word(a, rnd());
+        }
+        for (uint32_t k = 0; k < sizeof(s_handler) / 4; k++) {
+            put_word(0x80 + 4 * k, s_handler[k]);
+        }
+        put_word(0x0, 0x08000020u);                     /* UTLB vector: j 0x80000080 */
+        put_word(0x4, 0);
+        make_program();
+        for (int k = 0; k < s_nprog; k++) {
+            put_word(CODE_PA + 4u * (uint32_t)k, s_prog[k]);
+        }
+        bool uncached = below(4) == 0;
+        uint32_t code_va = (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
+        /* (J/JAL's targets take the segment's top bits from the PC: kseg0's
+           or kseg1's as the code's) */
+        mips_reset(&s.cpu);
+        s.cpu.status = MIPS_SR_CU0;                     /* kernel, BEV off, interrupts off */
+        s.cpu.cause = 0;
+        for (int i = 1; i < 32; i++) {
+            uint32_t v = rnd();
+            switch (below(4)) {
+            case 0: v &= 0xFF; break;
+            case 1: v = below(2) ? 0x7FFFFFF0u + below(32) : 0x80000000u + below(16); break;
+            default: break;
+            }
+            s.cpu.r[i] = v;
+        }
+        s.cpu.r[16] = 0x80000000u | (DATA_PA + 0x100);
+        s.cpu.r[17] = 0xA0000000u | (DATA_PA + 0x800);
+        s.cpu.r[18] = 0x00400F00u;
+        s.cpu.r[19] = code_va + 4u * BODY;              /* (the loop's end) */
+        s.cpu.r[20] = 3;
+        s.cpu.r[21] = 0xA0000000u | DEV_BASE;
+        s.cpu.r[26] = s.cpu.r[27] = 0;
+        s.cpu.r[22] = code_va;                          /* (the body: overwritten through it) */
+        s.cpu.r[23] = enc_i(0x09, src(), dst(), below(0x10000));     /* (an ADDIU to write there) */
+        s.cpu.hi = rnd();
+        s.cpu.lo = rnd();
+        s.cpu.pc = code_va;
+        s.cpu.npc = code_va + 4;
+        s.cpu.delay = false;
+        s.cpu.ld_reg = 0;
+        s.cpu.clk = 0xFFFFFFFFull - below(0x800);      /* (the clock's low word wraps during the case) */
+        s.cpu.hilo_ready = 0;
+        s.cpu.entryhi = 0;
+        /* the TLB: 0x00400000 valid and writable, 0x00401000 read only, 0x00402000 invalid */
+        s.cpu.tlb[8].hi = 0x00400000u;
+        s.cpu.tlb[8].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[9].hi = 0x00401000u;
+        s.cpu.tlb[9].lo = (DATA_PA + 0x5000) | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[10].hi = 0x00402000u;
+        s.cpu.tlb[10].lo = (DATA_PA + 0x6000) | MIPS_LO_G;
+        s.cpu.tlb_hint[0] = s.cpu.tlb_hint[1] = -1;
+        /* the caches: the I-cache holds the program and the handler, the
+           D-cache empty */
+        memset(cache_mem, 0, sizeof(cache_mem));
+        for (int k = 0; k < s_nprog && s.cpu.ic.tag; k++) {
+            uint32_t pa = CODE_PA + 4u * (uint32_t)k, i = (pa >> 2) & s.cpu.ic.mask;
+            s.cpu.ic.tag[i] = pa | 1;
+            s.cpu.ic.data[i] = s_prog[k];
+        }
+        for (uint32_t k = 0; k < 0x80 / 4 + sizeof(s_handler) / 4 && s.cpu.ic.tag; k++) {    /* (the vectors, the handler) */
+            uint32_t pa = 4 * k, i = (pa >> 2) & s.cpu.ic.mask;
+            bus_peek(NULL, pa, &s.cpu.ic.data[i]);
+            s.cpu.ic.tag[i] = pa | 1;
+        }
+        s.dev_count = 0;
+        s.dev_hash = 0;
+        if (c == show) {
+            for (int k = 0; k < s_nprog; k++) {
+                char t[96];
+                mips_disasm(s_prog[k], code_va + 4u * (uint32_t)k, t, sizeof(t));
+                printf("%08x  %08x  %s\n", code_va + 4u * (uint32_t)k, s_prog[k], t);
+            }
+        }
+        memcpy(s_ram0, s.ram, sizeof(s.ram));
+        s_cpu0 = s.cpu;
+        memcpy(s_cache0, cache_mem, sizeof(cache_mem));
+
+        /* the interpreter */
+        result_t a, b;
+        s.cpu.jit_on = false;
+        static struct { uint64_t insns, clk; uint32_t pc; } tr[20000];
+        int ntr = 0;
+        if (c == show) {                                /* (each instruction's PC and clock after it) */
+            uint64_t end = s.cpu.clk + 200000;
+            while (s.cpu.clk < end && s.cpu.pc != code_va + 4u * (uint32_t)(s_nprog - 1) && ntr < 20000) {
+                mips_run(&s.cpu, s.cpu.clk + 1);
+                tr[ntr].insns = s.cpu.insns - s_cpu0.insns;
+                tr[ntr].clk = s.cpu.clk;
+                tr[ntr++].pc = s.cpu.pc;
+                if (ntr <= 4) {
+                    printf("interpreter: from clock %llx: after %d: PC %08x clock %llx, I-tag at 80010000 %08x\n",
+                           (unsigned long long)s_cpu0.clk, ntr, s.cpu.pc, (unsigned long long)s.cpu.clk,
+                           s.cpu.ic.tag[(CODE_PA >> 2) & s.cpu.ic.mask]);
+                }
+            }
+        } else {
+            mips_run(&s.cpu, s.cpu.clk + 200000);
+        }
+        take(&a);
+        /* translated, from the same state */
+        memcpy(s.ram, s_ram0, sizeof(s.ram));
+        memcpy(cache_mem, s_cache0, sizeof(cache_mem));
+        s.cpu = s_cpu0;
+        s.dev_count = 0;
+        s.dev_hash = 0;
+        mips_jit_flush(&s.cpu);
+        s.cpu.jit_on = true;
+        uint64_t blocks0 = s.cpu.jit->st.block_insns;
+        if (c == show) {                                /* (block by block, against the interpreter's) */
+            uint64_t end = s.cpu.clk + 200000;
+            int k = 0, said = 0;
+            while (s.cpu.clk < end && s.cpu.pc != code_va + 4u * (uint32_t)(s_nprog - 1)) {
+                uint32_t pc0 = s.cpu.pc;
+                uint64_t i0 = s.cpu.insns - s_cpu0.insns;
+                mips_run(&s.cpu, s.cpu.clk + 1);
+                uint64_t n = s.cpu.insns - s_cpu0.insns;
+                while (k < ntr && tr[k].insns < n) {
+                    k++;
+                }
+                if (k < ntr && tr[k].insns == n && (tr[k].clk != s.cpu.clk || tr[k].pc != s.cpu.pc) && said++ < 3) {
+                    printf("after %llu instructions (from %08x, %llu): interpreter PC %08x clock %llx, translated PC %08x "
+                           "clock %llx\n", (unsigned long long)n, pc0, (unsigned long long)i0, tr[k].pc,
+                           (unsigned long long)tr[k].clk, s.cpu.pc, (unsigned long long)s.cpu.clk);
+                }
+            }
+        } else {
+            mips_run(&s.cpu, s.cpu.clk + 200000);
+        }
+        take(&b);
+        blocks_all += s.cpu.jit->st.block_insns - blocks0;
+        insns_all += b.insns - s_cpu0.insns;
+        if (a.pc != code_va + 4u * (uint32_t)(s_nprog - 1)) {
+            printf("case %d: the interpreter didn't reach the stop (PC %08x)\n", c, a.pc);
+            failed++;
+            continue;
+        }
+        if (compare(&a, &b, c)) {
+            failed++;
+            if (failed >= 5) {
+                break;
+            }
+        }
+    }
+    char rep[256];
+    mips_jit_report(&s.cpu, rep, sizeof(rep));
+    printf("%d cases, %d different; %.1f%% of the translated runs' instructions in blocks\n%s\n", cases, failed,
+           insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0, rep);
+    return failed ? 1 : 0;
+}

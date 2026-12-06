@@ -201,6 +201,14 @@ typedef struct mips {
        choice; off after mips_init()) */
     bool wait_skip;
     mips_wait_t wait;
+    /* The translating core (MIPS_JIT builds, mips_jit_init()): runs while
+       jit_on and no hook is set */
+    struct mips_jit *jit;
+    bool jit_on;
+    /* (to debug the translator) a cached fetch's miss costs no clocks, as
+       translated code counts them: the interpreter's runs then compare with
+       translated ones of one instruction a block clock for clock */
+    bool fetch_hit;
 } mips_t;
 
 /* The bytes the caches need (the machine provides them, aligned to 4) */
@@ -232,6 +240,26 @@ uint64_t mips_run(mips_t *m, uint64_t until);
 static inline void mips_end_run(mips_t *m) { m->until = m->clk; }
 /* One instruction (or the exception it, or an interrupt, makes) */
 void mips_step(mips_t *m);
+
+/* The translating core (docs/jit-design-2026-12-06.md), in builds with
+ * MIPS_JIT: blocks of MIPS code translated into RISC-V (run by the host
+ * through test/rvsim.c, by the Tab5 itself) in an arena of code memory the
+ * CPU can run, its bookkeeping in mips_jit_state_bytes() of memory. The
+ * machine tells it when memory changes behind the CPU: DMA into memory
+ * (mips_jit_invalidate()), a new memory map (mips_jit_flush()); the CPU's
+ * own stores it sees itself. Without MIPS_JIT these do nothing
+ */
+#ifdef MIPS_JIT
+uint32_t mips_jit_state_bytes(void);
+bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes);
+void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes);
+void mips_jit_flush(mips_t *m);
+/* Its counts (translations, flushes, blocks run, ...) as text */
+void mips_jit_report(const mips_t *m, char *buf, int len);
+#else
+static inline void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes) { (void)m; (void)pa; (void)bytes; }
+static inline void mips_jit_flush(mips_t *m) { (void)m; }
+#endif
 
 /* The interrupt inputs Int0-5 as a mask (levels; bit n Int n) */
 void mips_set_irq(mips_t *m, uint8_t lines);

@@ -1,0 +1,320 @@
+/*
+ * The translating core's block cache and dispatcher (mips_jit.h,
+ * docs/jit-design-2026-12-06.md). Built with MIPS_JIT only.
+ *
+ * mips_run() comes here while the translator is on: between blocks the
+ * interrupts, the slice's end, the caches' isolation and a delay slot left
+ * by the interpreter are looked at; a PC with a block for its VA and PA
+ * runs it; one without counts its runs (a PC reached by a jump: the
+ * interpreter goes on to the next jump before asking again) and is
+ * translated once hot. A load left in flight by a block (one in a branch's
+ * delay slot) is committed before the next block unless that block's
+ * first instruction reads its register: then the interpreter runs that
+ * instruction.
+ *
+ * A store into a page translated code came from (the CPU's, mips.c's
+ * store(); a DMA's, mips_jit_invalidate()) drops the page's blocks; a full
+ * arena, too many blocks or a new memory map drop everything. A block that
+ * was running finishes (its code stays until everything is dropped, which
+ * happens only here, between blocks).
+ */
+#ifdef MIPS_JIT
+#include <stdio.h>
+#include <string.h>
+#include "mips_jit.h"
+
+#ifdef ESP_PLATFORM
+#include "esp_cache.h"
+#else
+uint32_t rvsim_call2(uint32_t entry, uint32_t a0, uint32_t a1);
+void rvsim_arena(const void *base, size_t size);
+#endif
+
+static void sync_code(void *p, size_t n);
+
+static inline uint32_t hash_va(uint32_t va)
+{
+    return (va >> 2) * 2654435761u >> 20;               /* (12 bits) */
+}
+
+static inline uint32_t hash_page(uint32_t pa)
+{
+    return (pa >> 12) * 2654435761u >> 20;
+}
+
+uint32_t mips_jit_state_bytes(void)
+{
+    return (uint32_t)(sizeof(mips_jit_t) + JIT_BLOCKS * sizeof(jit_block_t));
+}
+
+static void flush_all(mips_jit_t *j)
+{
+    j->top = j->code0;
+    j->nblocks = 0;
+    j->flush_pending = false;
+    memset(j->hash, 0, sizeof(j->hash));
+    memset(j->pages, 0, sizeof(j->pages));
+    memset(j->code_bits, 0, sizeof(j->code_bits));
+    memset(j->heat, 0, sizeof(j->heat));
+    j->st.flushes++;
+}
+
+bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
+{
+    mips_jit_t *j = state;
+    memset(j, 0, sizeof(*j));
+    j->blocks = (jit_block_t *)(j + 1);
+    j->arena = arena;
+    j->end = j->arena + arena_bytes;
+    j->top = j->arena;
+#ifndef ESP_PLATFORM
+    rvsim_arena(arena, arena_bytes);
+#endif
+    if (!jit_rv_routines(m, j)) {
+        m->jit = NULL;
+        return false;
+    }
+    j->code0 = j->top;
+    sync_code(j->arena, (size_t)(j->top - j->arena));
+    j->hot = JIT_HOT;
+    j->max_insns = JIT_MAX_INSNS;
+    flush_all(j);
+    j->st.flushes = 0;
+    m->jit = j;
+    m->jit_on = true;
+    return true;
+}
+
+/* Code written through the data cache, run through the instruction cache */
+static void sync_code(void *p, size_t n)
+{
+#ifdef ESP_PLATFORM
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)127, hi = ((uintptr_t)p + n + 127) & ~(uintptr_t)127;
+    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+#else
+    (void)p;
+    (void)n;
+#endif
+}
+
+static jit_block_t *lookup(mips_jit_t *j, uint32_t va, uint32_t pa)
+{
+    for (jit_block_t *b = j->hash[hash_va(va)]; b; b = b->hnext) {
+        if (b->va == va && b->pa == pa) {
+            return b;
+        }
+    }
+    return NULL;
+}
+
+/* The blocks from pa's page dropped */
+static void drop_page(mips_jit_t *j, uint32_t pa)
+{
+    uint32_t page = pa >> 12;
+    jit_block_t **pp = &j->pages[hash_page(pa)];
+    while (*pp) {
+        jit_block_t *b = *pp;
+        if (b->pa >> 12 != page) {
+            pp = &b->pnext;
+            continue;
+        }
+        *pp = b->pnext;
+        for (jit_block_t **hp = &j->hash[hash_va(b->va)]; *hp; hp = &(*hp)->hnext) {
+            if (*hp == b) {
+                *hp = b->hnext;
+                break;
+            }
+        }
+        b->dead = true;
+        j->st.drops++;
+    }
+    j->code_bits[page >> 3] &= (uint8_t)~(1u << (page & 7));
+}
+
+void mips_jit_wrote(mips_t *m, uint32_t pa)
+{
+    drop_page(m->jit, pa);
+}
+
+void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes)
+{
+    mips_jit_t *j = m->jit;
+    if (!j || !bytes) {
+        return;
+    }
+    for (uint32_t p = pa & ~0xFFFu; p < pa + bytes && p < 0x20000000u; p += 4096) {
+        if (j->code_bits[p >> 15] & (1u << ((p >> 12) & 7))) {
+            drop_page(j, p);
+        }
+        if (p + 4096 < p) {
+            break;
+        }
+    }
+}
+
+void mips_jit_flush(mips_t *m)
+{
+    if (m->jit) {
+        m->jit->flush_pending = true;                   /* (a block may be running: between blocks) */
+    }
+}
+
+#define JIT_BLOCK_ROOM  16384           /* the arena left before a translation (a block is ~4 KB at most) */
+
+static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached)
+{
+    if (j->nblocks >= JIT_BLOCKS || j->end - j->top < JIT_BLOCK_ROOM) {
+        flush_all(j);
+    }
+    uint8_t *at = j->top;
+    uint32_t reads0;
+    uint32_t entry = jit_rv_block(m, j, va, pa, cached, &reads0);
+    if (!entry) {
+        j->st.untranslatable++;
+        return NULL;
+    }
+    sync_code(at, (size_t)(j->top - at));
+    jit_block_t *b = &j->blocks[j->nblocks++];
+    b->va = va;
+    b->pa = pa;
+    b->entry = entry;
+    b->reads0 = reads0;
+    b->dead = false;
+    uint32_t h = hash_va(va), hp = hash_page(pa);
+    b->hnext = j->hash[h];
+    j->hash[h] = b;
+    b->pnext = j->pages[hp];
+    j->pages[hp] = b;
+    j->code_bits[pa >> 15] |= (uint8_t)(1u << ((pa >> 12) & 7));
+    j->st.translations++;
+    j->st.code_bytes += (uint32_t)(j->top - at);
+    return b;
+}
+
+static inline bool irq_due(const mips_t *m)
+{
+    return (m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM);
+}
+
+/* The wait-loop skip's check after every MIPS_WAIT_EVERY instructions, as
+ * mips_run()'s loop has it (with one-instruction blocks at the same places) */
+static inline void wait_tick(mips_t *m, unsigned *tick, uint32_t n)
+{
+    if (m->wait_skip && m->bus.peek && (*tick += n) >= MIPS_WAIT_EVERY) {
+        *tick = mips_wait_check(m) < 0 ? MIPS_WAIT_EVERY - 1 : 0;
+    }
+}
+
+/* The interpreter from a PC without a block to the next jump's target (or
+ * an exception, or the slice's end) */
+static void interp_run(mips_t *m, unsigned *tick)
+{
+    for (int k = 0; k < 256 && m->clk < m->until; k++) {
+        bool slot = m->delay;
+        mips_step(m);
+        m->jit->st.interp_steps++;
+        wait_tick(m, tick, 1);
+        if (slot || m->exc_taken) {
+            break;
+        }
+    }
+}
+
+static inline uint32_t enter(mips_jit_t *j, mips_t *m, uint32_t entry)
+{
+#ifdef ESP_PLATFORM
+    return ((uint32_t (*)(mips_t *, uint32_t))(uintptr_t)j->enter)(m, entry);
+#else
+    return rvsim_call2(j->enter, (uint32_t)(uintptr_t)m, entry);
+#endif
+}
+
+void mips_jit_run(mips_t *m)
+{
+    mips_jit_t *j = m->jit;
+    unsigned tick = 0;
+    while (m->clk < m->until) {
+        if (j->flush_pending) {
+            flush_all(j);
+        }
+        if (m->delay || (m->status & (MIPS_SR_ISC | MIPS_SR_SWC)) || irq_due(m)) {
+            uint64_t n = m->insns;
+            mips_step(m);
+            j->st.interp_insns += m->insns - n;
+            wait_tick(m, &tick, 1);
+            continue;
+        }
+        uint32_t va = m->pc, pa;
+        bool cached;
+        jit_block_t *b = NULL;
+        if (!(va & 3) && mips_jit_fetch_pa(m, va, &pa, &cached)) {
+            b = lookup(j, va, pa);
+            if (!b) {
+                uint8_t *h = &j->heat[hash_va(va) & (JIT_HEAT - 1)];
+                if (*h < j->hot) {
+                    (*h)++;
+                } else if (!(b = translate(m, j, va, pa, cached))) {
+                    *h = 0;                             /* (not translatable here: again after as many runs) */
+                }
+            }
+        }
+        if (!b) {
+            uint64_t n = m->insns;
+            interp_run(m, &tick);
+            j->st.interp_insns += m->insns - n;
+            continue;
+        }
+        if (m->ld_reg) {
+            if (b->reads0 & (1u << m->ld_reg)) {
+                uint64_t n = m->insns;
+                mips_step(m);                           /* (it reads the load's old value) */
+                j->st.interp_insns += m->insns - n;
+                wait_tick(m, &tick, 1);
+                continue;
+            }
+            m->r[m->ld_reg] = m->ld_val;
+            m->ld_reg = 0;
+        }
+        const uint32_t *rec = (const uint32_t *)(uintptr_t)enter(j, m, b->entry);
+        uint32_t done = rec[1] & ~JIT_DELAY;
+        if (rec[1] & JIT_DELAY) {
+            m->pc = rec[0];                             /* (exact mode: stopped before a delay slot) */
+            m->delay = true;
+        } else {
+            if (rec[0] != JIT_PC_SET) {
+                m->pc = rec[0];
+            }
+            m->npc = m->pc + 4;
+            m->delay = false;
+        }
+        m->insns += done;
+        j->st.blocks_run++;
+        j->st.block_insns += done;
+        wait_tick(m, &tick, done);
+    }
+}
+
+uint32_t mips_jit_stop(mips_t *m)
+{
+    return m->clk >= m->until || irq_due(m);
+}
+
+void mips_jit_report(const mips_t *m, char *buf, int len)
+{
+    const mips_jit_t *j = m->jit;
+    if (!j) {
+        snprintf(buf, (size_t)len, "no translator");
+        return;
+    }
+    uint64_t all = j->st.block_insns + j->st.interp_insns;
+    snprintf(buf, (size_t)len,
+             "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable; "
+             "%llu blocks run (%.1f instructions each), %.1f%% of instructions in blocks",
+             m->jit_on ? "on" : "off", (unsigned)j->st.translations, (unsigned)j->nblocks,
+             (unsigned)((j->top - j->code0) >> 10), (unsigned)((j->end - j->code0) >> 10), (unsigned)j->st.flushes,
+             (unsigned)j->st.drops, (unsigned)j->st.untranslatable, (unsigned long long)j->st.blocks_run,
+             j->st.blocks_run ? (double)j->st.block_insns / (double)j->st.blocks_run : 0.0,
+             all ? 100.0 * (double)j->st.block_insns / (double)all : 0.0);
+}
+#endif

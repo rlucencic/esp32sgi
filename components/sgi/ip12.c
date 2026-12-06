@@ -284,6 +284,7 @@ static void write_error(ip12_t *m, int dev, uint32_t pa)
  */
 static void map_memory(ip12_t *m)
 {
+    mips_jit_flush(&m->cpu);                            /* (code from physical addresses that now hold other RAM) */
     memset(m->unit, 0, sizeof(m->unit));
     memset(m->unit_kind, IP12_UNIT_NONE, sizeof(m->unit_kind));
     for (int b = IP12_BANKS - 1; b >= 0; b--) {
@@ -607,6 +608,7 @@ static void dma_copy(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_m
         if (p) {
             if (to_memory) {
                 memcpy(p + off, buf, k);
+                mips_jit_invalidate(&m->cpu, pa, k);    /* (translated code there goes) */
             } else {
                 memcpy(buf, p + off, k);
             }

@@ -1,0 +1,96 @@
+#pragma once
+
+/*
+ * The translating core's parts (docs/jit-design-2026-12-06.md): the block
+ * cache and the dispatcher (mips_jit.c), the translation into RISC-V
+ * (mips_jit_rv.c), the calls back into the interpreter's machinery (mips.c's
+ * mips_jit_* helpers). Built with MIPS_JIT only.
+ */
+#include "mips_internal.h"
+
+typedef struct mips_jit mips_jit_t;
+
+#define JIT_MAX_INSNS   32              /* a block's instructions at most */
+#define JIT_HASH        4096            /* the block cache's buckets (VA) and the pages' (PA) */
+#define JIT_HEAT        4096            /* the heat counters (VA) */
+#define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
+#define JIT_BLOCKS      8192            /* blocks at most (then everything is dropped) */
+#define JIT_PHYS_PAGES  (0x20000000u >> 12)     /* the pages translated code can come from */
+
+/* An exit's record, after its jal to the exit routine */
+#define JIT_PC_SET      0xFFFFFFFFu     /* (its first word: the code set m->pc itself) */
+#define JIT_DELAY       0x80000000u     /* (its second word's flag: the PC a delay slot, m->npc set by the code) */
+
+typedef struct jit_block {
+    uint32_t va, pa;                    /* its first instruction */
+    uint32_t entry;                     /* its code */
+    uint32_t reads0;                    /* the registers its first instruction reads (a load in flight) */
+    struct jit_block *hnext;            /* the bucket's next (VA) */
+    struct jit_block *pnext;            /* the page bucket's next (PA) */
+    bool dead;                          /* dropped: its page was written */
+} jit_block_t;
+
+struct mips_jit {
+    uint8_t *arena, *end, *top;         /* the code memory, its end, the next block's place */
+    uint8_t *code0;                     /* after the shared routines */
+    uint32_t enter, exit;               /* the routines: the prologue (a0 m, a1 the block), the exit */
+    jit_block_t *blocks;
+    int nblocks;
+    bool flush_pending;                 /* everything to drop at the next block (a new memory map) */
+    uint8_t hot;                        /* runs before translating (JIT_HOT; tests: 0, at once) */
+    uint8_t max_insns;                  /* a block's instructions at most (JIT_MAX_INSNS; fewer to debug) */
+    bool no_branch;                     /* branches left to the interpreter (to debug) */
+    bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
+                                           slice's end, an interrupt due (mips_jit_stop() after each
+                                           instruction) */
+    jit_block_t *hash[JIT_HASH];
+    jit_block_t *pages[JIT_HASH];
+    uint8_t code_bits[JIT_PHYS_PAGES / 8];
+    uint8_t heat[JIT_HEAT];
+    struct {
+        uint32_t translations, flushes, drops, insns, code_bytes, untranslatable;
+        uint64_t blocks_run, block_insns, interp_insns, interp_steps;
+    } st;
+};
+
+/* mips_jit.c: mips_run() with translated blocks (to m->until) */
+void mips_jit_run(mips_t *m);
+
+/* mips_jit_rv.c: the shared routines at the arena's start (false: they
+ * don't fit, or mips_t's fields are out of a 12-bit offset's reach) */
+bool jit_rv_routines(mips_t *m, mips_jit_t *j);
+/* A block from va (physical pa, cached or not) at j->top: its entry, 0 if
+ * its first instruction can't be translated or the arena is full
+ * (j->top unchanged then); the registers the first instruction reads in
+ * *reads0 */
+uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, uint32_t *reads0);
+/* The registers an instruction reads (a mask; for a load, its base; for
+ * LWL/LWR also rt) */
+uint32_t jit_reads(uint32_t w);
+
+/* mips.c: what translated code calls (pcd: the instruction's PC, bit 0 set
+ * in a delay slot). Each sets m->pc and m->delay to the instruction and
+ * m->exc_taken if it took an exception (m->pc then the vector) */
+uint32_t mips_jit_lb(mips_t *m, uint32_t va, uint32_t pcd);
+uint32_t mips_jit_lbu(mips_t *m, uint32_t va, uint32_t pcd);
+uint32_t mips_jit_lh(mips_t *m, uint32_t va, uint32_t pcd);
+uint32_t mips_jit_lhu(mips_t *m, uint32_t va, uint32_t pcd);
+uint32_t mips_jit_lw(mips_t *m, uint32_t va, uint32_t pcd);
+uint32_t mips_jit_lwl(mips_t *m, uint32_t va, uint32_t pcd, uint32_t rt);
+uint32_t mips_jit_lwr(mips_t *m, uint32_t va, uint32_t pcd, uint32_t rt);
+uint32_t mips_jit_sb(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd);
+uint32_t mips_jit_sh(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd);
+uint32_t mips_jit_sw(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd);
+uint32_t mips_jit_swl(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd);
+uint32_t mips_jit_swr(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd);
+/* MFHI/MFLO's interlock with the clock up to date */
+uint32_t mips_jit_hilo_wait(mips_t *m);
+/* (exact mode) the interpreter would stop after this instruction */
+uint32_t mips_jit_stop(mips_t *m);
+/* An exception (ADD's overflow) at the instruction */
+uint32_t mips_jit_raise(mips_t *m, uint32_t code, uint32_t pcd);
+/* A fetch's physical address without side effects (false: the interpreter
+ * takes the exception) */
+bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached);
+/* A store reached physical pa (the interpreter's or translated code's) */
+void mips_jit_wrote(mips_t *m, uint32_t pa);

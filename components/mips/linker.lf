@@ -6,3 +6,4 @@ archive: libmips.a
 entries:
     mips (noflash)
     mips_wait (noflash)
+    mips_jit (noflash)

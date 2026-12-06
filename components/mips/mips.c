@@ -22,6 +22,9 @@
  */
 #include <string.h>
 #include "mips_internal.h"
+#ifdef MIPS_JIT
+#include "mips_jit.h"
+#endif
 
 #define OP(i)       ((i) >> 26)
 #define RS(i)       (((i) >> 21) & 31)
@@ -491,7 +494,11 @@ static bool fetch(mips_t *m, uint32_t va, uint32_t *insn)
             *insn = c->data[i];
             return true;
         }
+        uint64_t c0 = m->clk;
         if (refill(m, c, pa, true, insn)) {
+            if (m->fetch_hit) {
+                m->clk = c0;
+            }
             return true;
         }
     } else if (!m->bus.fetch(m->bus.ctx, pa, insn)) {
@@ -578,6 +585,12 @@ static bool store(mips_t *m, uint32_t va, int size, uint32_t v)
         }
     }
     m->bus.write(m->bus.ctx, pa, size, v);
+#ifdef MIPS_JIT
+    mips_jit_t *j = m->jit;
+    if (j && pa < 0x20000000u && (j->code_bits[pa >> 15] & (1u << ((pa >> 12) & 7)))) {
+        mips_jit_wrote(m, pa);                          /* (translated code there) */
+    }
+#endif
     return true;
 }
 
@@ -1108,11 +1121,166 @@ void mips_step(mips_t *m)
     m->insns++;
 }
 
+#ifdef MIPS_JIT
+/* ---- What translated code calls (mips_jit.h) ---- */
+
+static inline void jit_at(mips_t *m, uint32_t pcd)
+{
+    m->exc_taken = false;
+    m->pc = pcd & ~3u;
+    m->delay = (pcd & 1) != 0;
+}
+
+uint32_t mips_jit_lb(mips_t *m, uint32_t va, uint32_t pcd)
+{
+    uint32_t v = 0;
+    jit_at(m, pcd);
+    load(m, va, 1, &v);
+    return (uint32_t)(int32_t)(int8_t)v;
+}
+
+uint32_t mips_jit_lbu(mips_t *m, uint32_t va, uint32_t pcd)
+{
+    uint32_t v = 0;
+    jit_at(m, pcd);
+    load(m, va, 1, &v);
+    return v;
+}
+
+uint32_t mips_jit_lh(mips_t *m, uint32_t va, uint32_t pcd)
+{
+    uint32_t v = 0;
+    jit_at(m, pcd);
+    if (va & 1) {
+        address_error(m, va, false);
+        return 0;
+    }
+    load(m, va, 2, &v);
+    return (uint32_t)(int32_t)(int16_t)v;
+}
+
+uint32_t mips_jit_lhu(mips_t *m, uint32_t va, uint32_t pcd)
+{
+    uint32_t v = 0;
+    jit_at(m, pcd);
+    if (va & 1) {
+        address_error(m, va, false);
+        return 0;
+    }
+    load(m, va, 2, &v);
+    return v;
+}
+
+uint32_t mips_jit_lw(mips_t *m, uint32_t va, uint32_t pcd)
+{
+    uint32_t v = 0;
+    jit_at(m, pcd);
+    if (va & 3) {
+        address_error(m, va, false);
+        return 0;
+    }
+    load(m, va, 4, &v);
+    return v;
+}
+
+/* LWL/LWR merge with the register, or with a load in flight to it (the
+   interpreter's rule) */
+static uint32_t lwlr(mips_t *m, uint32_t va, uint32_t pcd, uint32_t rt, bool left)
+{
+    uint32_t w;
+    jit_at(m, pcd);
+    if (!load(m, va & ~3u, 4, &w)) {
+        return 0;
+    }
+    rt &= 31;
+    uint32_t old = (rt && m->ld_reg == rt) ? m->ld_val : m->r[rt];
+    uint32_t k = va & 3;
+    if (left) {
+        return k ? (w << (8 * k)) | (old & ((1u << (8 * k)) - 1)) : w;
+    }
+    uint32_t sh = 8 * (3 - k);
+    return sh ? (w >> sh) | (old & ~(0xFFFFFFFFu >> sh)) : w;
+}
+
+uint32_t mips_jit_lwl(mips_t *m, uint32_t va, uint32_t pcd, uint32_t rt) { return lwlr(m, va, pcd, rt, true); }
+uint32_t mips_jit_lwr(mips_t *m, uint32_t va, uint32_t pcd, uint32_t rt) { return lwlr(m, va, pcd, rt, false); }
+
+uint32_t mips_jit_sb(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd)
+{
+    jit_at(m, pcd);
+    store(m, va, 1, v & 0xFF);
+    return 0;
+}
+
+uint32_t mips_jit_sh(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd)
+{
+    jit_at(m, pcd);
+    if (va & 1) {
+        address_error(m, va, true);
+    } else {
+        store(m, va, 2, v & 0xFFFF);
+    }
+    return 0;
+}
+
+uint32_t mips_jit_sw(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd)
+{
+    jit_at(m, pcd);
+    if (va & 3) {
+        address_error(m, va, true);
+    } else {
+        store(m, va, 4, v);
+    }
+    return 0;
+}
+
+uint32_t mips_jit_swl(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd)
+{
+    uint32_t k = va & 3;
+    jit_at(m, pcd);
+    store(m, va, 4 - (int)k, v >> (8 * k));
+    return 0;
+}
+
+uint32_t mips_jit_swr(mips_t *m, uint32_t va, uint32_t v, uint32_t pcd)
+{
+    uint32_t k = va & 3;
+    jit_at(m, pcd);
+    store(m, va & ~3u, (int)k + 1, k == 3 ? v : v & ((1u << (8 * (k + 1))) - 1));
+    return 0;
+}
+
+uint32_t mips_jit_hilo_wait(mips_t *m)
+{
+    if (m->clk <= m->hilo_ready) {
+        m->clk = m->hilo_ready + 1;
+    }
+    return 0;
+}
+
+uint32_t mips_jit_raise(mips_t *m, uint32_t code, uint32_t pcd)
+{
+    jit_at(m, pcd);
+    mips_exception(m, (int)code, false);
+    return 0;
+}
+
+bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
+{
+    return peek_translate(m, va, 0, pa, cached);
+}
+#endif
 
 uint64_t mips_run(mips_t *m, uint64_t until)
 {
     uint64_t before = m->insns;
     m->until = until;
+#ifdef MIPS_JIT
+    if (m->jit && m->jit_on && !m->hook) {
+        mips_jit_run(m);
+        return m->insns - before;
+    }
+#endif
     if (m->wait_skip && m->bus.peek) {
         unsigned tick = 0;
         while (m->clk < m->until) {

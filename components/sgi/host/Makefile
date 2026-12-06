@@ -8,13 +8,15 @@ Z8530   ?= ../../../../esp32emu/components/z8530
 SCSI    ?= ../../../../esp32emu/components/scsi
 DISKSPACE ?= ../../../../esp32emu/components/diskspace
 BUILD   := build
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
-SRCS    := host_main.c $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
-HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(MIPS)/mips_internal.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
+# (the translating core: its RISC-V runs through rvsim.c, every address in
+# 32 bits, so no position independence; rvsim.c keeps the heap low)
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -DMIPS_JIT -fno-pie -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
+SRCS    := host_main.c $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(MIPS)/mips_jit.c $(MIPS)/mips_jit_rv.c $(MIPS)/test/rvsim.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
+HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(MIPS)/mips_internal.h $(MIPS)/mips_jit.h $(MIPS)/rv.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 
 $(BUILD)/sgi_host: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -frounding-math $(SRCS) -lm -o $@
+	$(CC) $(CFLAGS) -I$(MIPS) -frounding-math $(SRCS) -no-pie -lm -o $@
 
 clean:
 	rm -rf $(BUILD)

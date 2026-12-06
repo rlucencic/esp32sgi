@@ -1,0 +1,789 @@
+/*
+ * MIPS blocks into RISC-V (mips_jit.h, docs/jit-design-2026-12-06.md, stage
+ * 1). Built with MIPS_JIT only.
+ *
+ * A block: from its first instruction through the next branch or jump and
+ * its delay slot, at most JIT_MAX_INSNS, within its 4 KB page; an
+ * instruction not translated here ends it before (in a delay slot: before
+ * the branch). The registers live in mips_t (s0 points at it); s1 holds a
+ * branch's outcome or a jump's target across its delay slot (the slot may
+ * call into C). Loads and stores call mips.c's helpers (the interpreter's
+ * load() and store(): the segments, the TLB, the D-cache, the bus), with
+ * the clock brought up to date first; an exception they take leaves the
+ * block at once.
+ *
+ * The load delay, as the interpreter has it: a load's value is written at
+ * once unless the next instruction in the block reads its register; then it
+ * goes into m->ld_reg/ld_val for that instruction (which reads the old
+ * value; an exception there commits it, as mips_exception() does) and is
+ * committed after it, unless that instruction wrote the register itself
+ * (its write wins). A load that is the block's last instruction (a delay
+ * slot's) leaves its value in flight for the dispatcher.
+ *
+ * Time: each instruction one clock, plus an uncached fetch's wait (the bus
+ * callback's, measured once); added to m->clk before each call into C and
+ * at each exit. MULT/DIV set hilo_ready as the interpreter does; MFHI/MFLO
+ * wait through mips_jit_hilo_wait().
+ *
+ * An exit: a jump to the shared exit routine with a0 at the record after
+ * it: the next PC (JIT_PC_SET: the code set m->pc) and the instructions
+ * completed.
+ */
+#ifdef MIPS_JIT
+#include <stddef.h>
+#include <string.h>
+#include "mips_jit.h"
+#include "rv.h"
+
+#define OP(i)       ((i) >> 26)
+#define RS(i)       (((i) >> 21) & 31)
+#define RT(i)       (((i) >> 16) & 31)
+#define RD(i)       (((i) >> 11) & 31)
+#define SA(i)       (((i) >> 6) & 31)
+#define FN(i)       ((i) & 63)
+#define SIMM(i)     ((int32_t)(int16_t)(i))
+#define UIMM(i)     ((i) & 0xFFFFu)
+
+enum { LAT_MULT = 11, LAT_DIV = 35 };              /* (mips.c's) */
+
+static rv_t s_rv;
+#define R (&s_rv)
+
+/* mips_t's fields from s0 */
+static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc;
+
+static inline uint32_t addr32(const void *p)
+{
+    return (uint32_t)(uintptr_t)p;
+}
+
+static inline bool imm12(int32_t v)
+{
+    return v >= -2048 && v <= 2047;
+}
+
+/* ---- What an instruction is ---- */
+
+enum { K_NO, K_ALU, K_LOAD, K_STORE, K_BRANCH };
+
+static int classify(uint32_t w)
+{
+    switch (OP(w)) {
+    case 0x00:
+        switch (FN(w)) {
+        case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07:
+        case 0x10: case 0x11: case 0x12: case 0x13: case 0x18: case 0x19: case 0x1A: case 0x1B:
+        case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+        case 0x2A: case 0x2B:
+            return K_ALU;
+        case 0x08: case 0x09:
+            return K_BRANCH;
+        default:
+            return K_NO;                                /* (SYSCALL, BREAK, reserved) */
+        }
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
+        return K_BRANCH;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+        return K_ALU;
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26:
+        return K_LOAD;
+    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2E:
+        return K_STORE;
+    default:
+        return K_NO;                                    /* (the coprocessors, reserved) */
+    }
+}
+
+uint32_t jit_reads(uint32_t w)
+{
+    uint32_t rs = 1u << RS(w), rt = 1u << RT(w);
+    switch (OP(w)) {
+    case 0x00:
+        switch (FN(w)) {
+        case 0x00: case 0x02: case 0x03: return rt;
+        case 0x08: case 0x09: case 0x11: case 0x13: return rs;
+        case 0x10: case 0x12: case 0x0C: case 0x0D: return 0;
+        default: return rs | rt;
+        }
+    case 0x01: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D:
+    case 0x0E: case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x30: case 0x31: case 0x32:
+    case 0x33: case 0x38: case 0x39: case 0x3A: case 0x3B:
+        return rs;
+    case 0x04: case 0x05: case 0x22: case 0x26: case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2E:
+        return rs | rt;
+    case 0x10: case 0x11: case 0x12: case 0x13:
+        return (RS(w) == 4 || RS(w) == 6) ? rt : 0;    /* (MTCz, CTCz) */
+    default:
+        return 0;
+    }
+}
+
+/* The register an instruction writes at once (not a load's: delayed) */
+static unsigned writes(uint32_t w)
+{
+    switch (OP(w)) {
+    case 0x00:
+        switch (FN(w)) {
+        case 0x08: case 0x11: case 0x13: case 0x18: case 0x19: case 0x1A: case 0x1B: return 0;
+        default: return RD(w);
+        }
+    case 0x01: return (RT(w) & 0x1E) == 0x10 ? 31 : 0;
+    case 0x03: return 31;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: return RT(w);
+    default: return 0;
+    }
+}
+
+/* ---- A block's translation ---- */
+
+typedef struct {
+    mips_jit_t *j;
+    uint32_t va;
+    int n;
+    bool ends_branch;
+    uint32_t w[JIT_MAX_INSNS];
+    uint32_t cost;                                      /* clocks an instruction */
+    uint32_t pend;                                      /* clocks not yet in m->clk */
+    unsigned commit_rt;                                 /* a load's register waiting for the next instruction */
+    struct { int label; bool raise; uint32_t code, pcd, done, pend; } stub[2 * JIT_MAX_INSNS];
+    int nstub;
+} tr_t;
+
+static uint32_t pcd(const tr_t *t, int i)
+{
+    return (t->va + 4u * (uint32_t)i) | (t->ends_branch && i == t->n - 1 ? 1u : 0u);
+}
+
+/* jal/jalr to an absolute address (rd the link) */
+static void jal_abs(int rd, uint32_t target)
+{
+    int32_t off = (int32_t)(target - addr32(R->p));
+    if (off >= -(1 << 20) && off < (1 << 20)) {
+        rv_word(R, rv_j(off, rd));
+    } else {
+        int32_t lo = (int32_t)(target << 20) >> 20;
+        rv_lui(R, T6, (target - (uint32_t)lo) >> 12);
+        rv_jalr(R, rd, T6, lo);
+    }
+}
+
+static void call(const void *fn)
+{
+    rv_call(R, addr32(fn));
+}
+
+/* m->clk += the clocks pending */
+static void sync(tr_t *t)
+{
+    if (!t->pend) {
+        return;
+    }
+    int done = rv_new_label(R);
+    rv_lw(R, T0, o_clk, S0);
+    rv_addi(R, T1, T0, (int32_t)t->pend);
+    rv_sw(R, T1, o_clk, S0);
+    rv_bcc(R, RV_BGEU, T1, T0, done);
+    rv_lw(R, T2, o_clk + 4, S0);
+    rv_addi(R, T2, T2, 1);
+    rv_sw(R, T2, o_clk + 4, S0);
+    rv_place(R, done);
+    t->pend = 0;
+}
+
+static void exit_to(const tr_t *t, uint32_t pc, uint32_t done)
+{
+    jal_abs(A0, t->j->exit);
+    rv_word(R, pc);
+    rv_word(R, done);
+}
+
+/* A MIPS register into x (r0: x0 itself) */
+static int get(int x, unsigned r)
+{
+    if (!r) {
+        return X0;
+    }
+    rv_lw(R, x, 4 * (int32_t)r, S0);
+    return x;
+}
+
+static void put(unsigned r, int x)
+{
+    if (r) {
+        rv_sw(R, x, 4 * (int32_t)r, S0);
+    }
+}
+
+/* rd = rs + imm */
+static void addimm(int rd, int rs, int32_t imm)
+{
+    if (imm12(imm)) {
+        rv_addi(R, rd, rs, imm);
+    } else {
+        rv_li(R, T5, (uint32_t)imm);
+        rv_add(R, rd, rs, T5);
+    }
+}
+
+/* A stub out of line: an exception's exit after a helper took it (raise
+   false), or the exception raised there (ADD's overflow) */
+static int stub(tr_t *t, int i, bool raise, uint32_t code)
+{
+    int l = rv_new_label(R);
+    if (t->nstub < (int)(sizeof(t->stub) / sizeof(t->stub[0]))) {
+        t->stub[t->nstub].label = l;
+        t->stub[t->nstub].raise = raise;
+        t->stub[t->nstub].code = code;
+        t->stub[t->nstub].pcd = pcd(t, i);
+        t->stub[t->nstub].done = (uint32_t)i;
+        t->stub[t->nstub].pend = t->pend;
+        t->nstub++;
+    } else {
+        R->full = true;
+    }
+    return l;
+}
+
+/* After a helper: its exception leaves the block */
+static void check_exc(tr_t *t, int i)
+{
+    rv_lbu(R, T0, o_exc, S0);
+    rv_bnez(R, T0, stub(t, i, false, 0));
+}
+
+/* hilo_ready = clk + lat (the clock up to date) */
+static void hilo_set(tr_t *t, int32_t lat)
+{
+    sync(t);
+    rv_lw(R, T3, o_clk, S0);
+    rv_lw(R, T4, o_clk + 4, S0);
+    rv_addi(R, T5, T3, lat);
+    rv_sltu(R, T6, T5, T3);
+    rv_add(R, T4, T4, T6);
+    rv_sw(R, T5, o_hilo, S0);
+    rv_sw(R, T4, o_hilo + 4, S0);
+}
+
+/* A load waiting on this instruction (not a load): committed, unless this
+   instruction wrote its register */
+static void commit_after(tr_t *t, uint32_t w)
+{
+    unsigned rt = t->commit_rt;
+    if (!rt) {
+        return;
+    }
+    t->commit_rt = 0;
+    if (writes(w) != rt) {
+        rv_lw(R, T0, o_ld_val, S0);
+        rv_sw(R, T0, 4 * (int32_t)rt, S0);
+    }
+    rv_sb(R, X0, o_ld_reg, S0);
+}
+
+static void overflow_check(tr_t *t, int i, int a, int b, int s, bool sub)
+{
+    rv_xor(R, T3, a, b);
+    if (!sub) {
+        rv_xori(R, T3, T3, -1);
+    }
+    rv_xor(R, T4, a, s);
+    rv_and(R, T3, T3, T4);
+    rv_bcc(R, RV_BLT, T3, X0, stub(t, i, true, MIPS_EXC_OV));
+}
+
+static void alu(tr_t *t, int i)
+{
+    uint32_t w = t->w[i];
+    unsigned rs = RS(w), rt = RT(w), rd = RD(w);
+    int a, b;
+    switch (OP(w)) {
+    case 0x00:
+        switch (FN(w)) {
+        case 0x00: case 0x02: case 0x03:                /* SLL, SRL, SRA */
+            if (!rd) {
+                return;                                 /* (NOP) */
+            }
+            b = get(T1, rt);
+            if (!SA(w)) {
+                put(rd, b);
+                return;
+            }
+            if (FN(w) == 0x00) {
+                rv_slli(R, T0, b, (int)SA(w));
+            } else if (FN(w) == 0x02) {
+                rv_srli(R, T0, b, (int)SA(w));
+            } else {
+                rv_srai(R, T0, b, (int)SA(w));
+            }
+            put(rd, T0);
+            return;
+        case 0x04: case 0x06: case 0x07:                /* SLLV, SRLV, SRAV */
+            if (!rd) {
+                return;
+            }
+            a = get(T0, rs);
+            b = get(T1, rt);
+            if (FN(w) == 0x04) {
+                rv_sll(R, T0, b, a);
+            } else if (FN(w) == 0x06) {
+                rv_srl(R, T0, b, a);
+            } else {
+                rv_sra(R, T0, b, a);
+            }
+            put(rd, T0);
+            return;
+        case 0x10: case 0x12:                           /* MFHI, MFLO */
+            sync(t);
+            rv_mv(R, A0, S0);
+            call((const void *)mips_jit_hilo_wait);
+            if (rd) {
+                rv_lw(R, T0, FN(w) == 0x10 ? o_hi : o_lo, S0);
+                put(rd, T0);
+            }
+            return;
+        case 0x11: case 0x13:                           /* MTHI, MTLO */
+            a = get(T0, rs);
+            rv_sw(R, a, FN(w) == 0x11 ? o_hi : o_lo, S0);
+            return;
+        case 0x18: case 0x19:                           /* MULT, MULTU */
+            a = get(T0, rs);
+            b = get(T1, rt);
+            rv_mul(R, T2, a, b);
+            if (FN(w) == 0x18) {
+                rv_mulh(R, T3, a, b);
+            } else {
+                rv_mulhu(R, T3, a, b);
+            }
+            rv_sw(R, T2, o_lo, S0);
+            rv_sw(R, T3, o_hi, S0);
+            hilo_set(t, LAT_MULT);
+            return;
+        case 0x1A: case 0x1B:                           /* DIV, DIVU: by zero and 0x80000000 / -1 as mips.c */
+            a = get(T0, rs);
+            b = get(T1, rt);
+            if (FN(w) == 0x1A) {
+                rv_div(R, T2, a, b);
+                rv_rem(R, T3, a, b);
+                int ok = rv_new_label(R);
+                rv_bnez(R, b, ok);                      /* (by zero: LO 1 for a negative dividend, else -1) */
+                rv_slt(R, T4, a, X0);
+                rv_slli(R, T4, T4, 1);
+                rv_addi(R, T2, T4, -1);
+                rv_place(R, ok);
+            } else {
+                rv_divu(R, T2, a, b);
+                rv_remu(R, T3, a, b);
+            }
+            rv_sw(R, T2, o_lo, S0);
+            rv_sw(R, T3, o_hi, S0);
+            hilo_set(t, LAT_DIV);
+            return;
+        case 0x20: case 0x22:                           /* ADD, SUB: overflow traps */
+            a = get(T0, rs);
+            b = get(T1, rt);
+            if (FN(w) == 0x20) {
+                rv_add(R, T2, a, b);
+            } else {
+                rv_sub(R, T2, a, b);
+            }
+            overflow_check(t, i, a, b, T2, FN(w) == 0x22);
+            put(rd, T2);
+            return;
+        default:                                        /* ADDU ... SLTU */
+            if (!rd) {
+                return;
+            }
+            a = get(T0, rs);
+            b = get(T1, rt);
+            switch (FN(w)) {
+            case 0x21: rv_add(R, T0, a, b); break;
+            case 0x23: rv_sub(R, T0, a, b); break;
+            case 0x24: rv_and(R, T0, a, b); break;
+            case 0x25: rv_or(R, T0, a, b); break;
+            case 0x26: rv_xor(R, T0, a, b); break;
+            case 0x27: rv_or(R, T0, a, b); rv_xori(R, T0, T0, -1); break;
+            case 0x2A: rv_slt(R, T0, a, b); break;
+            case 0x2B: rv_sltu(R, T0, a, b); break;
+            }
+            put(rd, T0);
+            return;
+        }
+    case 0x08:                                          /* ADDI: overflow traps */
+        a = get(T0, rs);
+        rv_li(R, T1, (uint32_t)SIMM(w));
+        rv_add(R, T2, a, T1);
+        overflow_check(t, i, a, T1, T2, false);
+        put(rt, T2);
+        return;
+    case 0x0F:                                          /* LUI */
+        if (rt) {
+            rv_li(R, T0, UIMM(w) << 16);
+            put(rt, T0);
+        }
+        return;
+    default:                                            /* ADDIU, SLTI, SLTIU, ANDI, ORI, XORI */
+        if (!rt) {
+            return;
+        }
+        a = get(T0, rs);
+        switch (OP(w)) {
+        case 0x09:
+            addimm(T0, a, SIMM(w));
+            break;
+        case 0x0A: case 0x0B:
+            if (imm12(SIMM(w))) {
+                if (OP(w) == 0x0A) {
+                    rv_slti(R, T0, a, SIMM(w));
+                } else {
+                    rv_sltiu(R, T0, a, SIMM(w));        /* (both sign-extend the immediate) */
+                }
+            } else {
+                rv_li(R, T1, (uint32_t)SIMM(w));
+                if (OP(w) == 0x0A) {
+                    rv_slt(R, T0, a, T1);
+                } else {
+                    rv_sltu(R, T0, a, T1);
+                }
+            }
+            break;
+        default: {
+            uint32_t u = UIMM(w);
+            int src = T1;
+            if (u < 2048) {
+                src = -1;
+            } else {
+                rv_li(R, T1, u);
+            }
+            if (OP(w) == 0x0C) {
+                if (src < 0) rv_andi(R, T0, a, (int32_t)u); else rv_and(R, T0, a, T1);
+            } else if (OP(w) == 0x0D) {
+                if (src < 0) rv_ori(R, T0, a, (int32_t)u); else rv_or(R, T0, a, T1);
+            } else {
+                if (src < 0) rv_xori(R, T0, a, (int32_t)u); else rv_xor(R, T0, a, T1);
+            }
+            break;
+        }
+        }
+        put(rt, T0);
+        return;
+    }
+}
+
+static void load(tr_t *t, int i)
+{
+    uint32_t w = t->w[i];
+    unsigned rs = RS(w), rt = RT(w);
+    sync(t);
+    int a = get(A1, rs);
+    addimm(A1, a, SIMM(w));
+    rv_li(R, A2, pcd(t, i));
+    const void *fn;
+    switch (OP(w)) {
+    case 0x20: fn = (const void *)mips_jit_lb; break;
+    case 0x21: fn = (const void *)mips_jit_lh; break;
+    case 0x22: fn = (const void *)mips_jit_lwl; break;
+    case 0x23: fn = (const void *)mips_jit_lw; break;
+    case 0x24: fn = (const void *)mips_jit_lbu; break;
+    case 0x25: fn = (const void *)mips_jit_lhu; break;
+    default: fn = (const void *)mips_jit_lwr; break;
+    }
+    if (OP(w) == 0x22 || OP(w) == 0x26) {
+        rv_li(R, A3, rt);
+    }
+    rv_mv(R, A0, S0);
+    call(fn);
+    check_exc(t, i);
+    if (t->commit_rt) {                                 /* (a load before this one: its value goes in first) */
+        rv_lw(R, T0, o_ld_val, S0);
+        rv_sw(R, T0, 4 * (int32_t)t->commit_rt, S0);
+        rv_sb(R, X0, o_ld_reg, S0);
+        t->commit_rt = 0;
+    }
+    if (!rt) {
+        return;
+    }
+    if (i + 1 >= t->n || (jit_reads(t->w[i + 1]) & (1u << rt))) {
+        rv_sw(R, A0, o_ld_val, S0);                     /* (in flight: for the next instruction, or the dispatcher) */
+        rv_li(R, T1, rt);
+        rv_sb(R, T1, o_ld_reg, S0);
+        if (i + 1 < t->n) {
+            t->commit_rt = rt;
+        }
+    } else {
+        rv_sw(R, A0, 4 * (int32_t)rt, S0);
+    }
+}
+
+static void store(tr_t *t, int i)
+{
+    uint32_t w = t->w[i];
+    unsigned rs = RS(w), rt = RT(w);
+    sync(t);
+    int a = get(A1, rs);
+    addimm(A1, a, SIMM(w));
+    if (rt) {
+        rv_lw(R, A2, 4 * (int32_t)rt, S0);
+    } else {
+        rv_mv(R, A2, X0);
+    }
+    rv_li(R, A3, pcd(t, i));
+    rv_mv(R, A0, S0);
+    switch (OP(w)) {
+    case 0x28: call((const void *)mips_jit_sb); break;
+    case 0x29: call((const void *)mips_jit_sh); break;
+    case 0x2A: call((const void *)mips_jit_swl); break;
+    case 0x2B: call((const void *)mips_jit_sw); break;
+    default: call((const void *)mips_jit_swr); break;
+    }
+    check_exc(t, i);
+}
+
+/* A branch's outcome (1 taken) or a jump's target into s1, its link
+   written */
+static void branch(tr_t *t, int i)
+{
+    uint32_t w = t->w[i], pc = t->va + 4u * (uint32_t)i;
+    unsigned rs = RS(w), rt = RT(w);
+    int a, b;
+    switch (OP(w)) {
+    case 0x00:                                          /* JR, JALR (the target read before the link) */
+        a = get(T0, rs);
+        rv_mv(R, S1, a);
+        if (FN(w) == 0x09 && RD(w)) {
+            rv_li(R, T1, pc + 8);
+            put(RD(w), T1);
+        }
+        return;
+    case 0x01:                                          /* BLTZ, BGEZ, BLTZAL, BGEZAL (rt as mips.c has it) */
+        a = get(T0, rs);
+        rv_srli(R, S1, a, 31);
+        if (rt & 1) {
+            rv_xori(R, S1, S1, 1);
+        }
+        if ((rt & 0x1E) == 0x10) {
+            rv_li(R, T1, pc + 8);
+            put(31, T1);
+        }
+        return;
+    case 0x02:                                          /* J */
+        return;
+    case 0x03:                                          /* JAL */
+        rv_li(R, T1, pc + 8);
+        put(31, T1);
+        return;
+    case 0x04: case 0x05:                               /* BEQ, BNE */
+        a = get(T0, rs);
+        b = get(T1, rt);
+        rv_xor(R, S1, a, b);
+        if (OP(w) == 0x04) {
+            rv_sltiu(R, S1, S1, 1);
+        } else {
+            rv_sltu(R, S1, X0, S1);
+        }
+        return;
+    case 0x06:                                          /* BLEZ */
+        a = get(T0, rs);
+        rv_slti(R, S1, a, 1);
+        return;
+    default:                                            /* BGTZ */
+        a = get(T0, rs);
+        rv_slt(R, S1, X0, a);
+        return;
+    }
+}
+
+static void branch_exits(tr_t *t)
+{
+    int i = t->n - 2;
+    uint32_t w = t->w[i], pc = t->va + 4u * (uint32_t)i, done = (uint32_t)t->n;
+    switch (OP(w)) {
+    case 0x00:
+        rv_sw(R, S1, o_pc, S0);
+        exit_to(t, JIT_PC_SET, done);
+        return;
+    case 0x02: case 0x03:
+        exit_to(t, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2), done);
+        return;
+    default: {
+        int taken = rv_new_label(R);
+        rv_bnez(R, S1, taken);
+        exit_to(t, pc + 8, done);
+        rv_place(R, taken);
+        exit_to(t, pc + 4 + ((uint32_t)SIMM(w) << 2), done);
+        return;
+    }
+    }
+}
+
+/* (exact mode) after instruction i: out if the interpreter would stop
+   there; before a delay slot (i the branch) with the slot as the PC and the
+   branch's outcome in m->npc */
+static void exact_stop(tr_t *t, int i)
+{
+    sync(t);
+    rv_mv(R, A0, S0);
+    call((const void *)mips_jit_stop);
+    int go = rv_new_label(R);
+    rv_beqz(R, A0, go);
+    uint32_t pc = t->va + 4u * (uint32_t)i;
+    if (t->ends_branch && i == t->n - 2) {
+        uint32_t w = t->w[i];
+        if (OP(w) == 0x00) {
+            rv_sw(R, S1, o_npc, S0);
+        } else if (OP(w) == 0x02 || OP(w) == 0x03) {
+            rv_li(R, T0, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2));
+            rv_sw(R, T0, o_npc, S0);
+        } else {
+            int nt = rv_new_label(R);
+            rv_li(R, T0, pc + 8);
+            rv_beqz(R, S1, nt);
+            rv_li(R, T0, pc + 4 + ((uint32_t)SIMM(w) << 2));
+            rv_place(R, nt);
+            rv_sw(R, T0, o_npc, S0);
+        }
+        exit_to(t, pc + 4, (uint32_t)(i + 1) | JIT_DELAY);
+    } else {
+        exit_to(t, pc + 4, (uint32_t)(i + 1));
+    }
+    rv_place(R, go);
+}
+
+uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, uint32_t *reads0)
+{
+    static tr_t T;
+    tr_t *t = &T;
+    memset(t, 0, sizeof(*t));
+    t->j = j;
+    t->va = va;
+    int max = (int)((4096 - (pa & 0xFFFu)) / 4), avail = 0;
+    if (max > j->max_insns) {
+        max = j->max_insns;
+    }
+    for (int k = 0; k < max && !m->bus.peek(m->bus.ctx, pa + 4u * (uint32_t)k, &t->w[k]); k++) {
+        avail++;
+    }
+    for (int k = 0; k < avail; k++) {
+        int c = classify(t->w[k]);
+        if (c == K_NO || (c == K_BRANCH && j->no_branch)) {
+            break;
+        }
+        if (c == K_BRANCH) {
+            if (k + 1 < avail && classify(t->w[k + 1]) != K_NO && classify(t->w[k + 1]) != K_BRANCH) {
+                t->n = k + 2;
+                t->ends_branch = true;
+            }
+            break;
+        }
+        t->n = k + 1;
+    }
+    if (!t->n) {
+        return 0;
+    }
+    /* an uncached fetch's wait: what the machine's fetch adds (plain memory:
+       no other side effect) */
+    t->cost = 1;
+    if (!cached || !m->icur->tag) {
+        uint64_t c0 = m->clk;
+        uint32_t x;
+        m->bus.fetch(m->bus.ctx, pa, &x);
+        t->cost += (uint32_t)(m->clk - c0);
+        m->clk = c0;
+    }
+    R->start = R->p = (uint32_t *)j->top;
+    R->end = (uint32_t *)j->end;
+    R->full = false;
+    R->nlabels = R->nfixups = 0;
+    uint32_t entry = addr32(R->p);
+    for (int i = 0; i < t->n; i++) {
+        uint32_t w = t->w[i];
+        t->pend += t->cost;
+        if (t->ends_branch && i == t->n - 2) {
+            branch(t, i);
+            commit_after(t, w);
+        } else {
+            switch (classify(w)) {
+            case K_LOAD:
+                load(t, i);
+                break;
+            case K_STORE:
+                store(t, i);
+                commit_after(t, w);
+                break;
+            default:
+                alu(t, i);
+                commit_after(t, w);
+                break;
+            }
+        }
+        if (j->exact && i < t->n - 1) {
+            exact_stop(t, i);
+        }
+    }
+    sync(t);
+    if (t->ends_branch) {
+        branch_exits(t);
+    } else {
+        exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
+    }
+    for (int s = 0; s < t->nstub; s++) {
+        rv_place(R, t->stub[s].label);
+        if (t->stub[s].raise) {
+            t->pend = t->stub[s].pend;
+            sync(t);
+            rv_li(R, A1, t->stub[s].code);
+            rv_li(R, A2, t->stub[s].pcd);
+            rv_mv(R, A0, S0);
+            call((const void *)mips_jit_raise);
+        }
+        exit_to(t, JIT_PC_SET, t->stub[s].done);
+    }
+    if (R->full || !rv_link(R)) {
+        return 0;
+    }
+    j->top = (uint8_t *)R->p;
+    j->st.insns += (uint32_t)t->n;
+    *reads0 = jit_reads(t->w[0]);
+    return entry;
+}
+
+bool jit_rv_routines(mips_t *m, mips_jit_t *j)
+{
+    o_hi = (int32_t)offsetof(mips_t, hi);
+    o_lo = (int32_t)offsetof(mips_t, lo);
+    o_pc = (int32_t)offsetof(mips_t, pc);
+    o_npc = (int32_t)offsetof(mips_t, npc);
+    o_ld_reg = (int32_t)offsetof(mips_t, ld_reg);
+    o_ld_val = (int32_t)offsetof(mips_t, ld_val);
+    o_clk = (int32_t)offsetof(mips_t, clk);
+    o_hilo = (int32_t)offsetof(mips_t, hilo_ready);
+    o_exc = (int32_t)offsetof(mips_t, exc_taken);
+    if (!imm12(o_exc) || !imm12(o_hilo + 4) || !imm12(o_clk + 4) || sizeof(m->ld_reg) != 1 ||
+        sizeof(m->exc_taken) != 1) {
+        return false;
+    }
+    R->start = R->p = (uint32_t *)j->top;
+    R->end = (uint32_t *)j->end;
+    R->full = false;
+    R->nlabels = R->nfixups = 0;
+    /* the prologue (a0 m, a1 the block): ra, s0, s1 kept */
+    j->enter = addr32(R->p);
+    rv_addi(R, SP, SP, -16);
+    rv_sw(R, RA, 12, SP);
+    rv_sw(R, S0, 8, SP);
+    rv_sw(R, S1, 4, SP);
+    rv_mv(R, S0, A0);
+    rv_jalr(R, X0, A1, 0);
+    /* the exit (a0 the record): back to the dispatcher */
+    j->exit = addr32(R->p);
+    rv_lw(R, RA, 12, SP);
+    rv_lw(R, S0, 8, SP);
+    rv_lw(R, S1, 4, SP);
+    rv_addi(R, SP, SP, 16);
+    rv_ret(R);
+    if (R->full) {
+        return false;
+    }
+    j->top = (uint8_t *)R->p;
+    return true;
+}
+#endif

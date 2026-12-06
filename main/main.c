@@ -51,6 +51,9 @@ static uint8_t *s_gfx_mem;
 static uint8_t *s_gfx_frames;          /* the copies of its picture the presenter shows (lg1_frames()) */
 static bool s_show_gfx;                /* the screen shows LG1's picture (else the terminal); keys follow */
 static void *s_icache, *s_dcache;      /* apart: two 64 KB blocks fit where one of 128 doesn't */
+static void *s_jit_state;              /* the translating core's bookkeeping and code (PSRAM) */
+static uint8_t *s_jit_arena;
+static uint32_t s_jit_arena_bytes;
 static uint32_t *s_sram;
 static bool s_running;
 static volatile bool s_hold;            /* the console's H: the emulation held between frames */
@@ -89,6 +92,15 @@ static void reserve_memory(void)
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    /* the translating core: its code in 2 MB of PSRAM (1 MB if that's all
+       there is), aligned to the cache line (esp_cache_msync()) */
+    s_jit_state = heap_caps_malloc(mips_jit_state_bytes(), MALLOC_CAP_SPIRAM);
+    for (uint32_t n = 2u << 20; n >= (1u << 20) && !s_jit_arena; n >>= 1) {
+        s_jit_arena = heap_caps_aligned_alloc(128, n, MALLOC_CAP_SPIRAM);
+        s_jit_arena_bytes = s_jit_arena ? n : 0;
+    }
+    ESP_LOGI(TAG, "the translating core: %u KB of code, %s", (unsigned)(s_jit_arena_bytes >> 10),
+             s_jit_state ? "its state ok" : "no state (the interpreter alone)");
     ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the I- and D-cache (%u + %u KB) in %s and %s, "
              "DSP SRAM %s, LG1 %s, its picture's copies %s; internal RAM left %u KB",
              s_bank[0] ? "ok" : "MISSING", s_bank[1] ? "ok" : "MISSING", (unsigned)(sizeof(*s_mach) >> 10),
@@ -447,6 +459,9 @@ static bool start(void)
     }
     term_init(&s_term, 1024, 768, 0xC618, 0x0000);
     ip12_init(s_mach, &cfg);
+    if (s_jit_state && s_jit_arena && !mips_jit_init(&s_mach->cpu, s_jit_state, s_jit_arena, s_jit_arena_bytes)) {
+        ESP_LOGW(TAG, "the translating core didn't start (the interpreter alone)");
+    }
     s_frame_rem = 0;
     s_running = true;
     s_show_gfx = false;
@@ -732,6 +747,10 @@ static void status(emu_json_t *j, int section)
                  (unsigned)(s_mips_x100 % 100), (unsigned long long)s_mach->resets,
                  ip12_led(s_mach) ? "on" : "off");
         emu_json_row(j, "CPU", text);
+        if (c->jit) {
+            mips_jit_report(c, text, sizeof(text));
+            emu_json_row(j, "Translator", text);
+        }
     }
 }
 
@@ -748,6 +767,7 @@ static void console_info(char *buf, size_t len)
  *   V [g|t]    show LG1's picture or the terminal (no argument: the other)
  *   K <code> 0|1   a key on the Indigo's keyboard (its code) up or down
  *   M <dx> <dy> <buttons>   the mouse (1 left, 2 right, 4 middle)
+ *   J [0|1]    the translating core off or on; its counts
  */
 static bool console_command(const char *line)
 {
@@ -808,6 +828,15 @@ static bool console_command(const char *line)
             hid_mouse(dx, dy, (uint8_t)b);
             return true;
         }
+    }
+    if (line[0] == 'J' && (line[1] == 0 || line[1] == ' ') && s_running && s_mach->cpu.jit) {
+        if (line[1] == ' ') {
+            s_mach->cpu.jit_on = atoi(line + 2) != 0;
+        }
+        char text[320];
+        mips_jit_report(&s_mach->cpu, text, sizeof(text));
+        emu_console_printf("translator: %s\n", text);
+        return true;
     }
     if (!strcmp(line, "Y")) {
         unsigned n = s_tty_pos < sizeof(s_tty_ring) ? s_tty_pos : (unsigned)sizeof(s_tty_ring);

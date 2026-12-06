@@ -39,6 +39,12 @@
  *   SGI_OPSTAT=<from>[:<to>]  ms of machine time: each opcode's share, the PC's
  *                      segments, loads and stores, exceptions, runs between
  *                      branches (what a translating core meets)
+ *   SGI_NOJIT=1        no translating core (it runs with SGI_FAST only: the
+ *                      hook needs the interpreter); SGI_JITARENA=<KB> its
+ *                      code's room (default 2048)
+ *   SGI_FETCHHIT=1     cached fetches cost a hit's clock even when they miss
+ *                      (the translator's rule; with SGI_JITMAX=1 a translated
+ *                      run then matches the interpreter's clock for clock)
  *   SGI_NOWAIT=1       no wait-loop skip (mips.h: IRIX's idle loop run
  *                      instruction by instruction, as before 2026-12-06)
  *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
@@ -73,6 +79,9 @@
 #include <unistd.h>
 #include "ip12.h"
 #include "sgi_drives.h"
+#ifdef MIPS_JIT
+#include "mips_jit.h"
+#endif
 
 static ip12_t s_m;
 static uint8_t s_prom[IP12_PROM_BYTES];
@@ -686,6 +695,13 @@ static void state(double secs)
     printf("%llu instructions, %llu exceptions, %.3f ms machine time, %.2f s on the host (%.1f M instructions/s)\n",
            (unsigned long long)c->insns, (unsigned long long)c->exceptions,
            (double)c->clk / s_m.clk_us / 1000.0, secs, secs > 0 ? (double)c->insns / secs / 1e6 : 0.0);
+#ifdef MIPS_JIT
+    if (c->jit) {
+        char rep[320];
+        mips_jit_report(c, rep, sizeof(rep));
+        printf("translator: %s\n", rep);
+    }
+#endif
     printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time)\n", (unsigned long long)c->wait.skips,
            (double)c->wait.clocks / s_m.clk_us / 1000.0, c->clk ? 100.0 * (double)c->wait.clocks / (double)c->clk : 0.0);
     printf("wait loops: checks without a skip: moved %llu, state %llu, no loop %llu, pass %llu, counts %llu; the loop "
@@ -808,6 +824,29 @@ int main(int argc, char **argv)
     if (getenv("SGI_NOWAIT")) {
         s_m.cpu.wait_skip = false;
     }
+    s_m.cpu.fetch_hit = getenv("SGI_FETCHHIT") != NULL;     /* (mips.h: to compare with the translator) */
+#ifdef MIPS_JIT
+    /* the translating core (with SGI_FAST: a hook runs the interpreter) */
+    if (!getenv("SGI_NOJIT")) {
+        uint32_t arena_kb = (e = getenv("SGI_JITARENA")) ? (uint32_t)atoi(e) : 2048;
+        void *state = malloc(mips_jit_state_bytes()), *arena = malloc((size_t)arena_kb << 10);
+        if (!state || !arena || !mips_jit_init(&s_m.cpu, state, arena, arena_kb << 10)) {
+            fprintf(stderr, "no translating core\n");
+        } else {
+            /* (to debug: SGI_JITMAX=<n> instructions a block at most, SGI_JITNOBRANCH=1 branches left to
+               the interpreter, SGI_JITHOT=<n> runs before translating) */
+            if ((e = getenv("SGI_JITMAX"))) {
+                s_m.cpu.jit->max_insns = (uint8_t)atoi(e);
+            }
+            s_m.cpu.jit->no_branch = getenv("SGI_JITNOBRANCH") != NULL;
+            s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
+                                                                        the interpreter's run exactly) */
+            if ((e = getenv("SGI_JITHOT"))) {
+                s_m.cpu.jit->hot = (uint8_t)atoi(e);
+            }
+        }
+    }
+#endif
     bool from_stdin = getenv("SGI_STDIN") != NULL;
     static uint8_t inq[65536];
     size_t inq_head = 0, inq_tail = 0;

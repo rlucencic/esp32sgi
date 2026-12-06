@@ -64,7 +64,12 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   SGI_KTYPE=<ms>:<text>;... (typed on the Indigo's keyboard),
   SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;..., SGI_OPSTAT=<from>[:<to>] ms (each
   opcode's share, the segments, exceptions, the hottest PCs: what the CPU
-  spends its instructions on), SGI_NOWAIT (no wait-loop skip): host_main.c).
+  spends its instructions on), SGI_NOWAIT (no wait-loop skip), SGI_NOJIT (the
+  translating core off; it runs with SGI_FAST only), SGI_JITARENA=<KB>; to
+  debug it SGI_FETCHHIT (cached fetches all hits, its rule), SGI_JITMAX=<n>,
+  SGI_JITNOBRANCH, SGI_JITHOT=<n>, SGI_JITEXACT (blocks leave where the
+  interpreter would stop: with SGI_FETCHHIT and SGI_NOWAIT the interpreter's
+  run exactly): host_main.c).
   A `;` can't be
   typed through SGI_TYPE (its separator). Typed input at fixed machine times
   (SGI_TYPE) makes a run repeat exactly; SGI_STDIN from a script doesn't.
@@ -82,7 +87,10 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   `PYTHON` with Unicorn, default `~/.venvs/unicorn/bin/python`):
   programs.py (assembled programs, exact results), roundtrip.py (the
   disassembler through LLVM's assembler), diff.py (random instructions and
-  R3010 operations against Unicorn's MIPS32, an oracle only). Test
+  R3010 operations against Unicorn's MIPS32, an oracle only), jit_test (the
+  translating core against the interpreter: random programs, everything
+  compared; RISC-V through rvsim.c, non-PIE), rv_enc_check.py (rv.h against
+  the GNU assembler). Test
   programs: `llvm-mc -triple=mips -mcpu=mips1` with `.set noreorder`,
   `noat`, `nomacro` (no linker: branches, `.org`, numbers); LLVM 18 lacks
   `rfe` (`.word 0x42000010`), `bc0f/t`, `cop2`.
@@ -91,10 +99,10 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 
 | Path | What |
 |---|---|
-| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, `H` (the emulation held: a still picture for `L`), `C 0|1` (LG1's copies for the presenter off, as before, or on), the SCSI drives (the disks page, `sgi_storage.c`), status |
+| `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, `H` (the emulation held: a still picture for `L`), `C 0|1` (LG1's copies for the presenter off, as before, or on), `J [0|1]` (the translating core off or on, its counts), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5), the graphics (`gfx`: 0 none, 1 LG1) |
 | `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
-| `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_wait.c` (the wait-loop skip: a loop that only reads memory and comes back to its start unchanged passes the rest of `mips_run()`'s slice without the CPU; on when the bus has `peek`: IRIX's idle loop), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
+| `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_wait.c` (the wait-loop skip: a loop that only reads memory and comes back to its start unchanged passes the rest of `mips_run()`'s slice without the CPU; on when the bus has `peek`: IRIX's idle loop), `mips_jit.c`/`mips_jit_rv.c`/`rv.h` (the translating core, MIPS_JIT builds: the Tab5 and the host's tests; blocks into RISC-V in a PSRAM arena, loads and stores through the interpreter's own code; docs/jit-design-2026-12-06.md), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
 | `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot; `--stage gfx` the graphics subsystems on an installed disk), `sgi_expect.py` (sgi_host as a terminal), `efs.py` (files on an IRIX disk's or CD's EFS: ls, cat, find) |
 | `docs/` | The plan, the hardware reference, `irix-install.md` |
 
@@ -180,6 +188,15 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   the boot's profile showed 47% nops after the idle loop was gone. It reads
   through `mips_peek_insn()` (the TLB, no side effects) now. A disassembly
   at a run's end shows memory then, not the code that ran earlier.
+
+- **A translated run that differs may only be timing** (2026-12-06): the
+  translator's IRIX run ended with another palette in segment 0 than the
+  interpreter's, which looked like a bug; other block lengths gave other
+  colours, and the interpreter with the translator's fetch timing gave the
+  translator's. Interrupts taken between blocks move such races. Compare
+  with the stops made exact first (SGI_JITEXACT with SGI_FETCHHIT and
+  SGI_NOWAIT: the interpreter's run instruction for instruction), then
+  look for a bug.
 
 ## Working with the user
 

@@ -106,3 +106,8 @@ CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 # The board runtime (../esp32emu): network name
 CONFIG_EMU_HOSTNAME="sgi"
 
+
+# The translating core (components/mips/mips_jit*.c) writes code into PSRAM
+# and runs it there: without its PMP entries PSRAM is RWX, as the P4's PMA
+# has the region (esp32ami's TODO 19 found this)
+# CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION is not set

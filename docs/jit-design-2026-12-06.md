@@ -206,3 +206,64 @@ against the interpreter's runs.
 3. Blocks reaching each other directly; inline loads and stores (a
    direct-mapped table of the TLB's recent pages, the D-cache's tag), CP0's
    moves and the TLB refill handler, the FPU through C.
+
+## Stage 1, done (2026-12-06)
+
+`mips_jit.c` (the block cache, the dispatcher, invalidation), `mips_jit_rv.c`
+(the translation), `rv.h` and `test/rvsim.c` (esp32ami's encoder and RV32IM
+interpreter), mips.c's helpers (loads and stores through the interpreter's
+own `load()` and `store()`), the hooks (the CPU's stores into pages with
+code, `ip12.c`'s DMA through `dma_copy()`, its memory map). The integer
+instructions, branches and jumps with their slots, MULT/DIV and HI/LO;
+the coprocessors, SYSCALL and BREAK left to the interpreter. On in
+`sgi_host` (with `SGI_FAST`; `SGI_NOJIT` off) and on the Tab5 (`J 0|1` on
+the console, the status page's Translator row).
+
+- **`test/jit_test.c`**: random programs (forward branches and jumps,
+  slots of any kind, loads and stores through kseg0, kseg1, valid,
+  read-only and invalid TLB pages and a device that counts its reads,
+  misaligned at times, overflowing ADD/SUB, MULT/DIV, LWL/LWR, a load whose
+  next instruction reads it, instructions left to the interpreter), run by
+  the interpreter and, from the same state, translated at once; half on a
+  CPU without an I-cache whose programs overwrite their own instructions.
+  Everything compared, the clock and the D-cache included: 3000 of 3000.
+  Eight planted bugs, each caught: loads written at once, the clock's
+  carry, DIV by zero, no overflow check, a load committed over the next
+  instruction's write, an exception's count, JAL's link, stores into code
+  not dropping blocks. Two of the first runs' differences were the test's
+  own (the program on the vectors' I-cache lines).
+- **Lockstep on IRIX** (host, the LG1 disk, the demos login, to 200-260 s):
+  the debugging tools `SGI_FETCHHIT` (the interpreter's cached fetches all
+  hits, the translator's rule), `SGI_JITMAX`, `SGI_JITNOBRANCH` and
+  `SGI_JITEXACT` (a block leaves wherever the interpreter would stop: the
+  slice's end, an interrupt due; before a delay slot with the slot as the
+  PC). One-instruction blocks against the interpreter with fetch hits:
+  every picture and the final state the same. Exact mode with whole blocks
+  (`SGI_NOWAIT` on both sides): 6.25 billion instructions, every picture
+  from 20 to 180 s and the final state the same.
+- **A difference that was timing**: the normal translated run's palette
+  segment 0 (only the screen's bottom row uses it) held X's default colours
+  at 240 s, the interpreter's runs an RGB ramp; runs with other block
+  lengths gave other colours, and the interpreter itself gives the
+  translator's with fetch hits and no skip. Interrupts taken between blocks
+  move such races; the exact mode is what tells a bug from timing.
+- **On the Tab5**: IRIX boots with it to xdm's login in ~9.5 min (10-11
+  with the interpreter), 91.7% of the instructions in blocks, but no faster
+  while busy: 3-7%, ~1 M instructions a second, as the interpreter. On the
+  host it made 1.3 M translations in 260 s, the 2 MB arena emptied 177
+  times: ~270 bytes a block of 4.4 instructions, the loads' and stores'
+  calls and the exits most of it.
+- **Where the board's time goes** (core 1 while the demos desktop starts):
+  the TLB 23% (`peek_translate` for the dispatcher's PC, `tlb_search` and
+  `tlb_translate` for loads and stores: a scan of 64 entries whenever the
+  one-entry hint misses, in user mode all the time), the dispatcher 11.7%,
+  translated code 9.8%, the interpreter 9.2% (the instructions left to it,
+  cold code), loads, stores, refills and the bus ~18%, idle 8.7%,
+  translating 2.5%.
+
+Next, in that order: the TLB looked up through a small direct-mapped table
+of recent pages (the interpreter gains too); blocks jumping to each other
+(the dispatcher's share); loads and stores inline (that table and the
+D-cache's tag); smaller blocks (shared routines for the calls and exits) and
+a higher heat threshold against the arena's churn; CP0's moves and the TLB
+refill handler.
