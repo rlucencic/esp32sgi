@@ -9,14 +9,10 @@ BUILD   := build
 CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(MIPS)/include -I$(MIPS)
 LLVM    ?= /usr/lib/llvm-18/bin
 PYTHON  ?= $(HOME)/.venvs/unicorn/bin/python
-SRCS    := shim.c $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c
+SRCS    := shim.c $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c
 HDRS    := $(MIPS)/include/mips.h $(MIPS)/mips_internal.h
 
 all: $(BUILD)/libmipsshim.so
-
-$(BUILD)/libmipsshim.so: $(SRCS) $(HDRS)
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -frounding-math -shared -fPIC $(SRCS) -lm -o $@
 
 test: all
 	$(PYTHON) -I programs.py --llvm $(LLVM) --lib $(BUILD)/libmipsshim.so

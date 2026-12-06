@@ -494,8 +494,16 @@ Left in phase 6 (graphics):
 ### Phase 7 — Networking and optimization
 - [ ] Ethernet.
 - [ ] Host networking.
-- [ ] Performance profiling.
+- [x] Performance profiling. (2026-12-06, docs/jit-design-2026-12-06.md:
+  the Tab5's interpreter ~200 P4 clocks an instruction, spread over the
+  whole path; `SGI_OPSTAT`: ~94% of IRIX's boot was its idle loop)
 - [ ] Optimization.
+  - [x] The wait-loop skip (2026-12-06, `mips_wait.c`): IRIX's idle loop
+    passes the rest of a slice without the CPU. Host: the boot, login and
+    desktop to 260 s of machine time in 864 M instructions instead of
+    7765 M (19 s instead of 79 s on the PC), the same pictures.
+  - [ ] The translating core (the design doc's stages 1-3): what's left
+    is ordinary code, 43% user mode, nothing hot enough to special-case.
 
 ---
 

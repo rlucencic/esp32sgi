@@ -62,7 +62,10 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   trace hook, ~2x), SGI_GFX (LG1), SGI_CONSOLE=g|d (the NVRAM's console),
   SGI_SHOT=<prefix>, SGI_SHOT_EVERY=<ms> (LG1's picture as PPM),
   SGI_KTYPE=<ms>:<text>;... (typed on the Indigo's keyboard),
-  SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;...: host_main.c). A `;` can't be
+  SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;..., SGI_OPSTAT=<from>[:<to>] ms (each
+  opcode's share, the segments, exceptions, the hottest PCs: what the CPU
+  spends its instructions on), SGI_NOWAIT (no wait-loop skip): host_main.c).
+  A `;` can't be
   typed through SGI_TYPE (its separator). Typed input at fixed machine times
   (SGI_TYPE) makes a run repeat exactly; SGI_STDIN from a script doesn't.
   With a disk the diagnostics pass and the PROM starts the system (Esc
@@ -91,7 +94,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 | `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, `H` (the emulation held: a still picture for `L`), `C 0|1` (LG1's copies for the presenter off, as before, or on), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5), the graphics (`gfx`: 0 none, 1 LG1) |
 | `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
-| `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
+| `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_wait.c` (the wait-loop skip: a loop that only reads memory and comes back to its start unchanged passes the rest of `mips_run()`'s slice without the CPU; on when the bus has `peek`: IRIX's idle loop), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
 | `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot; `--stage gfx` the graphics subsystems on an installed disk), `sgi_expect.py` (sgi_host as a terminal), `efs.py` (files on an IRIX disk's or CD's EFS: ls, cat, find) |
 | `docs/` | The plan, the hardware reference, `irix-install.md` |
 
@@ -158,6 +161,25 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   presenter redraws, so a moving picture comes out torn whatever the
   panel showed. Hold the machine first (the console's `H`, then `L`/`lcd`,
   then `H`).
+
+- **Count what the CPU runs before making it faster** (2026-12-06): the
+  Tab5's 3-7% looked like a slow interpreter (~200 P4 clocks an
+  instruction, true), but `SGI_OPSTAT` showed ~94% of the boot's
+  instructions were IRIX's idle loop (two loads, two branches, two nops)
+  waiting for the next clock tick. A skip of such loops (`mips_wait.c`) cut
+  the boot and login to 260 s of machine time from 7765 M instructions to
+  864 M, before any translation (docs/jit-design-2026-12-06.md).
+- **A check at a fixed interval meets a loop at the same place each time**
+  (2026-12-06): every 64 instructions in an 8-instruction loop, and half
+  the places were a delay slot or a load's slot where the check couldn't
+  start: 18% of the time skipped instead of 80%, until such a check asked
+  again at the next instruction.
+- **A tool reading the CPU's code must translate as the CPU does**
+  (2026-12-06): `sgi_host`'s instruction reader knew kseg0/kseg1 only, so
+  every user-mode instruction counted as word 0 (`sll zero,zero,0`) and
+  the boot's profile showed 47% nops after the idle loop was gone. It reads
+  through `mips_peek_insn()` (the TLB, no side effects) now. A disassembly
+  at a run's end shows memory then, not the code that ran earlier.
 
 ## Working with the user
 

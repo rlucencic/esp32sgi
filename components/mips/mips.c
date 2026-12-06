@@ -363,6 +363,95 @@ static inline uint32_t merge(uint32_t w, uint32_t pa, int size, uint32_t v)
     return (w & ~mask) | ((v << sh) & mask);
 }
 
+/* ---- Looking without side effects (the wait-loop skip) ---- */
+
+/* va's physical address for a fetch (side 0) or a load (1): no exception,
+ * the TLB's hints and TS untouched; false where the access would fault, the
+ * TLB is shut down or two different entries match */
+static bool peek_translate(const mips_t *m, uint32_t va, int side, uint32_t *pa, bool *cached)
+{
+    if ((int32_t)va < 0) {
+        if (m->status & MIPS_SR_KUC) {
+            return false;
+        }
+        if (va < 0xC0000000u) {
+            *pa = va & 0x1FFFFFFFu;
+            *cached = va < 0xA0000000u;
+            return true;
+        }
+    }
+    if (m->status & MIPS_SR_TS) {
+        return false;
+    }
+    uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID;
+    int e = m->tlb_hint[side];
+    if (e < 0 || !tlb_match(m, e, vpn, asid)) {
+        e = -1;
+        for (int i = 0; i < MIPS_TLB_ENTRIES; i++) {
+            if (tlb_match(m, i, vpn, asid)) {
+                if (e >= 0 && (m->tlb[i].hi != m->tlb[e].hi || m->tlb[i].lo != m->tlb[e].lo)) {
+                    return false;
+                }
+                e = i;
+            }
+        }
+        if (e < 0) {
+            return false;
+        }
+    }
+    uint32_t lo = m->tlb[e].lo;
+    if (!(lo & MIPS_LO_V)) {
+        return false;
+    }
+    *pa = (lo & 0xFFFFF000u) | (va & 0xFFFu);
+    *cached = !(lo & MIPS_LO_N);
+    return true;
+}
+
+bool mips_peek_insn(const mips_t *m, uint32_t va, uint32_t *insn, uint32_t *pa_out)
+{
+    uint32_t pa;
+    bool cached;
+    if ((va & 3) || !m->bus.peek || !peek_translate(m, va, 0, &pa, &cached)) {
+        return false;
+    }
+    if (pa_out) {
+        *pa_out = pa;
+    }
+    const mips_cache_t *c = m->icur;
+    if (cached && c->tag) {
+        uint32_t i = (pa >> 2) & c->mask;
+        if (c->tag[i] == (pa | 1)) {
+            *insn = c->data[i];                         /* (what the CPU runs) */
+            return true;
+        }
+    }
+    return m->bus.peek(m->bus.ctx, pa, insn) == 0;
+}
+
+bool mips_peek_load(const mips_t *m, uint32_t va, int size, uint32_t *value)
+{
+    uint32_t pa, w;
+    bool cached;
+    if ((va & (uint32_t)(size - 1)) || (m->status & MIPS_SR_ISC) || !m->bus.peek ||
+        !peek_translate(m, va, 1, &pa, &cached)) {
+        return false;
+    }
+    const mips_cache_t *c = m->dcur;
+    if (cached && c->tag) {
+        /* a hit only: a miss would refill the line, which a skip leaves out */
+        uint32_t i = (pa >> 2) & c->mask;
+        if (c->tag[i] != ((pa & ~3u) | 1)) {
+            return false;
+        }
+        w = c->data[i];
+    } else if (m->bus.peek(m->bus.ctx, pa & ~3u, &w)) {
+        return false;
+    }
+    *value = extract(w, pa, size);
+    return true;
+}
+
 /* A miss: the block around pa read from memory into the cache */
 static bool refill(mips_t *m, mips_cache_t *c, uint32_t pa, bool fetch, uint32_t *word)
 {
@@ -1019,12 +1108,23 @@ void mips_step(mips_t *m)
     m->insns++;
 }
 
+
 uint64_t mips_run(mips_t *m, uint64_t until)
 {
     uint64_t before = m->insns;
     m->until = until;
-    while (m->clk < m->until) {
-        mips_step(m);
+    if (m->wait_skip && m->bus.peek) {
+        unsigned tick = 0;
+        while (m->clk < m->until) {
+            mips_step(m);
+            if (++tick >= MIPS_WAIT_EVERY) {
+                tick = mips_wait_check(m) < 0 ? MIPS_WAIT_EVERY - 1 : 0;
+            }
+        }
+    } else {
+        while (m->clk < m->until) {
+            mips_step(m);
+        }
     }
     return m->insns - before;
 }

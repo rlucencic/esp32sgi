@@ -1,6 +1,6 @@
 # A MIPS CPU (MIPS I with the R3000A's CP0 and the R3010 FPU first): platform
 # independent; tests in test/
-idf_component_register(SRCS "mips.c" "mips_fpu.c" "mips_dis.c"
+idf_component_register(SRCS "mips.c" "mips_wait.c" "mips_fpu.c" "mips_dis.c"
                        INCLUDE_DIRS "include"
                        LDFRAGMENTS linker.lf)
 

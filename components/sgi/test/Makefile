@@ -16,7 +16,7 @@ BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
 CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
 CHIPS   := $(SGI)/escc.c $(SGI)/sgikbd.c $(SGI)/lg1.c $(Z8530)/z8530.c $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
-MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
+MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
 HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 

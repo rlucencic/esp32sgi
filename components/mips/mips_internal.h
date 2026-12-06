@@ -18,6 +18,11 @@ static inline uint32_t mips_ip_lines(const mips_t *m)
     return (lines & 0x3F) << 10;
 }
 
+/* The wait-loop skip's check (mips_wait.c): if the CPU spins in a wait loop
+ * clk goes to until (1); -1: ask again after the next instruction (a delay
+ * slot, a load in flight); 0 no */
+int mips_wait_check(mips_t *m);
+
 /* The R3010 (mips_fpu.c): COP1's moves and operations with CU1 set and an
  * FPU fitted (BC1 and LWC1/SWC1 are mips.c's)
  */

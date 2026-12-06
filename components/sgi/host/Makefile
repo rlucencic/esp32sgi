@@ -9,7 +9,7 @@ SCSI    ?= ../../../../esp32emu/components/scsi
 DISKSPACE ?= ../../../../esp32emu/components/diskspace
 BUILD   := build
 CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
-SRCS    := host_main.c $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
+SRCS    := host_main.c $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
 HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(MIPS)/mips_internal.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
 
 $(BUILD)/sgi_host: $(SRCS) $(HDRS)

@@ -105,7 +105,39 @@ typedef struct {
     int (*fetch)(void *ctx, uint32_t pa, uint32_t *insn);
     int (*read)(void *ctx, uint32_t pa, int size, uint32_t *value);
     void (*write)(void *ctx, uint32_t pa, int size, uint32_t value);
+    /* Optional: the word at pa (aligned) of plain memory (RAM, ROM), read
+       without side effects or wait states; nonzero for anything else (a
+       device's register). The wait-loop skip needs it */
+    int (*peek)(void *ctx, uint32_t pa, uint32_t *word);
 } mips_bus_t;
+
+/* The wait-loop skip (mips_wait.c): a loop of up to MIPS_WAIT_MAX
+ * instructions that only reads plain memory and registers and comes back to
+ * its start with the registers it started with (a fixed point) spins the
+ * same until something outside the CPU changes memory or interrupts it, and
+ * neither happens inside a slice of mips_run() (the machine's devices run
+ * between slices): the rest of the slice passes without it. IRIX's idle loop
+ * (two loads, two branches) was ~94% of the instructions its boot ran
+ */
+#define MIPS_WAIT_MAX       32          /* a loop's instructions, the paths it doesn't take included */
+#define MIPS_WAIT_EVERY     64          /* instructions between checks */
+enum {
+    MIPS_WAIT_NO_MOVED,                 /* the PC moved on since the last check */
+    MIPS_WAIT_NO_STATE,                 /* a delay slot, a load in flight, an interrupt due, the caches isolated */
+    MIPS_WAIT_NO_FIND,                  /* no branch back to the PC */
+    MIPS_WAIT_NO_PASS,                  /* a pass leaves the loop, stores, faults, misses the D-cache... */
+    MIPS_WAIT_NO_COUNTS,                /* no fixed point: the loop counts */
+    MIPS_WAIT_NO_N
+};
+typedef struct {
+    uint32_t start, end;                /* the loop found last: [start, end) (VAs; end 0: none) */
+    uint32_t pa;                        /* start's physical address then */
+    bool dead;                          /* it isn't a wait loop (its code does more) */
+    uint32_t near;                      /* the PC the last check saw (checks only while the CPU stays near) */
+    uint32_t words[MIPS_WAIT_MAX];      /* its instructions */
+    uint64_t skips, clocks;             /* slices' ends reached so, the clocks they passed */
+    uint64_t no[MIPS_WAIT_NO_N];        /* checks that didn't skip, by why (MIPS_WAIT_NO_*) */
+} mips_wait_t;
 
 /* A cache: per word its physical address | 1 while valid (0 invalid) and
  * its data
@@ -165,6 +197,10 @@ typedef struct mips {
     bool exc_taken;                     /* (the instruction under way took one) */
     /* A hook before each instruction (NULL: none): traces, breakpoints */
     void (*hook)(struct mips *m);
+    /* The wait-loop skip: on while set and the bus has peek (the machine's
+       choice; off after mips_init()) */
+    bool wait_skip;
+    mips_wait_t wait;
 } mips_t;
 
 /* The bytes the caches need (the machine provides them, aligned to 4) */
@@ -190,8 +226,10 @@ void mips_reset(mips_t *m);
  * instructions run
  */
 uint64_t mips_run(mips_t *m, uint64_t until);
-/* From a bus callback: mips_run() returns after the instruction under way */
-static inline void mips_end_run(mips_t *m) { m->until = 0; }
+/* From a bus callback: mips_run() returns after the instruction under way.
+ * (until is the clock now, not 0: what's left of a slice stays a small
+ * difference) */
+static inline void mips_end_run(mips_t *m) { m->until = m->clk; }
 /* One instruction (or the exception it, or an interrupt, makes) */
 void mips_step(mips_t *m);
 
@@ -208,6 +246,14 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v);
 /* Random's value now (63 down to 8, one a clock) */
 uint32_t mips_random(const mips_t *m);
 
+/* Without side effects (no exception, no bus access but bus.peek, the TLB's
+ * hints and the caches untouched): the instruction word at va (from the
+ * I-cache on a hit, else memory) and its physical address; a load of size
+ * bytes at va (a D-cache hit, or uncached plain memory). False where the
+ * access would fault, miss the D-cache or reach a device
+ */
+bool mips_peek_insn(const mips_t *m, uint32_t va, uint32_t *insn, uint32_t *pa);
+bool mips_peek_load(const mips_t *m, uint32_t va, int size, uint32_t *value);
 /* An instruction as text (LLVM's assembler syntax; branch targets as
  * addresses from pc), into buf; returns buf
  */

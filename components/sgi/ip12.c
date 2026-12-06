@@ -1220,6 +1220,23 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
     io_write(m, pa, size, v);
 }
 
+/* Plain memory without side effects (the wait-loop skip): RAM and the PROM */
+static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
+{
+    ip12_t *m = ctx;
+    if (pa < 0x10000000u) {
+        const uint8_t *p = m->unit[pa >> 22];
+        if (p) {
+            *word = be_get(p + (pa & 0x3FFFFCu), 4);
+            return 0;
+        }
+    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+        *word = be_get(m->cfg.prom + ((pa - 0x1FC00000u) & ~3u), 4);
+        return 0;
+    }
+    return 1;
+}
+
 /* ---- The machine ---- */
 
 static const mips_model_t s_cpu = {
@@ -1309,12 +1326,15 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
     m->cfg = *cfg;
     m->info = sgi_model_info(SGI_INDIGO_R3000);
     m->clk_us = m->info->cpu_hz / 1000000;
-    const mips_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
+    const mips_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek };
     if (cfg->dcache_mem) {
         mips_init_split(&m->cpu, &s_cpu, &bus, cfg->cache_mem, cfg->dcache_mem);
     } else {
         mips_init(&m->cpu, &s_cpu, &bus, cfg->cache_mem);
     }
+    /* IRIX's idle loop passes without the CPU (mips.h: the devices run
+       between slices, so nothing it reads changes inside one) */
+    m->cpu.wait_skip = true;
     /* the 8254: counter 2 from a 1 MHz clock, its OUT clocking counters 0 and 1 */
     const pit8254_clock_t clocks[3] = {
         { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = m->clk_us },

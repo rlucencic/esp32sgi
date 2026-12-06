@@ -80,6 +80,18 @@ static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
     return bus_read(ctx, pa, 4, insn);
 }
 
+/* Plain memory without side effects (the wait-loop skip's bus.peek) */
+static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
+{
+    shim_t *t = ctx;
+    uint8_t *p = where(t, pa & ~3u, 4);
+    if (!p) {
+        return 1;
+    }
+    *word = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    return 0;
+}
+
 shim_t *shim_new(int icache_kb, int dcache_kb, int iblock, int dblock, int fpu)
 {
     shim_t *t = calloc(1, sizeof(*t));
@@ -152,6 +164,15 @@ int shim_step(shim_t *t)
     mips_step(&t->cpu);
     return t->cpu.exceptions != before ? t->cpu.last_exc : -1;
 }
+
+/* The wait-loop skip on (the bus's peek given) or off; the skips so far */
+void shim_set_wait_skip(shim_t *t, int on)
+{
+    t->cpu.bus.peek = on ? bus_peek : NULL;
+    t->cpu.wait_skip = on != 0;
+}
+
+uint64_t shim_wait_skips(shim_t *t) { return t->cpu.wait.skips; }
 
 uint64_t shim_run(shim_t *t, uint64_t clocks)
 {

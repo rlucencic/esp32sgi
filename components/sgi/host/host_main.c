@@ -36,6 +36,11 @@
  *                      can answer the prompts); the run ends at EOF + 1 s
  *                      of machine time, or at [milliseconds] if given
  * SIGUSR1 prints the machine's state to stderr (the run goes on).
+ *   SGI_OPSTAT=<from>[:<to>]  ms of machine time: each opcode's share, the PC's
+ *                      segments, loads and stores, exceptions, runs between
+ *                      branches (what a translating core meets)
+ *   SGI_NOWAIT=1       no wait-loop skip (mips.h: IRIX's idle loop run
+ *                      instruction by instruction, as before 2026-12-06)
  *   SGI_FAST=1         no per-instruction hook: no trace, ring or SGI_STOP
  *                      (about twice as fast)
  *   SGI_TLBLOG=<ms>    from then on each TLBWI, TLBWR and TLBP logged (the
@@ -362,6 +367,9 @@ static void logger(void *ctx, const char *text)
 static uint32_t insn_at(uint32_t pc)
 {
     uint32_t w = 0;
+    if (mips_peek_insn(&s_m.cpu, pc, &w, NULL)) {
+        return w;                                       /* (user mode's through the TLB too) */
+    }
     for (int i = 0; i < 4; i++) {
         int b = ip12_peek(&s_m, pc + (uint32_t)i);
         w = w << 8 | (uint32_t)(b < 0 ? 0 : b);
@@ -378,8 +386,230 @@ static void show(uint64_t n, uint32_t pc, uint32_t insn)
 
 static uint64_t s_tlblog_from = UINT64_MAX;
 
+/* SGI_OPSTAT=<from ms>[:<to ms>]: what the instructions are (the
+ * translating core's priorities): each opcode's count, the PC's segment and
+ * the data addresses', time with the caches isolated or swapped, exceptions
+ * by code, loads whose next instruction reads their register, loads in a
+ * branch's delay slot, the runs of instructions between branches
+ */
+static uint64_t s_op_from = UINT64_MAX, s_op_to = UINT64_MAX;
+static struct {
+    uint64_t n, op[64], special[64], regimm[32], cop[4][32], seg[4], dseg[4], isc, swc, exc[16], user;
+    uint64_t load_use, load_slot, run[33], loads, stores;
+    uint64_t exc_seen;
+    uint32_t prev, prev_pc;
+    int run_len;
+    bool prev_branch;
+} s_op;
+
+static bool is_branch(uint32_t w)
+{
+    uint32_t op = w >> 26, fn = w & 63;
+    return (op == 0 && (fn == 8 || fn == 9)) || (op >= 1 && op <= 7) ||
+           ((op >= 0x10 && op <= 0x13) && ((w >> 21) & 31) == 8);
+}
+
+static bool is_load(uint32_t w)
+{
+    uint32_t op = w >> 26;
+    return (op >= 0x20 && op <= 0x26);
+}
+
+/* the registers an instruction reads (a mask) */
+static uint32_t reads(uint32_t w)
+{
+    uint32_t op = w >> 26, rs = 1u << ((w >> 21) & 31), rt = 1u << ((w >> 16) & 31), fn = w & 63;
+    switch (op) {
+    case 0x00:
+        if (fn <= 3) {
+            return rt;
+        }
+        if (fn == 8 || fn == 9 || fn == 0x11 || fn == 0x13) {
+            return rs;
+        }
+        return rs | rt;
+    case 0x01: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D:
+    case 0x0E: case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x30: case 0x31: case 0x32:
+    case 0x33: case 0x38: case 0x39: case 0x3A: case 0x3B:
+        return rs;
+    case 0x04: case 0x05: case 0x22: case 0x26: case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2E:
+        return rs | rt;
+    case 0x10: case 0x11: case 0x12: case 0x13:
+        return (((w >> 21) & 31) == 4 || ((w >> 21) & 31) == 6) ? rt : 0;   /* MTCz, CTCz */
+    default:
+        return 0;
+    }
+}
+
+/* each PC's count (open addressing: the hottest PCs at the end) */
+#define PCTAB (1u << 20)
+static struct { uint32_t pc; uint32_t user; uint64_t n; } *s_pctab;
+
+static void opstat(mips_t *cpu)
+{
+    uint32_t w = insn_at(cpu->pc), op = w >> 26;
+    if (!s_pctab) {
+        s_pctab = calloc(PCTAB, sizeof(*s_pctab));
+    }
+    for (uint32_t h = (cpu->pc >> 2) * 2654435761u >> 12, k = 0; k < 64; k++, h++) {
+        h &= PCTAB - 1;
+        if (s_pctab[h].n == 0 || s_pctab[h].pc == cpu->pc) {
+            s_pctab[h].pc = cpu->pc;
+            s_pctab[h].user = (cpu->status & MIPS_SR_KUC) ? (cpu->entryhi >> 6 & 63) | 0x100 : 0;
+            s_pctab[h].n++;
+            break;
+        }
+    }
+    s_op.n++;
+    s_op.op[op]++;
+    if (op == 0) {
+        s_op.special[w & 63]++;
+    } else if (op == 1) {
+        s_op.regimm[(w >> 16) & 31]++;
+    } else if (op >= 0x10 && op <= 0x13) {
+        s_op.cop[op & 3][(w >> 21) & 31]++;
+    }
+    s_op.seg[cpu->pc < 0x80000000u ? 0 : cpu->pc < 0xA0000000u ? 1 : cpu->pc < 0xC0000000u ? 2 : 3]++;
+    if (cpu->status & MIPS_SR_ISC) {
+        s_op.isc++;
+    }
+    if (cpu->status & MIPS_SR_SWC) {
+        s_op.swc++;
+    }
+    if (cpu->status & MIPS_SR_KUC) {
+        s_op.user++;
+    }
+    if (op >= 0x20 && op <= 0x2E) {
+        uint32_t va = cpu->r[(w >> 21) & 31] + (uint32_t)(int32_t)(int16_t)w;
+        s_op.dseg[va < 0x80000000u ? 0 : va < 0xA0000000u ? 1 : va < 0xC0000000u ? 2 : 3]++;
+        if (op <= 0x26) {
+            s_op.loads++;
+        } else {
+            s_op.stores++;
+        }
+    }
+    if (cpu->exceptions != s_op.exc_seen) {
+        s_op.exc_seen = cpu->exceptions;
+        s_op.exc[cpu->last_exc & 15]++;
+    }
+    if (s_op.prev && is_load(s_op.prev) && cpu->pc == s_op.prev_pc + 4) {
+        uint32_t rt = (s_op.prev >> 16) & 31;
+        if (rt && (reads(w) & (1u << rt))) {
+            s_op.load_use++;
+        }
+    }
+    if (is_load(w) && s_op.prev_branch) {
+        s_op.load_slot++;
+    }
+    s_op.run_len++;
+    if (s_op.prev_branch || cpu->pc != s_op.prev_pc + 4) {
+        s_op.run[s_op.run_len > 32 ? 32 : s_op.run_len]++;
+        s_op.run_len = 0;
+    }
+    s_op.prev_branch = is_branch(w);
+    s_op.prev = w;
+    s_op.prev_pc = cpu->pc;
+}
+
+static void opstat_report(void)
+{
+    if (!s_op.n) {
+        return;
+    }
+    double n = (double)s_op.n;
+    printf("opstat: %llu instructions; PC kuseg %.1f%% kseg0 %.1f%% kseg1 %.1f%% kseg2 %.1f%%, user mode %.1f%%; "
+           "IsC %.2f%% SwC %.2f%%\n", (unsigned long long)s_op.n, 100 * s_op.seg[0] / n, 100 * s_op.seg[1] / n,
+           100 * s_op.seg[2] / n, 100 * s_op.seg[3] / n, 100 * s_op.user / n, 100 * s_op.isc / n, 100 * s_op.swc / n);
+    printf("opstat: loads %.1f%% stores %.1f%%; data kuseg %.1f%% kseg0 %.1f%% kseg1 %.1f%% kseg2 %.1f%%; "
+           "load then a read of its register %llu, loads in a delay slot %.2f%%\n", 100 * s_op.loads / n,
+           100 * s_op.stores / n, 100 * s_op.dseg[0] / n, 100 * s_op.dseg[1] / n, 100 * s_op.dseg[2] / n,
+           100 * s_op.dseg[3] / n, (unsigned long long)s_op.load_use, 100 * s_op.load_slot / n);
+    printf("opstat: exceptions");
+    for (int i = 0; i < 16; i++) {
+        if (s_op.exc[i]) {
+            printf(" %d:%llu", i, (unsigned long long)s_op.exc[i]);
+        }
+    }
+    uint64_t runs = 0, sum = 0;
+    for (int i = 1; i <= 32; i++) {
+        runs += s_op.run[i];
+        sum += s_op.run[i] * (uint64_t)i;
+    }
+    printf("; runs between branches %.2f instructions on average\n", runs ? (double)sum / runs : 0.0);
+    printf("opstat: runs");
+    for (int i = 1; i <= 32; i++) {
+        printf(" %d:%.1f", i, runs ? 100.0 * s_op.run[i] / runs : 0.0);
+    }
+    printf("\n");
+    static const char *const ops[64] = {
+        "SPECIAL", "REGIMM", "J", "JAL", "BEQ", "BNE", "BLEZ", "BGTZ", "ADDI", "ADDIU", "SLTI", "SLTIU", "ANDI", "ORI",
+        "XORI", "LUI", "COP0", "COP1", "COP2", "COP3", [0x20] = "LB", "LH", "LWL", "LW", "LBU", "LHU", "LWR",
+        [0x28] = "SB", "SH", "SWL", "SW", [0x2E] = "SWR", [0x30] = "LWC0", "LWC1", "LWC2", "LWC3", [0x38] = "SWC0",
+        "SWC1", "SWC2", "SWC3",
+    };
+    static const char *const fns[64] = {
+        "SLL", NULL, "SRL", "SRA", "SLLV", NULL, "SRLV", "SRAV", "JR", "JALR", [12] = "SYSCALL", "BREAK",
+        [16] = "MFHI", "MTHI", "MFLO", "MTLO", [24] = "MULT", "MULTU", "DIV", "DIVU", [32] = "ADD", "ADDU", "SUB",
+        "SUBU", "AND", "OR", "XOR", "NOR", [42] = "SLT", "SLTU",
+    };
+    struct { const char *name; int sub; uint64_t n; } rows[256];
+    int nr = 0;
+    for (int i = 0; i < 64; i++) {
+        if (i != 0 && i != 1 && !(i >= 0x10 && i <= 0x13) && s_op.op[i]) {
+            rows[nr++] = (typeof(rows[0])){ ops[i] ? ops[i] : "?", i, s_op.op[i] };
+        }
+        if (s_op.special[i]) {
+            rows[nr++] = (typeof(rows[0])){ fns[i] ? fns[i] : "SPECIAL?", i, s_op.special[i] };
+        }
+    }
+    for (int i = 0; i < 32; i++) {
+        if (s_op.regimm[i]) {
+            rows[nr++] = (typeof(rows[0])){ "REGIMM", i, s_op.regimm[i] };
+        }
+        for (int c = 0; c < 4; c++) {
+            if (s_op.cop[c][i]) {
+                static const char *const cn[4] = { "COP0", "COP1", "COP2", "COP3" };
+                rows[nr++] = (typeof(rows[0])){ cn[c], i, s_op.cop[c][i] };
+            }
+        }
+    }
+    for (int i = 0; i < nr; i++) {
+        for (int j = i + 1; j < nr; j++) {
+            if (rows[j].n > rows[i].n) {
+                typeof(rows[0]) t = rows[i];
+                rows[i] = rows[j];
+                rows[j] = t;
+            }
+        }
+    }
+    for (int i = 0; i < nr; i++) {
+        printf("opstat %-8s %2d %6.2f%%\n", rows[i].name, rows[i].sub, 100.0 * rows[i].n / n);
+    }
+    /* the hottest 40 PCs (user mode's with their ASID) */
+    for (int t = 0; t < 40 && s_pctab; t++) {
+        uint32_t best = 0;
+        for (uint32_t h = 0; h < PCTAB; h++) {
+            if (s_pctab[h].n > s_pctab[best].n) {
+                best = h;
+            }
+        }
+        if (!s_pctab[best].n) {
+            break;
+        }
+        char text[96];
+        uint32_t pc = s_pctab[best].pc;
+        mips_disasm(insn_at(pc), pc, text, sizeof(text));
+        printf("opstat pc %08X %s %6.2f%%  %s\n", (unsigned)pc, s_pctab[best].user ? "user" : "kern",
+               100.0 * s_pctab[best].n / n, text);
+        s_pctab[best].n = 0;
+    }
+}
+
 static void hook(mips_t *cpu)
 {
+    if (cpu->clk >= s_op_from && cpu->clk < s_op_to) {
+        opstat(cpu);
+    }
     if (cpu->clk >= s_tlblog_from) {
         static uint64_t seen;
         if (cpu->exceptions != seen) {
@@ -456,6 +686,12 @@ static void state(double secs)
     printf("%llu instructions, %llu exceptions, %.3f ms machine time, %.2f s on the host (%.1f M instructions/s)\n",
            (unsigned long long)c->insns, (unsigned long long)c->exceptions,
            (double)c->clk / s_m.clk_us / 1000.0, secs, secs > 0 ? (double)c->insns / secs / 1e6 : 0.0);
+    printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time)\n", (unsigned long long)c->wait.skips,
+           (double)c->wait.clocks / s_m.clk_us / 1000.0, c->clk ? 100.0 * (double)c->wait.clocks / (double)c->clk : 0.0);
+    printf("wait loops: checks without a skip: moved %llu, state %llu, no loop %llu, pass %llu, counts %llu; the loop "
+           "%08X-%08X\n", (unsigned long long)c->wait.no[0], (unsigned long long)c->wait.no[1],
+           (unsigned long long)c->wait.no[2], (unsigned long long)c->wait.no[3], (unsigned long long)c->wait.no[4],
+           (unsigned)c->wait.start, (unsigned)c->wait.end);
 }
 
 static void ring(void)
@@ -499,6 +735,13 @@ int main(int argc, char **argv)
     s_exc = getenv("SGI_EXC") != NULL;
     if ((e = getenv("SGI_TLBLOG"))) {
         s_tlblog_from = (uint64_t)(atof(e) * 1000.0 * 33);      /* (33 clocks a microsecond) */
+    }
+    if ((e = getenv("SGI_OPSTAT"))) {
+        char *colon;
+        s_op_from = (uint64_t)(strtod(e, &colon) * 1000.0 * 33);
+        if (*colon == ':') {
+            s_op_to = (uint64_t)(atof(colon + 1) * 1000.0 * 33);
+        }
     }
     if ((e = getenv("SGI_EXCSTOP"))) {
         char *colon;
@@ -562,6 +805,9 @@ int main(int argc, char **argv)
     cfg.cache_mem = s_cache;
     ip12_init(&s_m, &cfg);
     s_m.cpu.hook = getenv("SGI_FAST") ? NULL : hook;
+    if (getenv("SGI_NOWAIT")) {
+        s_m.cpu.wait_skip = false;
+    }
     bool from_stdin = getenv("SGI_STDIN") != NULL;
     static uint8_t inq[65536];
     size_t inq_head = 0, inq_tail = 0;
@@ -663,6 +909,7 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     printf("\n");
     ring();
+    opstat_report();
     if ((e = getenv("SGI_DIS"))) {
         char *colon;
         uint32_t va = (uint32_t)strtoul(e, &colon, 16) & ~3u;

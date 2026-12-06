@@ -1,0 +1,275 @@
+/*
+ * The wait-loop skip (mips.h's mips_wait_t). Every MIPS_WAIT_EVERY
+ * instructions mips_run() asks; while the CPU stays near the same PC, the
+ * loop around it is found (a branch back to at or before the PC within
+ * MIPS_WAIT_MAX instructions) and kept with its words. A pass is worked out
+ * from the registers and memory as they are, without side effects
+ * (mips_peek_load(): D-cache hits, or plain memory uncached): ALU
+ * instructions, loads, branches and J inside the loop, nothing else. If the
+ * loop comes back to its start with the registers it started with (or one
+ * pass later: then the CPU is set to that pass's state at the start), it
+ * would spin the same until something outside the CPU changes: an
+ * interrupt or memory written by a device, which happen between slices. So
+ * the clock goes to the slice's end.
+ *
+ * A pass writes a load's register at once, so an instruction reading it in
+ * the load's delay slot (what the pipeline would give the old value) isn't
+ * a pass's (compilers don't emit that). Not checked: a loop that is in a
+ * branch's delay slot or has a load in flight, interrupts deliverable, the
+ * caches isolated or swapped.
+ */
+#include <string.h>
+#include "mips_internal.h"
+
+#define OP(i)       ((i) >> 26)
+#define RS(i)       (((i) >> 21) & 31)
+#define RT(i)       (((i) >> 16) & 31)
+#define RD(i)       (((i) >> 11) & 31)
+#define SA(i)       (((i) >> 6) & 31)
+#define FN(i)       ((i) & 63)
+#define SIMM(i)     ((uint32_t)(int32_t)(int16_t)(i))
+#define UIMM(i)     ((i) & 0xFFFFu)
+
+typedef struct {
+    uint32_t r[32], hi, lo;
+} wregs_t;
+
+enum { PASS_OK, PASS_NO };
+
+/* A branch or J at pc and its target */
+static bool branch_target(uint32_t w, uint32_t pc, uint32_t *target)
+{
+    switch (OP(w)) {
+    case 0x01: case 0x04: case 0x05: case 0x06: case 0x07:
+        *target = pc + 4 + (SIMM(w) << 2);
+        return true;
+    case 0x02:
+        *target = ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2);
+        return true;
+    default:
+        return 0;
+    }
+}
+
+/* From `from` round to the loop's start, at most 2 x MIPS_WAIT_MAX
+ * instructions; the instructions in *n */
+static int pass(const mips_t *m, const mips_wait_t *W, wregs_t *s, uint32_t from, unsigned *n)
+{
+    uint32_t pc = from, npc = from + 4, loaded = 0;
+    bool slot = false;
+    for (unsigned k = 0; k < 2 * MIPS_WAIT_MAX; k++) {
+        if (pc < W->start || pc >= W->end) {
+            return PASS_NO;                             /* (it leaves the loop) */
+        }
+        uint32_t w = W->words[(pc - W->start) >> 2];
+        uint32_t rs = RS(w), rt = RT(w), a = s->r[rs], b = s->r[rt];
+        uint32_t next = npc + 4, reads = 0, ld = 0, v = 0;
+        int wr = 0;
+        bool branch = false;
+        switch (OP(w)) {
+        case 0x00:
+            reads = 1u << rs | 1u << rt;
+            wr = (int)RD(w);
+            switch (FN(w)) {
+            case 0x00: v = b << SA(w); reads = 1u << rt; break;                         /* SLL (NOP) */
+            case 0x02: v = b >> SA(w); reads = 1u << rt; break;                         /* SRL */
+            case 0x03: v = (uint32_t)((int32_t)b >> SA(w)); reads = 1u << rt; break;    /* SRA */
+            case 0x04: v = b << (a & 31); break;                                        /* SLLV */
+            case 0x06: v = b >> (a & 31); break;                                        /* SRLV */
+            case 0x07: v = (uint32_t)((int32_t)b >> (a & 31)); break;                   /* SRAV */
+            case 0x10: v = s->hi; reads = 0; break;                                     /* MFHI */
+            case 0x12: v = s->lo; reads = 0; break;                                     /* MFLO */
+            case 0x21: v = a + b; break;                                                /* ADDU */
+            case 0x23: v = a - b; break;                                                /* SUBU */
+            case 0x24: v = a & b; break;                                                /* AND */
+            case 0x25: v = a | b; break;                                                /* OR */
+            case 0x26: v = a ^ b; break;                                                /* XOR */
+            case 0x27: v = ~(a | b); break;                                             /* NOR */
+            case 0x2A: v = (int32_t)a < (int32_t)b; break;                              /* SLT */
+            case 0x2B: v = a < b; break;                                                /* SLTU */
+            default: return PASS_NO;
+            }
+            break;
+        case 0x01: {                                    /* REGIMM (as mips.c has it) */
+            bool taken = (rt & 1) ? (int32_t)a >= 0 : (int32_t)a < 0;
+            reads = 1u << rs;
+            branch = true;
+            if (taken) {
+                next = pc + 4 + (SIMM(w) << 2);
+            }
+            if ((rt & 0x1E) == 0x10) {
+                wr = 31;
+                v = pc + 8;
+            }
+            break;
+        }
+        case 0x02:                                      /* J */
+            branch = true;
+            next = ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2);
+            break;
+        case 0x04: case 0x05: case 0x06: case 0x07: {   /* BEQ, BNE, BLEZ, BGTZ */
+            bool taken = OP(w) == 0x04 ? a == b : OP(w) == 0x05 ? a != b : OP(w) == 0x06 ? (int32_t)a <= 0
+                                                                                        : (int32_t)a > 0;
+            reads = OP(w) <= 0x05 ? (1u << rs | 1u << rt) : 1u << rs;
+            branch = true;
+            if (taken) {
+                next = pc + 4 + (SIMM(w) << 2);
+            }
+            break;
+        }
+        case 0x09: wr = (int)rt; v = a + SIMM(w); reads = 1u << rs; break;                      /* ADDIU */
+        case 0x0A: wr = (int)rt; v = (int32_t)a < (int32_t)SIMM(w); reads = 1u << rs; break;    /* SLTI */
+        case 0x0B: wr = (int)rt; v = a < SIMM(w); reads = 1u << rs; break;                      /* SLTIU */
+        case 0x0C: wr = (int)rt; v = a & UIMM(w); reads = 1u << rs; break;                      /* ANDI */
+        case 0x0D: wr = (int)rt; v = a | UIMM(w); reads = 1u << rs; break;                      /* ORI */
+        case 0x0E: wr = (int)rt; v = a ^ UIMM(w); reads = 1u << rs; break;                      /* XORI */
+        case 0x0F: wr = (int)rt; v = UIMM(w) << 16; break;                                      /* LUI */
+        case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: {    /* LB, LH, LW, LBU, LHU */
+            int size = OP(w) == 0x23 ? 4 : (OP(w) & 1) ? 2 : 1;
+            if (!mips_peek_load(m, a + SIMM(w), size, &v)) {
+                return PASS_NO;
+            }
+            if (OP(w) == 0x20) {
+                v = (uint32_t)(int32_t)(int8_t)v;
+            } else if (OP(w) == 0x21) {
+                v = (uint32_t)(int32_t)(int16_t)v;
+            }
+            reads = 1u << rs;
+            wr = (int)rt;
+            ld = rt;
+            break;
+        }
+        default:
+            return PASS_NO;
+        }
+        if ((loaded && (reads & (1u << loaded))) || (slot && branch)) {
+            return PASS_NO;
+        }
+        if (wr) {
+            s->r[wr] = v;
+        }
+        loaded = ld;
+        pc = npc;
+        npc = next;
+        slot = branch;
+        if (pc == W->start && !slot) {
+            *n = k + 1;
+            return loaded ? PASS_NO : PASS_OK;          /* (a load's value in flight round the jump: no) */
+        }
+    }
+    return PASS_NO;
+}
+
+/* The loop around pc: a branch back to at or before pc within
+ * MIPS_WAIT_MAX instructions from it */
+static bool find(const mips_t *m, mips_wait_t *W, uint32_t pc)
+{
+    W->end = 0;
+    for (unsigned k = 0; k < MIPS_WAIT_MAX; k++) {
+        uint32_t at = pc + 4 * k, w, target;
+        if (!mips_peek_insn(m, at, &w, NULL)) {
+            return 0;
+        }
+        if (branch_target(w, at, &target) && target <= pc && at + 8 - target <= 4u * MIPS_WAIT_MAX) {
+            uint32_t pa = 0;
+            for (uint32_t x = target; x < at + 8; x += 4) {
+                if (!mips_peek_insn(m, x, &W->words[(x - target) >> 2], x == target ? &pa : NULL)) {
+                    return 0;
+                }
+            }
+            W->start = target;
+            W->end = at + 8;
+            W->pa = pa;
+            W->dead = false;
+            return true;
+        }
+    }
+    return 0;
+}
+
+/* The kept loop's code is still there (the same physical page, the same
+ * words) */
+static bool same_code(const mips_t *m, const mips_wait_t *W)
+{
+    for (uint32_t x = W->start; x < W->end; x += 4) {
+        uint32_t w, pa;
+        if (!mips_peek_insn(m, x, &w, x == W->start ? &pa : NULL) || w != W->words[(x - W->start) >> 2] ||
+            (x == W->start && pa != W->pa)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int mips_wait_check(mips_t *m)
+{
+    mips_wait_t *W = &m->wait;
+    uint32_t pc = m->pc, near = W->near;
+    W->near = pc;
+    if (pc - near + 4u * MIPS_WAIT_MAX > 8u * MIPS_WAIT_MAX) {
+        W->no[MIPS_WAIT_NO_MOVED]++;
+        return 0;
+    }
+    if (m->delay || m->ld_reg) {
+        /* (between instructions that are: the next instruction asks again,
+           else a check every MIPS_WAIT_EVERY would meet the same place in an
+           8-instruction loop every time) */
+        W->no[MIPS_WAIT_NO_STATE]++;
+        W->near = near;
+        return -1;
+    }
+    if ((m->status & (MIPS_SR_ISC | MIPS_SR_SWC)) ||
+        ((m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM))) {
+        W->no[MIPS_WAIT_NO_STATE]++;
+        return 0;
+    }
+    if (!W->end || pc < W->start || pc >= W->end || (!W->dead && !same_code(m, W))) {
+        if (!find(m, W, pc)) {
+            W->no[MIPS_WAIT_NO_FIND]++;
+            return 0;
+        }
+    }
+    if (W->dead) {
+        W->no[MIPS_WAIT_NO_COUNTS]++;
+        return 0;
+    }
+    wregs_t s1, s2, s3;
+    memcpy(s1.r, m->r, sizeof(s1.r));
+    s1.hi = m->hi;
+    s1.lo = m->lo;
+    unsigned n1 = 0, n2 = 0, n3 = 0;
+    s2 = s1;
+    if ((pc != W->start && pass(m, W, &s1, pc, &n1) != PASS_OK) ||
+        ((s2 = s1), pass(m, W, &s2, W->start, &n2) != PASS_OK)) {
+        W->no[MIPS_WAIT_NO_PASS]++;
+        return 0;
+    }
+    if (memcmp(&s1, &s2, sizeof(s1))) {
+        s3 = s2;
+        if (pass(m, W, &s3, W->start, &n3) != PASS_OK) {
+            W->no[MIPS_WAIT_NO_PASS]++;
+            return 0;
+        }
+        if (memcmp(&s2, &s3, sizeof(s2))) {
+            W->dead = true;                             /* (it counts: a delay loop, not a wait) */
+            W->no[MIPS_WAIT_NO_COUNTS]++;
+            return 0;
+        }
+        s1 = s2;                                        /* (the fixed point a pass later) */
+        n1 += n2;
+    }
+    memcpy(m->r, s1.r, sizeof(m->r));
+    m->r[0] = 0;
+    m->hi = s1.hi;
+    m->lo = s1.lo;
+    m->pc = W->start;
+    m->npc = W->start + 4;
+    m->insns += n1;
+    m->clk += n1;
+    if (m->clk < m->until) {
+        W->clocks += m->until - m->clk;
+        m->clk = m->until;
+    }
+    W->skips++;
+    return 1;
+}

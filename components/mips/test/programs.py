@@ -88,6 +88,8 @@ for name, res, args in (
         ("shim_cache_data", U32, [V, I, U32]),
         ("shim_step", I, [V]),
         ("shim_run", U64, [V, U64]),
+        ("shim_set_wait_skip", None, [V, I]),
+        ("shim_wait_skips", U64, [V]),
         ("shim_disasm", ctypes.c_char_p, [U32, U32])):
     f = getattr(lib, name)
     f.restype = res
@@ -1248,6 +1250,96 @@ m = M(fpu=True, status=CU1).start("mul.d $f0, $f2, $f4\n swc1 $f0, 0($a0)\n", a0
 c0 = m.clk
 m.step(2)
 check("mul.d then swc1: 1 + 4 + 1 clocks", m.clk - c0, 6)
+
+# ---- The wait-loop skip (mips_wait.c) ----
+# IRIX 5.3's idle loop (its kernel at 80015A94): two flags polled, a load's
+# delay filled with a nop. With the skip a slice passes without the CPU:
+# the clock at the slice's end, the CPU at the loop's start with the
+# registers a pass leaves; without it the same loop spins
+IDLE = """loop: lw $t0, 0($s1)
+ nop
+ beq $t0, $zero, second
+ nop
+ break
+ nop
+second: lw $t3, 0($s0)
+ nop
+ bne $t3, $zero, loop
+ nop
+ break
+"""
+def idle_machine(skip, entry=CODE, **regs):
+    m = M()
+    m.set_word(DATA, 0)                         # (the first flag: nothing to do)
+    m.set_word(DATA + 4, 1)                     # (the second: go on waiting)
+    m.load(assemble(IDLE), CODE)
+    lib.shim_set_pc(m.t, KSEG1 | entry)
+    m.r("s1", KSEG1 | DATA)
+    m.r("s0", KSEG1 | DATA + 4)
+    for k, v in regs.items():
+        m.r(k, v)
+    lib.shim_set_wait_skip(m.t, 1 if skip else 0)
+    return m
+for entry, t0, what in ((CODE, 0, "from its start"), (CODE + 24, 0x1234, "entered at its second load, t0 stale")):
+    m = idle_machine(True, entry, t0=t0, t3=0x5678)
+    c0 = m.clk
+    lib.shim_run(m.t, 100000)
+    check("idle loop %s: skipped" % what, lib.shim_wait_skips(m.t), 1)
+    check("idle loop %s: the clock at the slice's end" % what, m.clk - c0, 100000)
+    check("idle loop %s: few instructions run" % what, lib.shim_insns(m.t) < 200, True)
+    check("idle loop %s: at its start" % what, m.pc, KSEG1 | CODE)
+    check("idle loop %s: t0, t3 as a pass leaves them" % what, (m.r("t0"), m.r("t3")), (0, 1))
+    n = idle_machine(False, entry, t0=t0, t3=0x5678)
+    lib.shim_run(n.t, 100000)
+    check("idle loop %s without the skip: the same registers" % what, (n.r("t0"), n.r("t3")), (0, 1))
+    check("idle loop %s without the skip: no skip" % what, lib.shim_wait_skips(n.t), 0)
+# a check inside a pass: the CPU set to the state a pass leaves at the loop's
+# start (t2 is 0 there and 1 or 2 everywhere else), from six phases
+PHASES = "loop: ori $t2, $zero, 1\n ori $t2, $zero, 2\n lw $t0, 0($s1)\n nop\n beq $t0, $zero, loop\n ori $t2, $zero, 0\n break\n"
+got = []
+for phase in range(6):
+    m = M()
+    m.set_word(DATA, 0)
+    m.start(PHASES, s1=KSEG1 | DATA, t2=0)
+    lib.shim_set_wait_skip(m.t, 1)
+    m.step(phase)
+    lib.shim_run(m.t, 100000)
+    got.append((lib.shim_wait_skips(m.t), m.pc, m.r("t2")))
+check("a check inside a pass: skipped at the loop's start, t2 as there", got, [(1, KSEG1 | CODE, 0)] * 6)
+# the loop's way out: the first flag set (between slices, as a device or an
+# interrupt handler would) takes the CPU out at the next slice
+m = idle_machine(True)
+lib.shim_run(m.t, 100000)
+m.set_word(DATA, 1)
+lib.shim_run(m.t, 1000)
+check("idle loop: a flag set between slices ends it (BREAK)", m.cp0(13) >> 2 & 31, BP)
+# an interrupt due: not skipped, taken
+m = idle_machine(True)
+lib.shim_set_status_raw(m.t, IEC | 0x400)
+lib.shim_run(m.t, 1000)
+lib.shim_set_irq(m.t, 1)
+lib.shim_run(m.t, 1000)
+check("idle loop: an interrupt due is taken", (m.cp0(13) >> 2 & 31, lib.shim_wait_skips(m.t)), (INT, 1))
+# what isn't a wait: a loop that counts down (run to its end, every
+# instruction), one that stores, one that reads a load's register in its
+# delay slot (the pipeline's old value: the interpreter's answer)
+for name, src, regs, want in (
+        ("a counting loop", "loop: addiu $a0, $a0, -1\n bne $a0, $zero, loop\n nop\n break\n", dict(a0=3000), None),
+        ("a loop that stores", "loop: sw $zero, 0($a1)\n lw $t0, 0($a2)\n nop\n beq $t0, $zero, loop\n nop\n break\n",
+         dict(a1=KSEG1 | DATA + 8, a2=KSEG1 | DATA), None),
+        ("a load read in its delay slot", "loop: lw $t0, 0($a2)\n addu $t1, $t0, $zero\n beq $t3, $zero, loop\n nop\n"
+         " break\n", dict(a2=KSEG1 | DATA + 4, t0=7, t3=0), None)):
+    runs = []
+    for skip in (True, False):
+        m = M()
+        m.set_word(DATA, 0)
+        m.set_word(DATA + 4, 1)
+        m.start(src, **regs)
+        lib.shim_set_wait_skip(m.t, 1 if skip else 0)
+        lib.shim_run(m.t, 20000)
+        runs.append((m.pc, m.clk, lib.shim_insns(m.t), [m.r(k) for k in range(32)], lib.shim_wait_skips(m.t)))
+    check(name + ": not skipped", runs[0][4], 0)
+    check(name + ": the interpreter's PC, clock, instructions and registers", runs[0][:4], runs[1][:4])
 
 # ---- The disassembler's text where LLVM can't check it (roundtrip.py) ----
 for word, pc, want in ((0x42000010, 0, "rfe"), (0x4100FFFF, 0x1000, "bc0f 0x1000"), (0x41010001, 0x1000, "bc0t 0x1008"),
