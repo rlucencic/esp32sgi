@@ -472,7 +472,14 @@ Left in phase 6 (graphics):
 - Fixed 2026-12-06: the PIC's graphics DMA (IRIX's Lg1PixelDma(): the
   desktop's backdrop, then the mouse: the X server stuck after the kernel's
   DMA timed out), the retrace latch's polarity (INT2 config bit 3).
-- The Tab5 build compiles, not run on the board (LG1's 2 MB in PSRAM).
+- On the Tab5 (2026-12-06, flashed, the LG1 image uploaded to the card's
+  `sgi/` in 13 min): the PROM's graphics console, IRIX's textport (10 min
+  after Start), xdm's login (20 min), demos logged in through the
+  console's `T`: the desktop and buttonfly within 5 min, its flight to the
+  submenu after a click (`M`), the same pictures as the host's. 3-7% of
+  real time (core 1 at 100%, 1.8 million instructions a second); IRIX's
+  freemem 1.3 MB of 16 MB at the desktop. Mid-animation pictures tear (the
+  presenter's strips catch a buffer swap halfway); the settled ones don't.
 - [ ] Audio.
 - [ ] Graphics acceleration research.
 
