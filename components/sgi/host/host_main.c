@@ -12,6 +12,7 @@
  *   SGI_STOP=<pc>      stop when the CPU gets there (the ring and the state)
  *   SGI_IO=<lo>-<hi>   physical accesses outside memory and the PROM between
  *                      those addresses logged (hex)
+ *   SGI_IO_FROM=<ms>   ... only from then on (a long run's moment)
  *   SGI_EXC=1          every exception logged (code, EPC, BadVAddr)
  *   SGI_EXCSTOP=<code>[:<pc>]   stop at the first exception with that code
  *                      (4 AdEL, 5 AdES, 6 IBE, 7 DBE, 10 RI ...), at that EPC
@@ -564,10 +565,17 @@ int main(int argc, char **argv)
     bool in_eof = false;
     uint64_t eof_at = 0;
     s_m.scsi_trace = getenv("SGI_SCSI_TRACE") != NULL;
+    uint32_t io_lo = 0, io_hi = 0;
     if ((e = getenv("SGI_IO"))) {
         char *dash;
-        s_m.io_trace_lo = (uint32_t)strtoul(e, &dash, 16);
-        s_m.io_trace_hi = *dash == '-' ? (uint32_t)strtoul(dash + 1, NULL, 16) : s_m.io_trace_lo;
+        io_lo = (uint32_t)strtoul(e, &dash, 16);
+        io_hi = *dash == '-' ? (uint32_t)strtoul(dash + 1, NULL, 16) : io_lo;
+    }
+    /* SGI_IO_FROM=<ms>: the trace only from then on */
+    uint64_t io_from = (e = getenv("SGI_IO_FROM")) ? (uint64_t)(atof(e) * 1000.0 * s_m.clk_us) : 0;
+    if (!io_from) {
+        s_m.io_trace_lo = io_lo;
+        s_m.io_trace_hi = io_hi;
     }
     fprintf(stderr, "boot PROM %s, %u MB (banks %u %u %u)\n", known ? known->banner : "not known", mb,
             cfg.bank_mb[0], cfg.bank_mb[1], cfg.bank_mb[2]);
@@ -614,6 +622,15 @@ int main(int argc, char **argv)
             }
             uint64_t slice = s_m.cpu.clk + 10ull * 1000 * s_m.clk_us;     /* 10 ms of machine time */
             to = slice < to ? slice : to;
+        }
+        if (io_from) {
+            if (s_m.cpu.clk >= io_from) {
+                s_m.io_trace_lo = io_lo;
+                s_m.io_trace_hi = io_hi;
+                io_from = 0;
+            } else if (io_from < to) {
+                to = io_from;
+            }
         }
         keyboard_run(s_m.cpu.clk, &to);
         if (shot_prefix && shot_every > 0) {
