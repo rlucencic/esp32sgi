@@ -206,6 +206,21 @@ The MC's ancestor for MIPS I machines [NB dev/pic.c]. 32-bit registers at
 
 [NB picreg.h for 0x0-0x2000C; MAME pic1.cpp comments for the rest]
 
+- Graphics DMA as IRIX 5.3's Lg1PixelDma() uses it (lg1.a's light_dma.o,
+  2026-12-06; the only user seen) [IRIX]: a chain of five-word descriptors
+  in memory (the buffer's physical address; a line's byte count with
+  0x2000 to memory and 0x8000 the chain's last, a whole 4096-byte page
+  written as 0x40000000 with no count by lg1mkudmada(); the GIO address,
+  REX's base plus a register with GO, RWAUX1 for pixels; the bytes skipped
+  after each line in 31:16 and the lines less one in 15:0
+  (lg1multistride()); the next descriptor's address). The kernel writes the
+  first descriptor's address to 0xA0000, writes 0xA0100 to start, then
+  polls SYSID bit 3 up to 50000 times a microsecond apart. Around it REX's
+  CONFIGMODE is written 0x807FE000 and put back. The emulator moves the
+  words at once and sets bit 3 (bit 3 cleared at the start). Without it
+  the desktop's backdrop was missing in bands and, after the DMA's
+  timeout, the X server stopped taking the mouse (the demos login).
+
 - CPUCTRL: 0 refresh enable, 1 big endian, 2 D-block refill, 3 I-block
   refill, 4 graphics DMA interrupt, 5 graphics DMA sync, 6 fast refresh
   (GIO >= 33 MHz; bit 7 on PIC revisions A/B), 7 disable VME bus errors, 8

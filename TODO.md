@@ -448,13 +448,19 @@ in the picture's signature, by which the runtimes redraw).
 Left in phase 6 (graphics):
 - The icon views' colours (their 3-3-2 palette segment, the beige dither
   of their background) not checked against a real Indigo.
-- Not emulated: REX's screen masks (SMASK0-7: clipping), lines and their
-  slopes (XSTATE's octants, MINORSLOPE), shading (the colour slopes), the
-  PIC's graphics DMA (light_dma.c's Lg1PixelDma), REX revision 0/1's bit 16,
-  the Bt479's window mode, the VC1's video timing (60 Hz assumed), double
-  buffering (lightSchedSwapBuf). Each logs once when software uses it.
-- GL programs and the demos not tried; the Tab5 build compiles, not run on
-  the board (LG1's 2 MB in PSRAM).
+- Not emulated: REX's screen masks (SMASK0-7: the X server clips its
+  lines with SMASK0/1, GL its windows), the clip ID planes as a test, lines
+  and their slopes (XSTATE's octants, MINORSLOPE), shading (the colour
+  slopes), REX revision 0/1's bit 16, the Bt479's window mode, the VC1's
+  video timing (60 Hz assumed). Each logs once when software uses it.
+- GL: the demos login (2026-12-06) starts buttonfly from its session. Its
+  window is drawn wrongly (no lines or shading) and over the windows on
+  top of it (no GL clipping). Its buffer swaps run now (the retrace
+  interrupt's polarity, fixed that day); not checked further.
+- Fixed 2026-12-06: the PIC's graphics DMA (IRIX's Lg1PixelDma(): the
+  desktop's backdrop, then the mouse: the X server stuck after the kernel's
+  DMA timed out), the retrace latch's polarity (INT2 config bit 3).
+- The Tab5 build compiles, not run on the board (LG1's 2 MB in PSRAM).
 - [ ] Audio.
 - [ ] Graphics acceleration research.
 

@@ -41,6 +41,8 @@
  * 0 is 0 (MAME's reading; NetBSD names the bit "FPU exists")
  */
 #define PIC_SYSID       (2u << 6)
+#define SYSID_GDMA_ERR  0x04u           /* graphics DMA error, done (NetBSD's picreg.h) */
+#define SYSID_GDMA_DONE 0x08u
 
 /* The board revision register: bit 15 an Indigo, 14:12 revision 0 (HP1:
  * NetBSD machdep.c; MAME's value too)
@@ -63,7 +65,7 @@
 enum {
     DEV_LOCAL, DEV_VME, DEV_GFX, DEV_GIO, DEV_GIO_HPC, DEV_PIC, DEV_HPC, DEV_SEEQ, DEV_SCSI, DEV_DSP,
     DEV_SCC2, DEV_MDAC, DEV_PBUS, DEV_INT2, DEV_SRAM, DEV_PROM_HIGH, DEV_HIGH, DEV_DMA, DEV_WATCHDOG,
-    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR, DEV_LPT,
+    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR, DEV_LPT, DEV_GDMA,
 };
 
 static const char *const s_dev_names[] = {
@@ -81,6 +83,7 @@ static const char *const s_dev_names[] = {
     "HPC1.5's SCSI DMA running the other way than the WD33C93A's data phase (it waits)",
     "the parallel port's external registers (0x1FB80130-13F, NetBSD's HPC1_LPT_DEVREGS at 0x132: latches, no "
     "printer)",
+    "the PIC's graphics DMA to a GIO address with no LG1 there (nothing moves)",
 };
 
 static void logf_(ip12_t *m, const char *fmt, unsigned a, unsigned b)
@@ -353,6 +356,8 @@ static int pic_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
     return 0;
 }
 
+static void gdma_run(ip12_t *m);
+
 static void pic_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
 {
     uint32_t off = pa & 0xFFFFF;
@@ -367,7 +372,7 @@ static void pic_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
     case 0x70000:
         return;                                         /* (the three-way trigger: no GR2) */
     case 0xA0100:
-        note(m, DEV_DMA, pa, true);                     /* (graphics DMA start: no graphics) */
+        gdma_run(m);                                    /* (the graphics DMA's start) */
         return;
     default:
         break;
@@ -615,6 +620,75 @@ static void dma_copy(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_m
         buf += k;
         n -= k;
     }
+}
+
+/* ---- The PIC's graphics DMA, as IRIX 5.3's Lg1PixelDma() (lg1.a's
+ * light_dma.o, the only user seen) drives it: 0xA0000 the first
+ * descriptor's physical address, a write of 0xA0100 starts the chain,
+ * SYSID bit 3 says it's done (the kernel polls it up to 50000 times a
+ * microsecond apart, then complains). A descriptor is five words in memory
+ * (what the PIC loads into 0xA0004-0xA0014, MAME's names): the buffer's
+ * physical address; a line's byte count with 0x2000 to memory (words read
+ * from the GIO address) and 0x8000 the chain's last (lg1mkudmada() writes
+ * a whole 4096-byte page as 0x40000000 with no count); the GIO address
+ * (LG1's REX: a register with GO, RWAUX1's for pixels); the bytes skipped
+ * after each line (31:16) and the lines less one (15:0, lg1multistride());
+ * the next descriptor's address. The words move one at a time, at once
+ * (ours: no time taken, no interrupt: the kernel polls) ---- */
+
+static void gdma_word(ip12_t *m, uint32_t gio, uint32_t *w, bool read)
+{
+    if (gio >= 0x1F3F0000u && gio < 0x1F3F8000u && m->cfg.gfx) {
+        if (read) {
+            *w = lg1_read(m->cfg.gfx, gio & 0x7FFF, 4);
+        } else {
+            lg1_write(m->cfg.gfx, gio & 0x7FFF, 4, *w);
+        }
+    } else {
+        note(m, DEV_GDMA, gio, !read);
+        *w = 0xFFFFFFFFu;
+    }
+}
+
+static void gdma_run(ip12_t *m)
+{
+    uint32_t d = m->gdma[0];
+    m->sysid &= ~(SYSID_GDMA_DONE | SYSID_GDMA_ERR);
+    for (int n = 0; n < 65536; n++) {                   /* (a chain that loops: given up; ours) */
+        uint8_t desc[20];
+        dma_copy(m, d, desc, sizeof(desc), false);
+        uint32_t buf = be_get(desc, 4), ctl = be_get(desc + 4, 4), gio = be_get(desc + 8, 4);
+        uint32_t skip = be_get(desc + 12, 2), lines = be_get(desc + 14, 2) + 1u;
+        m->gdma[1] = buf;
+        m->gdma[2] = ctl;
+        m->gdma[3] = gio;
+        m->gdma[4] = be_get(desc + 12, 4);
+        m->gdma[5] = be_get(desc + 16, 4);
+        uint32_t count = (ctl & 0x40000000u) ? 4096 : ctl & 0x1FFF;
+        bool to_memory = (ctl & 0x2000) != 0;
+        for (uint32_t l = 0; l < lines; l++) {
+            for (uint32_t i = 0; i < count; i += 4) {
+                uint32_t k = count - i < 4 ? count - i : 4;
+                uint8_t b[4] = { 0, 0, 0, 0 };
+                uint32_t w;
+                if (to_memory) {
+                    gdma_word(m, gio, &w, true);
+                    be_put(b, 4, w);
+                    dma_copy(m, buf + i, b, k, true);
+                } else {
+                    dma_copy(m, buf + i, b, k, false);
+                    w = be_get(b, 4);
+                    gdma_word(m, gio, &w, false);
+                }
+            }
+            buf += count + skip;
+        }
+        if (ctl & 0x8000) {
+            break;
+        }
+        d = be_get(desc + 16, 4);
+    }
+    m->sysid |= SYSID_GDMA_DONE;
 }
 
 static uint32_t phys_word(ip12_t *m, uint32_t pa)

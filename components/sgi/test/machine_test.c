@@ -305,6 +305,21 @@ int main(int argc, char **argv)
     }
     check(written, "SCSI: block 3 written by DMA from memory");
     check(s_disk[4 * 512] == 4, "SCSI: block 4 untouched");
+    {
+        static lg1_t gfx;                               /* the graphics DMA's: an LG1 */
+        uint8_t *gmem = malloc(LG1_MEM_BYTES);
+        lg1_init(&gfx, gmem, NULL, NULL);
+        s_gfx = &gfx;
+        run(dir, "gdma");
+        s_gfx = NULL;
+        bool drawn = true;
+        for (int i = 0; i < 8; i++) {
+            drawn = drawn && gfx.vram[10 * LG1_WIDTH + 100 + i] == 1 + i && gfx.vram[11 * LG1_WIDTH + 100 + i] == 0x11 + i;
+        }
+        check(drawn, "graphics DMA: two lines of pixels drawn, the bytes between them skipped");
+        check(gfx.vram[10 * LG1_WIDTH + 108] == 0 && gfx.vram[12 * LG1_WIDTH + 100] == 0, "graphics DMA: no more");
+        free(gmem);
+    }
     real_prom(prom);
 
     printf("%d checks, %d failed\n", s_checks, s_failed);
