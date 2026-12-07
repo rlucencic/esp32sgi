@@ -16,6 +16,8 @@
  * instructions left to the interpreter), run three times (a loop at its
  * end), then a store to the device's stop address and a SYSCALL: the
  * block ends after the store, so both runs stop at the same instruction.
+ * The translated run goes in slices of 50-300 clocks, none to overrun its
+ * end by more than a block (linked blocks go back to the dispatcher).
  * Exceptions go to a handler that returns past the instruction (past the
  * branch in a delay slot). The I-cache holds the program beforehand: the
  * interpreter's clock is then the translator's rule (every cached fetch a
@@ -36,7 +38,8 @@
 #define RAM_SIZE    (1u << 20)
 #define DEV_BASE    0x1F000000u
 #define DEV_STOP    0x1F000100u
-#define CODE_PA     0x11000u                /* (not on the vectors' lines in the 32 KB I-cache) */
+static uint32_t CODE_PA;                /* 0x11000, or 0x11F00 (across a page); not on the vectors' lines in the
+                                           32 KB I-cache */
 #define DATA_PA     0x40000u
 #define DATA_SIZE   0x10000u
 #define WAIT_RAM    2
@@ -153,6 +156,7 @@ static uint32_t base(void)
 static uint32_t s_prog[BODY + 16];
 static int s_nprog;
 static bool s_noicache;                                 /* (the second half: stores into the code) */
+static bool s_spin;                                     /* (a quarter: a tight loop of 2000 passes first) */
 
 static uint32_t mem_offset(int size)
 {
@@ -217,6 +221,11 @@ static uint32_t plain(int k)
 static void make_program(void)
 {
     int n = 0;
+    if (s_spin) {                                       /* addiu r25, r25, -1; bgtz r25, .-4; nop: a chain to itself */
+        s_prog[n++] = enc_i(0x09, 25, 25, 0xFFFF);
+        s_prog[n++] = enc_i(0x07, 25, 0, 0xFFFE);
+        s_prog[n++] = 0;
+    }
     while (n < BODY) {
         uint32_t r = below(100);
         int left = BODY - n;
@@ -349,6 +358,7 @@ static int compare(const result_t *a, const result_t *b, int c)
     return bad;
 }
 
+static uint64_t s_worst;                                /* (the worst overrun of a slice's end) */
 static uint8_t s_ram0[RAM_SIZE];
 static mips_t s_cpu0;
 static uint32_t s_cache0[sizeof(cache_mem) / 4];
@@ -402,6 +412,8 @@ int main(int argc, char **argv)
         }
         put_word(0x0, 0x08000020u);                     /* UTLB vector: j 0x80000080 */
         put_word(0x4, 0);
+        CODE_PA = below(2) ? 0x11000u : 0x11F00u;       /* (the second: blocks linked across a page, one page written) */
+        s_spin = below(4) == 0;
         make_program();
         for (int k = 0; k < s_nprog; k++) {
             put_word(CODE_PA + 4u * (uint32_t)k, s_prog[k]);
@@ -429,6 +441,7 @@ int main(int argc, char **argv)
         s.cpu.r[20] = 3;
         s.cpu.r[21] = 0xA0000000u | DEV_BASE;
         s.cpu.r[26] = s.cpu.r[27] = 0;
+        s.cpu.r[25] = 2000;                             /* (the tight loop's passes) */
         s.cpu.r[22] = code_va;                          /* (the body: overwritten through it) */
         s.cpu.r[23] = enc_i(0x09, src(), dst(), below(0x10000));     /* (an ADDIU to write there) */
         s.cpu.hi = rnd();
@@ -523,7 +536,25 @@ int main(int argc, char **argv)
                 }
             }
         } else {
-            mips_run(&s.cpu, s.cpu.clk + 200000);
+            /* in slices of 50-300 clocks: a chain of linked blocks must go
+               back to the dispatcher at a slice's end (one block past it at
+               most) */
+            uint64_t end = s.cpu.clk + 200000, worst = 0;
+            uint32_t stop = code_va + 4u * (uint32_t)(s_nprog - 1);
+            while (s.cpu.clk < end && s.cpu.pc != stop) {
+                uint64_t u = s.cpu.clk + 50 + below(250);
+                mips_run(&s.cpu, u);
+                if (s.cpu.clk > u && s.cpu.clk - u > worst) {
+                    worst = s.cpu.clk - u;
+                }
+            }
+            if (worst > s_worst) {
+                s_worst = worst;
+            }
+            if (worst > 1000) {
+                printf("case %d: a slice overran its end by %llu clocks\n", c, (unsigned long long)worst);
+                failed++;
+            }
         }
         take(&b);
         blocks_all += s.cpu.jit->st.block_insns - blocks0;
@@ -542,7 +573,8 @@ int main(int argc, char **argv)
     }
     char rep[256];
     mips_jit_report(&s.cpu, rep, sizeof(rep));
-    printf("%d cases, %d different; %.1f%% of the translated runs' instructions in blocks\n%s\n", cases, failed,
-           insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0, rep);
+    printf("%d cases, %d different; %.1f%% of the translated runs' instructions in blocks; slices overran their end by "
+           "%llu clocks at most\n%s\n", cases, failed, insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0,
+           (unsigned long long)s_worst, rep);
     return failed ? 1 : 0;
 }

@@ -189,6 +189,13 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   through `mips_peek_insn()` (the TLB, no side effects) now. A disassembly
   at a run's end shows memory then, not the code that ran earlier.
 
+- **Chained translated code hides a wait loop from a check made between
+  blocks** (2026-12-07): with blocks linked, IRIX's idle loop (two blocks
+  jumping to each other) ran a whole chain's time before the dispatcher
+  could look for it, and the host's run took 994 M instructions instead of
+  860 M. A chain that runs out of time now gets the check at once, and
+  chains run 64 clocks: 868 M. Count the instructions of a run (not only
+  its time) after a change to the dispatcher.
 - **A translated run that differs may only be timing** (2026-12-06): the
   translator's IRIX run ended with another palette in segment 0 than the
   interpreter's, which looked like a bug; other block lengths gave other

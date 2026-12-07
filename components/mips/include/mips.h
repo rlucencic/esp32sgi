@@ -164,6 +164,11 @@ typedef struct mips {
     uint32_t ld_val, nld_val;
     uint64_t clk;                       /* the CPU's clocks since power-on */
     uint64_t until;                     /* mips_run()'s end (mips_end_run() makes it now) */
+    /* (the translator's) where a chain of linked blocks goes back to the
+       dispatcher: the low word of a clock, compared as a signed difference;
+       lowered with until, and to now when an interrupt becomes due */
+    uint32_t chain_end;
+    uint32_t chain_insns;               /* (its) instructions a chain's linked blocks ran */
     uint64_t hilo_ready;                /* the clock MULT/DIV's results are there */
     uint64_t fpu_ready;                 /* ... and the FPU's last operation's */
 
@@ -244,7 +249,22 @@ uint64_t mips_run(mips_t *m, uint64_t until);
 /* From a bus callback: mips_run() returns after the instruction under way.
  * (until is the clock now, not 0: what's left of a slice stays a small
  * difference) */
-static inline void mips_end_run(mips_t *m) { m->until = m->clk; }
+static inline void mips_end_run(mips_t *m)
+{
+    m->until = m->clk;
+    m->chain_end = (uint32_t)m->clk;
+}
+/* From a bus callback: the slice ends at t if that's sooner (a device's
+ * event) */
+static inline void mips_lower_until(mips_t *m, uint64_t t)
+{
+    if (t < m->until) {
+        m->until = t;
+        if ((int32_t)((uint32_t)t - m->chain_end) < 0) {
+            m->chain_end = (uint32_t)t;
+        }
+    }
+}
 /* One instruction (or the exception it, or an interrupt, makes) */
 void mips_step(mips_t *m);
 

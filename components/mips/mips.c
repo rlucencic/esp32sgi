@@ -181,6 +181,9 @@ void mips_reset(mips_t *m)
 void mips_set_irq(mips_t *m, uint8_t lines)
 {
     m->irq = lines & 0x3F;
+    if ((m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
+        m->chain_end = (uint32_t)m->clk;                /* (translated code: back to the dispatcher, which takes it) */
+    }
 }
 
 void mips_set_cpcond(mips_t *m, int n, bool level)

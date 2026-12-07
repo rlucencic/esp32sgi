@@ -23,6 +23,8 @@
 #include <string.h>
 #include "mips_jit.h"
 
+#define S2_REG  18                                      /* (rv.h's S2: a linked slot's addi s2, s2, done) */
+
 #ifdef ESP_PLATFORM
 #include "esp_cache.h"
 #else
@@ -127,6 +129,8 @@ static void drop_page(mips_jit_t *j, uint32_t pa)
             }
         }
         b->dead = true;
+        jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher) */
+        sync_code((void *)(uintptr_t)b->entry, 4);
         j->st.drops++;
     }
     j->code_bits[page >> 3] &= (uint8_t)~(1u << (page & 7));
@@ -192,6 +196,12 @@ static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa
     return b;
 }
 
+/* An exit's slot already made a jump (its first word the addi of s2) */
+static inline bool linked(uint32_t slot, uint32_t done)
+{
+    return *(const uint32_t *)(uintptr_t)slot == (0x13u | (uint32_t)S2_REG << 7 | (uint32_t)S2_REG << 15 | done << 20);
+}
+
 static inline bool irq_due(const mips_t *m)
 {
     return (m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM);
@@ -234,7 +244,10 @@ void mips_jit_run(mips_t *m)
 {
     mips_jit_t *j = m->jit;
     unsigned tick = 0;
+    uint32_t pend_slot = 0, pend_target = 0, pend_done = 0;     /* the last exit, if it can be linked */
     while (m->clk < m->until) {
+        uint32_t link_slot = pend_slot;
+        pend_slot = 0;
         if (j->flush_pending) {
             flush_all(j);
         }
@@ -276,8 +289,23 @@ void mips_jit_run(mips_t *m)
             m->r[m->ld_reg] = m->ld_val;
             m->ld_reg = 0;
         }
+        if (link_slot && b->va == pend_target && !linked(link_slot, pend_done)) {
+            jit_rv_link(link_slot, pend_done, b->entry);    /* (the last exit straight to this block from now on) */
+            sync_code((void *)(uintptr_t)link_slot, 12);
+            j->st.links++;
+        }
+        uint64_t chain = m->clk + JIT_CHAIN;
+        m->chain_end = (uint32_t)(j->exact || m->until < chain ? m->until : chain);
+        m->chain_insns = 0;
         const uint32_t *rec = (const uint32_t *)(uintptr_t)enter(j, m, b->entry);
-        uint32_t done = rec[1] & ~JIT_DELAY;
+        uint32_t done = (rec[1] & JIT_DONE) + m->chain_insns;
+        bool looped = false;
+        if (rec[1] & JIT_LINKABLE) {
+            pend_slot = rec[2];
+            pend_target = rec[0];
+            pend_done = rec[1] & JIT_DONE;
+            looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */
+        }
         if (rec[1] & JIT_DELAY) {
             m->pc = rec[0];                             /* (exact mode: stopped before a delay slot) */
             m->delay = true;
@@ -291,6 +319,13 @@ void mips_jit_run(mips_t *m)
         m->insns += done;
         j->st.blocks_run++;
         j->st.block_insns += done;
+        if (looped && m->wait_skip && m->bus.peek && !j->exact) {
+            /* a chain ran out of time without leaving translated code: a loop,
+               likely a wait (IRIX's idle loop is two linked blocks), so the
+               check at once, not after the rest of MIPS_WAIT_EVERY */
+            m->wait.near = m->pc;
+            tick = MIPS_WAIT_EVERY;
+        }
         wait_tick(m, &tick, done);
     }
 }
@@ -309,11 +344,12 @@ void mips_jit_report(const mips_t *m, char *buf, int len)
     }
     uint64_t all = j->st.block_insns + j->st.interp_insns;
     snprintf(buf, (size_t)len,
-             "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable; "
-             "%llu blocks run (%.1f instructions each), %.1f%% of instructions in blocks",
+             "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable, %u links; "
+             "%llu chains run (%.1f instructions each), %.1f%% of instructions in blocks",
              m->jit_on ? "on" : "off", (unsigned)j->st.translations, (unsigned)j->nblocks,
              (unsigned)((j->top - j->code0) >> 10), (unsigned)((j->end - j->code0) >> 10), (unsigned)j->st.flushes,
-             (unsigned)j->st.drops, (unsigned)j->st.untranslatable, (unsigned long long)j->st.blocks_run,
+             (unsigned)j->st.drops, (unsigned)j->st.untranslatable, (unsigned)j->st.links,
+             (unsigned long long)j->st.blocks_run,
              j->st.blocks_run ? (double)j->st.block_insns / (double)j->st.blocks_run : 0.0,
              all ? 100.0 * (double)j->st.block_insns / (double)all : 0.0);
 }

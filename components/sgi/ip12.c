@@ -243,9 +243,7 @@ static void events(ip12_t *m)
 static void soon(ip12_t *m)
 {
     plan_events(m);
-    if (m->next_event < m->cpu.until) {
-        m->cpu.until = m->next_event;
-    }
+    mips_lower_until(&m->cpu, m->next_event);
 }
 
 /* ---- I/O tracing ---- */

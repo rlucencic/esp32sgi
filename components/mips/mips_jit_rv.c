@@ -27,7 +27,12 @@
  *
  * An exit: a jump to the shared exit routine with a0 at the record after
  * it: the next PC (JIT_PC_SET: the code set m->pc) and the instructions
- * completed.
+ * completed. An exit to a fixed PC may be linked (exit_static()): a slot the
+ * dispatcher makes a jump to the target's block, taken while the clock is
+ * before m->chain_end; s2 counts the linked blocks' instructions (the exit
+ * routine leaves them in m->chain_insns). Each block has a pre-header before
+ * its entry that leaves for the dispatcher at the block's PC: a dropped
+ * block's entry jumps there.
  */
 #ifdef MIPS_JIT
 #include <stddef.h>
@@ -50,7 +55,7 @@ static rv_t s_rv;
 #define R (&s_rv)
 
 /* mips_t's fields from s0 */
-static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc;
+static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc, o_chain_end, o_chain_insns;
 
 static inline uint32_t addr32(const void *p)
 {
@@ -145,6 +150,7 @@ typedef struct {
     uint32_t cost;                                      /* clocks an instruction */
     uint32_t pend;                                      /* clocks not yet in m->clk */
     unsigned commit_rt;                                 /* a load's register waiting for the next instruction */
+    bool in_flight;                                     /* the block leaves a load in flight (no link then) */
     struct { int label; bool raise; uint32_t code, pcd, done, pend; } stub[2 * JIT_MAX_INSNS];
     int nstub;
 } tr_t;
@@ -195,6 +201,54 @@ static void exit_to(const tr_t *t, uint32_t pc, uint32_t done)
     jal_abs(A0, t->j->exit);
     rv_word(R, pc);
     rv_word(R, done);
+}
+
+/* An exit to a fixed PC that may be linked (mips_jit.h's JIT_LINKABLE): when
+ * the chain may go on (the clock before m->chain_end) through its slot, once
+ * the dispatcher has made that a jump to the target's block; else, or until
+ * then, to the dispatcher. Linked only where the target's block holds
+ * whenever this one runs: an unmapped target, or one on this block's page
+ * (the same mapping), and no load left in flight. The clock up to date */
+static void exit_static(tr_t *t, uint32_t pc, uint32_t done)
+{
+    bool unmapped = pc >= 0x80000000u && pc < 0xC0000000u;
+    if (t->in_flight || (!unmapped && (pc >> 12) != (t->va >> 12))) {
+        exit_to(t, pc, done);
+        return;
+    }
+    int out = rv_new_label(R);
+    rv_lw(R, T1, o_clk, S0);
+    rv_lw(R, T2, o_chain_end, S0);
+    rv_sub(R, T2, T1, T2);
+    rv_bcc(R, RV_BGE, T2, X0, out);
+    uint32_t slot = addr32(R->p);
+    rv_jl(R, out);                                      /* (the slot: jit_rv_link() makes it the jump) */
+    rv_word(R, RV_NOP);
+    rv_word(R, RV_NOP);
+    rv_place(R, out);
+    jal_abs(A0, t->j->exit);
+    rv_word(R, pc);
+    rv_word(R, done | JIT_LINKABLE);
+    rv_word(R, slot);
+}
+
+void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry)
+{
+    uint32_t *w = (uint32_t *)(uintptr_t)slot;
+    int32_t off = (int32_t)(entry - (slot + 4));
+    if (off >= -(1 << 20) && off < (1 << 20)) {
+        w[1] = rv_j(off, X0);
+    } else {
+        int32_t lo = (int32_t)(entry << 20) >> 20;
+        w[1] = ((entry - (uint32_t)lo) & 0xFFFFF000u) | (uint32_t)T6 << 7 | 0x37;     /* lui t6 */
+        w[2] = rv_i(lo, T6, 0, X0, 0x67);                                             /* jalr x0, t6, lo */
+    }
+    w[0] = rv_i((int32_t)done, S2, 0, S2, 0x13);                                      /* addi s2, s2, done */
+}
+
+void jit_rv_kill(uint32_t entry)
+{
+    *(uint32_t *)(uintptr_t)entry = rv_j(-16, X0);      /* (to the pre-header) */
 }
 
 /* A MIPS register into x (r0: x0 itself) */
@@ -508,6 +562,8 @@ static void load(tr_t *t, int i)
         rv_sb(R, T1, o_ld_reg, S0);
         if (i + 1 < t->n) {
             t->commit_rt = rt;
+        } else {
+            t->in_flight = true;
         }
     } else {
         rv_sw(R, A0, 4 * (int32_t)rt, S0);
@@ -602,14 +658,14 @@ static void branch_exits(tr_t *t)
         exit_to(t, JIT_PC_SET, done);
         return;
     case 0x02: case 0x03:
-        exit_to(t, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2), done);
+        exit_static(t, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2), done);
         return;
     default: {
         int taken = rv_new_label(R);
         rv_bnez(R, S1, taken);
-        exit_to(t, pc + 8, done);
+        exit_static(t, pc + 8, done);
         rv_place(R, taken);
-        exit_to(t, pc + 4 + ((uint32_t)SIMM(w) << 2), done);
+        exit_static(t, pc + 4 + ((uint32_t)SIMM(w) << 2), done);
         return;
     }
     }
@@ -693,6 +749,17 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     R->end = (uint32_t *)j->end;
     R->full = false;
     R->nlabels = R->nfixups = 0;
+    /* the pre-header: out to the dispatcher at va, what a dropped block's
+       entry jumps to (jit_rv_kill()) */
+    int32_t off = (int32_t)(j->exit - (addr32(R->p) + 4));
+    if (off >= -(1 << 20) && off < (1 << 20)) {
+        rv_word(R, RV_NOP);
+        rv_word(R, rv_j(off, A0));
+    } else {
+        jal_abs(A0, j->exit);
+    }
+    rv_word(R, va);
+    rv_word(R, 0);
     uint32_t entry = addr32(R->p);
     for (int i = 0; i < t->n; i++) {
         uint32_t w = t->w[i];
@@ -723,7 +790,7 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     if (t->ends_branch) {
         branch_exits(t);
     } else {
-        exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
+        exit_static(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
     }
     for (int s = 0; s < t->nstub; s++) {
         rv_place(R, t->stub[s].label);
@@ -757,7 +824,9 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     o_clk = (int32_t)offsetof(mips_t, clk);
     o_hilo = (int32_t)offsetof(mips_t, hilo_ready);
     o_exc = (int32_t)offsetof(mips_t, exc_taken);
-    if (!imm12(o_exc) || !imm12(o_hilo + 4) || !imm12(o_clk + 4) || sizeof(m->ld_reg) != 1 ||
+    o_chain_end = (int32_t)offsetof(mips_t, chain_end);
+    o_chain_insns = (int32_t)offsetof(mips_t, chain_insns);
+    if (!imm12(o_exc) || !imm12(o_hilo + 4) || !imm12(o_clk + 4) || !imm12(o_chain_insns) || sizeof(m->ld_reg) != 1 ||
         sizeof(m->exc_taken) != 1) {
         return false;
     }
@@ -771,13 +840,17 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     rv_sw(R, RA, 12, SP);
     rv_sw(R, S0, 8, SP);
     rv_sw(R, S1, 4, SP);
+    rv_sw(R, S2, 0, SP);
     rv_mv(R, S0, A0);
+    rv_mv(R, S2, X0);                                   /* (the instructions of a chain's linked blocks) */
     rv_jalr(R, X0, A1, 0);
     /* the exit (a0 the record): back to the dispatcher */
     j->exit = addr32(R->p);
+    rv_sw(R, S2, o_chain_insns, S0);
     rv_lw(R, RA, 12, SP);
     rv_lw(R, S0, 8, SP);
     rv_lw(R, S1, 4, SP);
+    rv_lw(R, S2, 0, SP);
     rv_addi(R, SP, SP, 16);
     rv_ret(R);
     if (R->full) {

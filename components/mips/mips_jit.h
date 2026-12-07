@@ -20,6 +20,9 @@ typedef struct mips_jit mips_jit_t;
 /* An exit's record, after its jal to the exit routine */
 #define JIT_PC_SET      0xFFFFFFFFu     /* (its first word: the code set m->pc itself) */
 #define JIT_DELAY       0x80000000u     /* (its second word's flag: the PC a delay slot, m->npc set by the code) */
+#define JIT_LINKABLE    0x40000000u     /* (... the exit can be linked: two more words, its slot and its block's VA) */
+#define JIT_DONE        0x0000FFFFu     /* (... the instructions completed) */
+#define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
 
 typedef struct jit_block {
     uint32_t va, pa;                    /* its first instruction */
@@ -48,7 +51,7 @@ struct mips_jit {
     uint8_t code_bits[JIT_PHYS_PAGES / 8];
     uint8_t heat[JIT_HEAT];
     struct {
-        uint32_t translations, flushes, drops, insns, code_bytes, untranslatable;
+        uint32_t translations, flushes, drops, insns, code_bytes, untranslatable, links;
         uint64_t blocks_run, block_insns, interp_insns, interp_steps;
     } st;
 };
@@ -64,6 +67,11 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j);
  * (j->top unchanged then); the registers the first instruction reads in
  * *reads0 */
 uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, uint32_t *reads0);
+/* An exit's slot (its record's third word) made a jump to entry, its block's
+ * instructions (done) counted on the way; a dropped block's entry made a
+ * jump to its pre-header, which leaves for the dispatcher at its PC */
+void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry);
+void jit_rv_kill(uint32_t entry);
 /* The registers an instruction reads (a mask; for a load, its base; for
  * LWL/LWR also rt) */
 uint32_t jit_reads(uint32_t w);

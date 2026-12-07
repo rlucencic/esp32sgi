@@ -294,3 +294,52 @@ so the runs are the same.
   build before the wait-loop skip (b319c59) beside this one, each headless
   on its own copy of the disk, 32 MB: 32% of a core against 3% at the
   login screen, the same picture.
+
+## Blocks linked (2026-12-07)
+
+The dispatcher's 12% of the board's core 1 (stage 1's profile) came at
+every block of ~4.5 instructions. Now an exit to a fixed PC (a block's end,
+both sides of a branch, J/JAL) has a three-word slot: the first time it's
+taken the dispatcher makes it a jump to the target's block (`jit_rv_link()`:
+`addi s2, s2, done` and the jump), and from then on the blocks run on into
+each other while the clock is before `m->chain_end`.
+
+- **Where a link holds**: the target's block must be the one for that PC
+  whenever the source runs, so only unmapped targets (kseg0, kseg1) or ones
+  on the source's own page (the same mapping); not from a block that
+  leaves a load in flight (the dispatcher decides that one).
+- **The chain's end** (`m->chain_end`, a clock's low word compared as a
+  signed difference): the dispatcher sets the slice's end, at most
+  `JIT_CHAIN` (64) clocks ahead; `mips_end_run()` and the machine's
+  `soon()` (now `mips_lower_until()`) lower it with `until`, and
+  `mips_set_irq()` makes it now when an interrupt becomes due (inside a
+  chain only a device's access can do that: CP0's moves aren't translated).
+  So interrupts and slices' ends still come between blocks.
+- **Counted**: s2 adds up a chain's instructions, the exit routine leaves
+  them in `m->chain_insns`.
+- **Dropped blocks**: each block has a four-word pre-header before its entry
+  that leaves for the dispatcher at its PC; dropping a block makes its
+  entry's first word a jump there (`jit_rv_kill()`), so links into it go
+  back to the dispatcher. A full flush takes the links with the code.
+- **The wait-loop skip in chains**: IRIX's idle loop is two blocks linked to
+  each other, which the dispatcher's check every 64 instructions no longer
+  saw: the host's run to 260 s took 994 M instructions instead of 860 M
+  with chains of 512 clocks. A chain that comes back because its time ran
+  out (its last exit already linked) now has the check at once, and chains
+  run 64 clocks: 868 M.
+- **jit_test** now runs the translated side in slices of 50-300 clocks (a
+  slice may overrun its end by a block: 117 clocks at most seen), half the
+  programs across a page boundary (a page written under links from the
+  other) and a quarter with a tight loop of 2000 passes first (a chain to
+  itself): 3000 of 3000. Four planted bugs caught: no chain-end check (an
+  overrun of ~5800 clocks), dropped entries not patched, the chain's
+  instructions not counted, a slot counting one too many. Before the
+  page-crossing programs and the tight loop the first two got through.
+- **IRIX in lockstep** (`SGI_JITEXACT`, chains to the slice's end there):
+  6.25 billion instructions, 970,198 links, the pictures from 20 to 180 s
+  and the final state the same as the interpreter's. The normal run to 260
+  s: the same desktop; 42.9 M chains of 17.9 instructions instead of 169 M
+  blocks of 4.5.
+- The arena churns a little more (the pre-headers and slots: 232 flushes
+  in 260 s instead of 177).
+- The Tab5: not measured yet.
