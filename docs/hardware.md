@@ -515,6 +515,13 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   sends 0x11, 0x21, 0x41, 0x01 (the lights) and 0x82 (auto-repeat, a short
   beep); a break on the keyboard's line prints "Warning: keyboard cable
   problem" [PROM]. The emulator's DIP switch: 0 (ours: the US layout).
+- The keyboard's beeper (2026-12-07, `sgikbd_sound()`): a square wave
+  while a beep lasts (0.2 or 1 s), a 2 ms burst of it for each key pressed
+  while clicks are on (they are at power-up: control A bit 3 turns them
+  off). Its pitch isn't documented: ~2 kHz, ours. The PROM's probe beeps
+  once (its 0x82) and leaves clicks on: each key at its menu clicks
+  (checked in sdlsgi with SDL's disk audio driver: 209 ms and 2.1 ms at
+  2005 Hz).
 - Mouse: IRIX 5.3's mouse(7) [IRIX]: 4800 baud, 8N1; a five-byte block on
   any change of position or buttons: sync 10000LMR (0 pressed), X1, Y1, X2,
   Y2, signed, positive right and up [NB dev/zs_ms.c agrees].

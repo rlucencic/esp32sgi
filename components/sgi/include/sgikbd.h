@@ -38,12 +38,28 @@ typedef struct {
     uint8_t lights;                 /* ds1-ds7 in bits 0-6: NUM, CAPS, SCROLL, L1-L4 */
     uint32_t beeps;                 /* short and long beeps asked for (the host may sound them) */
     uint64_t beep_until;            /* the last beep's end */
+    uint32_t clicks;                /* keys pressed while clicks were on (the host sounds them) */
     uint8_t down[SGIKBD_KEYS / 8];  /* keys held */
     int repeat_key;                 /* the key repeating (-1: none) and its next repeat */
     uint64_t repeat_at;
     uint8_t q[SGIKBD_QUEUE];        /* bytes for the host, in order */
     unsigned head, tail;
 } sgikbd_t;
+
+/* The keyboard's beeper for a host with sound: sgikbd_sound() adds into n
+ * samples at `rate`, the first at `t0` (microseconds, the machine's time
+ * sgikbd_control() was given), a square wave while a beep lasts and a 2 ms
+ * burst of it for each click since the last call. Its pitch isn't
+ * documented (keyboard(7) gives only the beeps' lengths): ~2 kHz, ours. A
+ * voice per host, zeroed at start */
+typedef struct {
+    uint32_t phase;                 /* the square wave's, 1/65536 of a period */
+    uint32_t clicks;                /* the keyboard's clicks sounded */
+    int click_left;                 /* samples of the click under way */
+} sgikbd_voice_t;
+#define SGIKBD_BEEP_HZ      2000
+#define SGIKBD_BEEP_LEVEL   6000    /* the square wave's amplitude (of 32767) */
+void sgikbd_sound(const sgikbd_t *k, sgikbd_voice_t *v, int16_t *buf, int n, int rate, uint64_t t0);
 
 void sgikbd_init(sgikbd_t *k, uint8_t dip);
 /* A byte from the host */

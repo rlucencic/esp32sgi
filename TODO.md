@@ -488,7 +488,10 @@ Left in phase 6 (graphics):
   buttonfly's flight, held and photographed, clean either way, as the
   hold settles the board; that a pass shows one retrace is the tests'
   (chips_test), not seen on the panel by a camera.
-- [ ] Audio.
+- [ ] Audio. The keyboard's beeps and clicks sound (2026-12-07:
+  `sgikbd_sound()` in sdlsgi and on the Tab5, built, not tried on the
+  board); IRIX's audio needs the DSP56001 (its core's sketch:
+  esp32emu/docs/dsp56001-sketch-2026-12-07.md, being written).
 - [ ] Graphics acceleration research.
 
 ### Phase 7 — Networking and optimization

@@ -93,6 +93,9 @@ void sgikbd_key(sgikbd_t *k, int code, bool down, uint64_t now)
         k->down[code >> 3] &= (uint8_t)~(1u << (code & 7));
     }
     put(k, (uint8_t)(code | (down ? 0 : SGIKBD_UP)));
+    if (down && k->click) {
+        k->clicks++;
+    }
     if (down && k->autorepeat && repeats(code)) {       /* the last key pressed repeats */
         k->repeat_key = code;
         k->repeat_at = now + REPEAT_DELAY_US;
@@ -212,4 +215,23 @@ bool sgims_block(sgims_t *m, uint8_t out[5])
     m->sent = b;
     m->changed = m->dx || m->dy;
     return true;
+}
+
+void sgikbd_sound(const sgikbd_t *k, sgikbd_voice_t *v, int16_t *buf, int n, int rate, uint64_t t0)
+{
+    if (k->clicks != v->clicks) {
+        v->click_left = rate / 500;                     /* (2 ms; clicks closer together run as one) */
+        v->clicks = k->clicks;
+    }
+    uint32_t step = (uint32_t)(((uint64_t)SGIKBD_BEEP_HZ << 16) / (uint32_t)rate);
+    for (int i = 0; i < n; i++) {
+        bool beeping = t0 + (uint64_t)i * 1000000u / (uint32_t)rate < k->beep_until;
+        if (!beeping && v->click_left <= 0) {
+            break;                                      /* (the beep over, no click left: nothing more) */
+        }
+        int s = buf[i] + ((v->phase & 0x8000) ? -SGIKBD_BEEP_LEVEL : SGIKBD_BEEP_LEVEL);
+        buf[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        v->phase += step;
+        v->click_left--;
+    }
 }

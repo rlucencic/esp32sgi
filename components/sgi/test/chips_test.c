@@ -832,6 +832,55 @@ static int kbd_bytes(sgikbd_t *k, uint8_t *out, int max)
     return n;
 }
 
+/* The beeper (sgikbd_sound()): a beep's tone for its 0.2 s, clicks */
+static void test_kbd_sound(void)
+{
+    sgikbd_t k;
+    sgikbd_init(&k, 0);
+    sgikbd_voice_t v = { 0 };
+    static int16_t buf[4000];
+    memset(buf, 0, sizeof(buf));
+    sgikbd_sound(&k, &v, buf, 4000, 8000, 1000000);
+    int loud = 0;
+    for (int i = 0; i < 4000; i++) {
+        loud += buf[i] != 0;
+    }
+    CHECK("beeper: silent at power-up", loud, 0);
+    sgikbd_control(&k, 0x02 | 0x08, 1000000);          /* a short beep, clicks off */
+    sgikbd_sound(&k, &v, buf, 4000, 8000, 1000000);     /* (0.5 s from the beep's start) */
+    int crossings = 0, last = -1;
+    loud = 0;
+    for (int i = 0; i < 4000; i++) {
+        loud += buf[i] != 0;
+        if (buf[i]) {
+            last = i;
+        }
+        crossings += i && (buf[i] < 0) != (buf[i - 1] < 0) && buf[i] && buf[i - 1];
+    }
+    CHECK("beeper: a short beep lasts 0.2 s (1600 samples)", loud, 1600);
+    CHECK("beeper: ... and ends there", last, 1599);
+    CHECK("beeper: ~2 kHz (crossings in 0.2 s)", crossings >= 790 && crossings <= 810, 1);
+    sgikbd_control(&k, 0x00, 1600000);                 /* clicks on (bit 3 clear) */
+    sgikbd_key(&k, 50, true, 1600000);
+    sgikbd_key(&k, 50, false, 1600000);
+    memset(buf, 0, sizeof(buf));
+    sgikbd_sound(&k, &v, buf, 4000, 8000, 1600000);
+    loud = 0;
+    for (int i = 0; i < 4000; i++) {
+        loud += buf[i] != 0;
+    }
+    CHECK("beeper: a click: 2 ms (16 samples)", loud, 16);
+    sgikbd_control(&k, 0x08, 1700000);                 /* clicks off: a key makes none */
+    sgikbd_key(&k, 50, true, 1700000);
+    memset(buf, 0, sizeof(buf));
+    sgikbd_sound(&k, &v, buf, 4000, 8000, 1700000);
+    loud = 0;
+    for (int i = 0; i < 4000; i++) {
+        loud += buf[i] != 0;
+    }
+    CHECK("beeper: clicks off: no click", loud + (int)k.clicks, 1);
+}
+
 static void test_kbd(void)
 {
     sgikbd_t k;
@@ -1525,6 +1574,7 @@ int main(void)
     test_wd_bus();
     test_escc();
     test_kbd();
+    test_kbd_sound();
     test_lg1();
     test_lg1_frames();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);

@@ -477,6 +477,66 @@ static void reset(void)
     }
 }
 
+/* ---- Sound: the keyboard's beeper (sgikbd_sound(): its beeps and
+ * clicks), 8000 samples a second, a frame's share at a time into the ring
+ * the speaker's task reads (one producer, one consumer). The Indigo's own
+ * audio (the DSP56001) isn't emulated yet. The ring in PSRAM ---- */
+
+#define SGI_AUDIO_HZ    8000
+#define AUDIO_RING      4096            /* (a power of two: half a second) */
+
+static int16_t *s_ring;
+static volatile uint32_t s_ring_head, s_ring_tail;
+static unsigned s_audio_rem;
+static sgikbd_voice_t s_kbd_voice;
+
+static void audio_frame(uint64_t t0_us)
+{
+    if (!s_ring) {
+        s_ring = heap_caps_calloc(AUDIO_RING, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        if (!s_ring) {
+            return;
+        }
+    }
+    s_audio_rem += SGI_AUDIO_HZ;
+    int n = (int)(s_audio_rem / 60);
+    s_audio_rem %= 60;
+    int16_t buf[160];
+    memset(buf, 0, sizeof(buf));
+    sgikbd_sound(&s_mach->kbd, &s_kbd_voice, buf, n, SGI_AUDIO_HZ, t0_us);
+    uint32_t head = s_ring_head;
+    for (int i = 0; i < n && head - s_ring_tail < AUDIO_RING; i++) {
+        s_ring[head++ % AUDIO_RING] = buf[i];
+    }
+    s_ring_head = head;
+}
+
+static void sgi_audio_enable(bool on)
+{
+    (void)on;
+    s_ring_tail = s_ring_head;
+}
+
+static int sgi_audio_render(int16_t *dst, int frames)
+{
+    if (!s_ring) {
+        return 0;
+    }
+    uint32_t tail = s_ring_tail, n = s_ring_head - tail;
+    n = n < (uint32_t)frames ? n : (uint32_t)frames;
+    for (uint32_t i = 0; i < n; i++) {
+        dst[2 * i] = dst[2 * i + 1] = s_ring[(tail + i) % AUDIO_RING];
+    }
+    s_ring_tail = tail + n;
+    return (int)n;
+}
+
+static int sgi_audio_pending(void)
+{
+    return (int)(s_ring_head - s_ring_tail);
+}
+
+
 /* A frame of the 60 Hz screen: the CPU's clocks in it */
 static void run_frame(void)
 {
@@ -489,7 +549,9 @@ static void run_frame(void)
     type_drain();
     input_drain();
     sgi_storage_poll((uint64_t)esp_timer_get_time());
+    uint64_t t0_us = s_mach->cpu.clk / s_mach->clk_us;
     ip12_run(s_mach, s_mach->cpu.clk + clocks);
+    audio_frame(t0_us);
 }
 
 /* 1024 x 768 at 60 Hz: LG1's picture, or the terminal on serial port 1 in
@@ -875,6 +937,10 @@ static const emu_machine_t machine = {
     .console_command = console_command,
     .typing = typing,
     .every_second = every_second,
+    .audio_hz = SGI_AUDIO_HZ,
+    .audio_enable = sgi_audio_enable,
+    .audio_render = sgi_audio_render,
+    .audio_pending = sgi_audio_pending,
 };
 
 void app_main(void)
