@@ -289,3 +289,8 @@ so the runs are the same.
   `exc_taken` beyond a 12-bit offset from s0, and `mips_jit_init()` refused
   (its check).
 - The Tab5: not measured yet.
+- sdlsgi on the Linux PC (the interpreter: a desktop keeps real time
+  anyway, so the gain is its CPU): the LG1 disk to xdm's login, then the
+  build before the wait-loop skip (b319c59) beside this one, each headless
+  on its own copy of the disk, 32 MB: 32% of a core against 3% at the
+  login screen, the same picture.
