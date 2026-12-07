@@ -448,11 +448,20 @@ in the picture's signature, by which the runtimes redraw).
 Left in phase 6 (graphics):
 - The icon views' colours (their 3-3-2 palette segment, the beige dither
   of their background) not checked against a real Indigo.
-- Not emulated: REX's colour compares (COLORCOMP), INITFRAC, LSADVLAST,
-  the antialiased opcodes' weights (drawn plainly), REX revision 0/1's bit
-  16, the Bt479's window mode, the VC1's video timing (60 Hz assumed), the
-  odd XMAP bank (the even one shown for every pixel). Each logs once when
-  software uses it.
+- Not emulated: LSADVLAST, the antialiased opcodes' weights (drawn
+  plainly), REX revision 0/1's bit 16, the Bt479's window mode, the VC1's
+  video timing (60 Hz assumed), the odd XMAP bank's own entries (one table
+  for every pixel). Each logs once when software uses it. Looked at
+  2026-12-07 (docs/hardware.md, "What was left of REX, the XMAPs and the
+  VC1"): INITFRAC is GL's subpixel() off, now emulated (a line's start at
+  AUX1's fraction: only sloped lines move; bongo's, buttonfly's, clock's
+  and gr_osview's pictures unchanged to the pixel); COLORCOMP emulated
+  from REX3's specification (chips_test only: no command seen with it);
+  nothing on the image issues the antialiased opcodes (clock's polysmooth
+  draws plain shaded spans on LG1); the odd XMAP gets the even one's values
+  from the X server and nothing from the kernel; the PROM and the kernel
+  write the VC1's timing once, the same each time. clock runs (its hands
+  in thin dithered spans: not compared with a real Indigo).
 - GL (2026-12-06, the user's request: "lines, shading and GL clipping"):
   buttonfly draws as it should (its bevelled buttons, stroke lettering,
   the flight to a submenu, double-buffered and swapped) and stays clipped
@@ -465,8 +474,8 @@ Left in phase 6 (graphics):
   tumbling solids in RGB (SHADE, RGBMODECMD, DITHER: smooth gradients in
   its borderless 4-bit window, DID mode 0x034F). Not seen in use yet, so
   checked by chips_test only: the clip ID planes (the X server chose
-  rectangles when buttonfly was overlapped), masks 3 and 4. INITFRAC
-  (bongo's spans carry it) isn't emulated. The demos installed are few
+  rectangles when buttonfly was overlapped), masks 3 and 4. INITFRAC:
+  emulated since 2026-12-07 (below). The demos installed are few
   (buttonfly, electropaint, bongo, the colour tools, gr_osview); the rest
   of the demos subsystems aren't on the image.
 - Fixed 2026-12-06: the PIC's graphics DMA (IRIX's Lg1PixelDma(): the

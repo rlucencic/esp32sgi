@@ -732,9 +732,9 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   not stripped; its REX traffic traced under buttonfly]:
   - Base commands (gl_init_wstate()): points 0x30040001, lines 0x30040801,
     polygon spans 0x32040121 (LRQPOLY), characters 0x300405A1, clears
-    0x30040129, pixel writes 0x30240089, reads 0x0004008B; its drawing
-    then runs without INITFRAC (0x30000001, 0x30000941, 0x30000A01,
-    0x32000121).
+    0x30040129, pixel writes 0x30240089, reads 0x0004008B; buttonfly's
+    drawing then runs without INITFRAC (0x30000001, 0x30000941, 0x30000A01,
+    0x32000121): its subpixel(TRUE) (see "What was left of REX" below).
   - Lines (__line()): |dx| > |dy| (x-major) adds XMAJOR | STOPONX and
     writes XSTARTF, YSTARTF, XENDF; else STOPONY and YENDF. MINORSLOPE is
     dy / |dx| (dx / |dy|) plus 256.0 with the slope's sign: sign and
@@ -800,6 +800,55 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     grey, 0x13 white; black 0x12) and 0x20 | c for the cursor (red 0x21,
     white 0x22; rewritten as the cursor changes). The emulator shows the
     pop-up planes and the cursor through those entries (ours, from that).
+- What was left of REX, the XMAPs and the VC1 (2026-12-07) [IRIX: libgl.so,
+  lg1.so, lg1.a; their traffic traced under the desktop, buttonfly,
+  bongo, clock and gr_osview; REX3]:
+  - INITFRAC is GL's subpixel() off: GL's base commands carry it
+    (gl_init_wstate()), subpixel(TRUE) clears it from all seven
+    (gl_clearcmdbit(0x40000)) and subpixel(FALSE) sets it again
+    (gl_setcmdbit()); buttonfly, electropaint and clock call subpixel(TRUE),
+    bongo and gr_osview don't. GL's contexts keep AUX1's FRACTION1:0 at 2
+    (0x2C2, 0x2E6). The emulator: with INITFRAC a line starts at that
+    fraction (2: 0.5) in place of the one written, so vertices sit at their
+    pixels' centres and the steps fall as Bresenham's (ours, from the names
+    and that use). It moves only sloped lines' pixels: spans start at
+    XSTARTI's whole pixels (bongo's, 0x3206C121) and gr_osview's ticks are
+    straight, so none of the pictures changed.
+  - The colour compare: REX3's specification keeps it "for aiding in
+    antialiased color index line drawing" with COMPARE bits src < dest,
+    src = dest, src > dest, ORed [REX3 3.3, DRAWMODE1]. The emulator: with
+    COLORCOMP and without RGBMODECMD a colour-plane pixel is written only if
+    the source compares with what's there as AUX1's COLORCOMPLT, EQ, GT
+    allow (a double-buffered window's nibble against its nibble), before
+    the logic op and the write mask (ours). GL's contexts have LT and EQ
+    set in AUX1 but no command seen carries COLORCOMP.
+  - The antialiased opcodes (4, 5, 6) and AWEIGHT: GL writes AWEIGHT once
+    (gl_rex_init(): 0xDB987642, eight 4-bit weights falling from 13 to 2)
+    and the kernel's context switch keeps it, but no command with those
+    opcodes was seen, and the only programs on the image that ask for
+    smoothing (clock's polysmooth; libInventor's and libshowcase3d's
+    linesmooth) draw on LG1 with DRAW: clock's hands are dithered shaded
+    spans (0x32028121) and lines (0x3002A941). REX3's A_Edge_Top/Bottom
+    describe the scheme (one pixel a step outside the edge, its coverage
+    from the weight table by the minor axis's fraction) [REX3 3.6.2]. The
+    emulator draws them as DRAW and logs it.
+  - The odd XMAP (mode table entries 0x40-0x7F, sys/lg1hw.h's MODE_REG_n_O:
+    the XMAP of the odd pixels): only the X server writes it, once, the
+    same values as the even entries (DIDs 4-8); the kernel's mode changes
+    and buffer swaps write only the even ones (lightSetDisplayMode()). Were
+    that the even pixels' alone, every swap would leave the odd pixels on
+    the old buffer, and GL's double buffering is LG1's ordinary use; so a
+    write of the even entries presumably reaches the odd XMAP too (an
+    inference, not a document's). The emulator keeps one
+    table for every pixel and logs an odd entry written apart from its even
+    one (ours, from that).
+  - The VC1's video timing: the PROM writes the timing table into the
+    VC1's RAM at 0x0800 once; then it and the kernel write only the timing
+    generator's entry pointer (registers 0x00-0x01: 0x8800) and 0x14-0x15
+    (0x1D00), the same values every time. IRIX 5.3 runs LG1 at one mode,
+    1024 x 768 at 60 Hz [NB light.c], and the rate also depends on the
+    clock synthesizer's programming (CFGSEL 2's 15 bytes, the chip not
+    identified). The emulator keeps 60 Hz.
 - IRIX's graphics software is machine-dependent in the distribution: files
   tagged mach(GFXBOARD=LIGHT ...) in eoe1.sw.unix (lg1.a, /usr/gfx/
   gfxinit), eoe1.sw.gfx_lib, x_eoe.sw.Server (Xsgi, lg1.so), x_eoe.sw.eoe

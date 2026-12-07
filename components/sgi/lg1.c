@@ -59,9 +59,10 @@
 #define CMD_LSCONTINUE  0x00002000u     /* the stipple on from where the last command left it */
 #define CMD_RGBMODE     0x00004000u     /* RGBMODECMD: the colour from the red, green and blue registers */
 #define CMD_DITHER      0x00008000u
-#define CMD_COLORCOMP   0x00010000u
+#define CMD_COLORCOMP   0x00010000u     /* a pixel written only if it compares with what's there as AUX1's
+                                           COLORCOMPLT/EQ/GT allow (see pixel_put()) */
 #define CMD_SHADE       0x00020000u     /* the colours stepped by the slopes each pixel */
-#define CMD_INITFRAC    0x00040000u
+#define CMD_INITFRAC    0x00040000u     /* a line's start at AUX1's fraction, not the one written (see line()) */
 #define CMD_LOGICSRC    0x00080000u
 #define CMD_SHADECONTINUE 0x00100000u   /* the colours on from where the last command left them */
 #define CMD_COLORAUX    0x00200000u     /* the pixels from or to RWAUX1 (see span() and host_read()) */
@@ -70,9 +71,8 @@
 #define CMD_ZCONTINUE   0x01000000u
 #define CMD_LRQPOLY     0x02000000u     /* GL's polygon spans (see span()) */
 /* Not emulated (logged once): LSADVLAST (the stipple advanced on a line's
- * last pixel), COLORCOMP (AUX1's colour compares), INITFRAC (GL's commands
- * as it starts carry it, its drawing then doesn't) */
-#define CMD_IGNORED     (CMD_LSADVLAST | CMD_COLORCOMP | CMD_INITFRAC)
+ * last pixel; no command seen with it) */
+#define CMD_IGNORED     (CMD_LSADVLAST)
 #define CMD_UNKNOWN     0x0C000000u
 
 /* XSTATE's top four bits: command bits as the X server sets them there
@@ -85,10 +85,12 @@
 /* AUX1 (sys/lg1hw.h; the kernel's lightAux1Register() sets the buffers:
  * DBLSRC for reading the front, DBLDST0 drawing the front, DBLDST1 the
  * back) */
+#define AUX1_FRACTION   0x003u          /* FRACTION1:FRACTION0, INITFRAC's start fraction (see line()) */
 #define AUX1_DBLDST0    0x004u
 #define AUX1_DBLDST1    0x008u
 #define AUX1_DBLSRC     0x010u
 #define AUX1_DOUBLEBUF  0x020u
+#define AUX1_COMPARE    0x1C0u          /* COLORCOMPLT, EQ, GT: bits 6-8 (see pixel_put()) */
 
 /* The planes AUX2's top bits choose (IRIX's lightSetDestinationPlanes(),
  * its X server's rexClearOverlays(): 2 cleared with logic op 0); 0 none */
@@ -107,7 +109,8 @@
 #define XYWIN_RESET     0x08000800u
 
 /* Unknown registers, logged once each by these bits */
-enum { LOG_PAGE0, LOG_PAGE1, LOG_OUTSIDE, LOG_VC1, LOG_DAC, LOG_GOREAD, LOG_WINDOWS, LOG_LINE, LOG_PLANES };
+enum { LOG_PAGE0, LOG_PAGE1, LOG_OUTSIDE, LOG_VC1, LOG_DAC, LOG_GOREAD, LOG_WINDOWS, LOG_LINE, LOG_PLANES, LOG_ODDXMAP,
+       LOG_RGBCOMP };
 
 static void logf_(lg1_t *g, const char *fmt, unsigned a, unsigned b)
 {
@@ -307,7 +310,23 @@ static void vc1_write(lg1_t *g, int sel, uint8_t v)
         }
         g->vc1_addr++;
         break;
-    case 1: g->vc1_xmap[g->vc1_addr++ & 0x7F] = v; g->vc1_pending = v; g->pal_ver++; break;
+    case 1: {
+        /* The mode table: 0x00-0x3F the even XMAP's (even pixels), 0x40-0x7F
+           the odd one's (sys/lg1hw.h's MODE_REG_n_E and _O). The kernel's
+           buffer swaps write only the even entries, the X server the same
+           value into both: one table shown for every pixel (ours, from
+           that: a write of the even bank reaches the odd pixels too); an odd
+           entry written apart from its even one is logged */
+        unsigned a = g->vc1_addr++ & 0x7F;
+        g->vc1_xmap[a] = v;
+        g->vc1_pending = v;
+        g->pal_ver++;
+        if (a >= 0x40 && g->vc1_xmap[a - 0x40] != v) {
+            note(g, LOG_ODDXMAP, "LG1: the odd XMAP's entry %02X written %02X, the even one's differs (shown: the even one)",
+                 a, v);
+        }
+        break;
+    }
     case 2: {                                           /* (counts on: the PROM's tables) */
         unsigned a = g->vc1_addr++ & (LG1_VC1_RAM - 1);
         g->vc1_pending = v;
@@ -449,6 +468,8 @@ typedef struct {
     bool db;                    /* the colour planes as two 4-bit buffers (AUX1's DOUBLEBUF) */
     uint8_t db_dst;             /* their nibbles written: bit 0 the low one, bit 1 the high one */
     int db_src;                 /* the nibble read (its shift: 0 or 4) */
+    unsigned comp;              /* the colour compare (COLORCOMP): AUX1's bits 8:6 (bit 0 written where the source is
+                                   less than the pixel there, 1 equal, 2 greater); 7 without it */
     int32_t slope[3];           /* the colour slopes (11 fraction bits, as the colours) */
     int row;                    /* the screen row being written (its line key bumped as the drawing leaves
                                    it, and at the end: after its pixels, for the presenter) */
@@ -471,6 +492,14 @@ static void setup(lg1_t *g, draw_t *d, uint32_t c)
     d->db = (g->aux1 & AUX1_DOUBLEBUF) && d->p == PLANES_COLOUR;
     d->db_dst = (uint8_t)(((g->aux1 & AUX1_DBLDST0) ? 1 : 0) | ((g->aux1 & AUX1_DBLDST1) ? 2 : 0));
     d->db_src = (g->aux1 & AUX1_DBLSRC) ? 4 : 0;
+    d->comp = 7;
+    if (c & CMD_COLORCOMP) {
+        if (c & CMD_RGBMODE) {
+            note(g, LOG_RGBCOMP, "LG1: REX's colour compare in RGB mode (not known: written as without it)", 0, 0);
+        } else {
+            d->comp = (g->aux1 & AUX1_COMPARE) >> 6;
+        }
+    }
     d->row = -1;
     for (int k = 0; k < 3; k++) {
         d->slope[k] = slope_of(g->slopecolor[k]);
@@ -553,12 +582,25 @@ static uint8_t pixel_get(const lg1_t *g, const draw_t *d, int x, int y)
     return d->p == PLANES_PUP ? (g->aux[i] & 3) : (g->aux[i] >> 2) & 3;
 }
 
+/* The colour compare (COLORCOMP with AUX1's COLORCOMPLT, EQ, GT): whether
+ * the source s may replace the pixel's d. REX3's specification has the same
+ * compare, its conditions ORed, "for aiding in antialiased color index line
+ * drawing" in colour index mode [REX3 3.3]; LG1's by sys/lg1hw.h's names
+ * alone: LT where the source is less than what's there (ours, from REX3's
+ * COMPARE(0) "src < dest"), on the colour planes' values (a buffer's nibble
+ * with double buffers) before the logic op and the write mask (ours)
+ */
+static inline bool compare_pass(unsigned comp, uint8_t s, uint8_t d)
+{
+    return (comp & (s < d ? 1u : s == d ? 2u : 4u)) != 0;
+}
+
 /* A pixel at drawing coordinates: through XYWIN, the screen masks, the
- * logic op and the write mask. With double buffers the value's low four
- * bits go into the low nibble (DBLDST0), the high one (DBLDST1) or both,
- * each nibble under its four bits of the write mask (ours: GL draws its
- * back buffer so and the swap shows that nibble, see did_mode()). The
- * pop-up and clip ID planes take the low two bits
+ * colour compare, the logic op and the write mask. With double buffers the
+ * value's low four bits go into the low nibble (DBLDST0), the high one
+ * (DBLDST1) or both, each nibble under its four bits of the write mask
+ * (ours: GL draws its back buffer so and the swap shows that nibble, see
+ * did_mode()). The pop-up and clip ID planes take the low two bits
  */
 static void pixel_put(lg1_t *g, draw_t *d, int x, int y, uint8_t s)
 {
@@ -573,15 +615,15 @@ static void pixel_put(lg1_t *g, draw_t *d, int x, int y, uint8_t s)
         if (d->db) {
             uint8_t v = *q;
             for (int k = 0; k < 2; k++) {
-                if (d->db_dst & (1 << k)) {
-                    int sh = 4 * k;
-                    uint8_t m = (uint8_t)((mask >> sh) & 15), dn = (uint8_t)((v >> sh) & 15);
+                int sh = 4 * k;
+                uint8_t m = (uint8_t)((mask >> sh) & 15), dn = (uint8_t)((v >> sh) & 15);
+                if ((d->db_dst & (1 << k)) && compare_pass(d->comp, s & 15, dn)) {
                     uint8_t r = (uint8_t)((dn & ~m) | (logic(d->op, s & 15, dn) & m));
                     v = (uint8_t)((v & ~(15 << sh)) | (r & 15) << sh);
                 }
             }
             *q = v;
-        } else {
+        } else if (compare_pass(d->comp, s, *q)) {
             *q = (uint8_t)((*q & ~mask) | (logic(d->op, s, *q) & mask));
         }
     } else {
@@ -790,6 +832,18 @@ static void line(lg1_t *g, draw_t *d)
     /* without XYCONTINUE from XSAVE (and XSTART's fraction: ours) and YSTART */
     int32_t xs = (c & CMD_XYCONTINUE) ? (int32_t)g->xcur : (int32_t)((g->xsave & 0xFFF) << 15 | (g->xstart & 0x7FFF));
     int32_t ys = (c & CMD_XYCONTINUE) ? (int32_t)g->ycur : (int32_t)g->ystart;
+    if ((c & CMD_INITFRAC) && !(c & CMD_XYCONTINUE)) {
+        /* INITFRAC: the start's fractions AUX1's FRACTION1:FRACTION0 as
+           their top two bits, the rest 0. GL sets it in every command while
+           subpixel() is off (its default; subpixel(TRUE) clears it:
+           gl_clearcmdbit(), gl_setcmdbit() in its libgl) and keeps
+           FRACTION 2 in AUX1 (0x2C2, 0x2E6): vertices at their pixels'
+           centres, the line's steps as Bresenham's (ours, from the names
+           and that use; gr_osview's lines) */
+        int32_t f = (int32_t)(g->aux1 & AUX1_FRACTION) << 13;
+        xs = (xs & ~0x7FFF) | f;
+        ys = (ys & ~0x7FFF) | f;
+    }
     int maj = (int)((xmajor ? xs : ys) >> 15), end = xmajor ? xendi(g) : yendi(g);
     int32_t minor = xmajor ? ys : xs;
     int dir = end >= maj ? 1 : -1;
@@ -831,7 +885,13 @@ static bool next_row(lg1_t *g, uint32_t c, int *x, int *y, int ystep)
  * XMAJOR, or STOPONY without BLOCK. LSPATSAVE keeps the stipple where it
  * is for the commands after it without LSCONTINUE (GL's wide lines: each
  * pass from the same place). The antialiased opcodes draw as DRAW does
- * (ours: their weights not applied)
+ * (ours: their weights not applied). Nothing in IRIX 5.3 was seen to
+ * issue them: GL writes AWEIGHT once (gl_rex_init(): 0xDB987642, eight
+ * 4-bit weights) and the kernel keeps it per context, but its smooth lines
+ * and polygons and the X server draw with DRAW; REX3's specification
+ * describes the scheme (its A_Edge_Top and _Bottom: one pixel a step
+ * outside an edge, its coverage from the weights by the minor axis's
+ * fraction) [REX3 3.6.2]
  */
 static void rex_go(lg1_t *g)
 {

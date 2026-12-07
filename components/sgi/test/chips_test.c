@@ -1247,6 +1247,76 @@ static void test_lg1_gl(void)
     latch_w(0x47F0, 6, 0x00);
 }
 
+/* INITFRAC (a line's start at AUX1's fraction: GL's subpixel() off) and
+ * the colour compare (COLORCOMP, AUX1's LT/EQ/GT; REX3's "for antialiased
+ * color index line drawing"), lg1.c's line() and pixel_put() */
+static void test_lg1_frac_compare(void)
+{
+    rex_w(0x47FC, 0x08000800);                          /* XYWIN: screen positions */
+    rex_w(0x47A8, 0x20000000);                          /* the colour planes, no masks */
+    rex_w(0x08, 0x00FF0000);
+    rex_w(0x78, 0);
+    rex_w(0x38, 7);
+    /* an x-major line from (100, y.0) to x 110, dy/dx 0.5: y.0, y.5, y+1.0,
+       ... from the fraction written; with INITFRAC from y.5 (FRACTION 2) */
+    int ys[3] = { 400, 404, 408 };
+    uint32_t cmds[3] = { 0x30000141, 0x30040141, 0x30040141 }, aux1[3] = { 0x002, 0x002, 0x000 };
+    for (int k = 0; k < 3; k++) {
+        rex_w(0x04, aux1[k]);
+        rex_w(0x00, cmds[k]);
+        rex_w(0x10, f11(100));
+        rex_w(0x20, f11(ys[k]));
+        rex_w(0x18, f11(110));
+        rex_w(0x830, slope(0.5, 15));
+    }
+    CHECK("REX line without INITFRAC: from the fraction written (x 101 still at y 400)",
+          px(101, 400) == 7 && px(101, 401) == 0 && px(102, 401) == 7, 1);
+    CHECK("REX line with INITFRAC: from AUX1's FRACTION (2: y 404.5, so x 101 at 405)",
+          px(100, 404) == 7 && px(101, 404) == 0 && px(101, 405) == 7 && px(103, 406) == 7, 1);
+    CHECK("REX line with INITFRAC and FRACTION 0: from y 408.0", px(101, 408) == 7 && px(101, 409) == 0, 1);
+    rex_w(0x04, 0x002);
+    rex_w(0x00, 0x30040201);                            /* y-major: x's start fraction the same way */
+    rex_w(0x20, f11(500));
+    rex_w(0x10, f11(300.0));
+    rex_w(0x28, f11(510));
+    rex_w(0x830, slope(0.5, 15));
+    CHECK("REX y-major line with INITFRAC: x from 300.5", px(300, 500) == 7 && px(300, 501) == 0 && px(301, 501) == 7, 1);
+    /* the compare: a row of 2, 5 and 9, a fill of 5 over it */
+    rex_w(0x04, 0x000);
+    rect(100, 600, 102, 600, 2, 0x30000329);
+    rect(103, 600, 105, 600, 5, 0x30000329);
+    rect(106, 600, 109, 600, 9, 0x30000329);
+    for (int y = 601; y <= 603; y++) {
+        for (int x = 100; x <= 109; x++) {
+            s_g.vram[y * LG1_WIDTH + x] = px(x, 600);
+        }
+    }
+    rex_w(0x04, 0x100);                                 /* COLORCOMPGT: where the source is greater */
+    rect(100, 600, 109, 600, 5, 0x30010329);
+    CHECK("REX COLORCOMP GT: written where 5 > the pixel, not elsewhere",
+          px(100, 600) == 5 && px(102, 600) == 5 && px(106, 600) == 9 && px(109, 600) == 9, 1);
+    rex_w(0x04, 0x040);                                 /* COLORCOMPLT */
+    rect(100, 601, 109, 601, 5, 0x30010329);
+    CHECK("REX COLORCOMP LT: written where 5 < the pixel", px(100, 601) == 2 && px(106, 601) == 5, 1);
+    rex_w(0x04, 0x080);                                 /* COLORCOMPEQ, with XOR (6): only the 5s change */
+    rect(100, 602, 109, 602, 5, 0x60010329);
+    CHECK("REX COLORCOMP EQ: only equal pixels written (5 ^ 5 = 0)",
+          px(100, 602) == 2 && px(103, 602) == 0 && px(105, 602) == 0 && px(106, 602) == 9, 1);
+    rex_w(0x04, 0x000);
+    rect(100, 603, 109, 603, 5, 0x30010329);
+    CHECK("REX COLORCOMP with none of LT, EQ, GT: nothing written", px(100, 603) == 2 && px(106, 603) == 9, 1);
+    rect(100, 603, 109, 603, 5, 0x30000329);
+    CHECK("REX: AUX1's compare bits alone (no COLORCOMP) don't stop writes", px(100, 603) == 5 && px(106, 603) == 5, 1);
+    /* double buffers: the compare on the buffer's nibble, not the byte */
+    s_g.vram[604 * LG1_WIDTH + 100] = 0x93;
+    s_g.vram[604 * LG1_WIDTH + 101] = 0x17;
+    rex_w(0x04, 0x124);                                 /* DOUBLEBUF, DBLDST0, GT */
+    rect(100, 604, 101, 604, 5, 0x30010329);
+    CHECK("REX COLORCOMP, double buffers: the low nibble compared (3 < 5 written, 7 kept)",
+          px(100, 604) == 0x95 && px(101, 604) == 0x17, 1);
+    rex_w(0x04, 0x000);
+}
+
 /* The presenter's copies (lg1_frames()): what it shows changes only at a
  * retrace and its next pass; a copy it shows stays as it was while the
  * board goes on (a GL buffer swap in the middle of its pass) */
@@ -1564,6 +1634,7 @@ static void test_lg1(void)
     CHECK("REX host read: the second read gives the pixels", rex_r(0x870), 0x10101010);
     CHECK("REX host read: and on", rex_r(0x870), 0x20202020);
     test_lg1_gl();
+    test_lg1_frac_compare();
     /* video off: black */
     latch_w(0x47F0, 6, 0x00);
     lg1_render_line(&s_g, 6, line);
