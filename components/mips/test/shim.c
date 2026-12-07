@@ -126,7 +126,7 @@ uint32_t shim_cp0(shim_t *t, int n) { return mips_cp0_read(&t->cpu, n); }
 void shim_set_cp0(shim_t *t, int n, uint32_t v) { mips_cp0_write(&t->cpu, n, v); }
 /* Status as a whole, read-only bits included (to set up a test) */
 void shim_set_status_raw(shim_t *t, uint32_t v) { t->cpu.status = v; mips_cp0_write(&t->cpu, 12, v); t->cpu.status = v; }
-void shim_set_tlb(shim_t *t, int e, uint32_t hi, uint32_t lo) { t->cpu.tlb[e].hi = hi; t->cpu.tlb[e].lo = lo; t->cpu.tlb_hint[0] = t->cpu.tlb_hint[1] = -1; }
+void shim_set_tlb(shim_t *t, int e, uint32_t hi, uint32_t lo) { t->cpu.tlb[e].hi = hi; t->cpu.tlb[e].lo = lo; mips_tlb_changed(&t->cpu); }
 uint32_t shim_tlb_hi(shim_t *t, int e) { return t->cpu.tlb[e].hi; }
 uint32_t shim_tlb_lo(shim_t *t, int e) { return t->cpu.tlb[e].lo; }
 void shim_set_irq(shim_t *t, int lines) { mips_set_irq(&t->cpu, (uint8_t)lines); }

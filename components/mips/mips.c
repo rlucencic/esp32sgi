@@ -156,7 +156,7 @@ void mips_init_split(mips_t *m, const mips_model_t *model, const mips_bus_t *bus
         m->tlb[i].hi = (0x80000u + (uint32_t)i) << 12;
         m->tlb[i].lo = 0;
     }
-    m->tlb_hint[0] = m->tlb_hint[1] = -1;
+    mips_tlb_changed(m);
     m->ts_e[0] = m->ts_e[1] = -1;
     m->status = MIPS_SR_BEV;
     update_caches(m);
@@ -175,7 +175,6 @@ void mips_reset(mips_t *m)
     m->npc = m->pc + 4;
     m->delay = false;
     m->ld_reg = m->nld_reg = 0;
-    m->tlb_hint[0] = m->tlb_hint[1] = -1;
     update_caches(m);
 }
 
@@ -285,9 +284,38 @@ static int tlb_search(mips_t *m, uint32_t vpn, uint32_t asid)
     return found;
 }
 
-static void tlb_forget(mips_t *m)
+/* ---- The TLB's recent lookups (mips.h) ---- */
+
+static inline uint32_t tlbc_slot(uint32_t vpn)
 {
-    m->tlb_hint[0] = m->tlb_hint[1] = -1;
+    return ((vpn >> 12) ^ (vpn >> 22)) & (MIPS_TLB_CACHE - 1);
+}
+
+void mips_tlb_changed(mips_t *m)
+{
+    for (int i = 0; i < MIPS_TLB_CACHE; i++) {
+        m->tlbc_key[i] = 1;
+    }
+}
+
+/* The entry vpn and asid matched last, still matching them; -1 if none */
+static inline int tlbc_get(const mips_t *m, uint32_t vpn, uint32_t asid)
+{
+    uint32_t s = tlbc_slot(vpn);
+    if (m->tlbc_key[s] == (vpn | asid)) {
+        int e = m->tlbc_e[s];
+        if (tlb_match(m, e, vpn, asid)) {
+            return e;
+        }
+    }
+    return -1;
+}
+
+static inline void tlbc_put(mips_t *m, uint32_t vpn, uint32_t asid, int e)
+{
+    uint32_t s = tlbc_slot(vpn);
+    m->tlbc_key[s] = vpn | asid;
+    m->tlbc_e[s] = (int8_t)e;
 }
 
 /* kuseg and kseg2. A shut-down TLB maps nothing (its translations are
@@ -296,16 +324,13 @@ static void tlb_forget(mips_t *m)
 static bool tlb_translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *cached)
 {
     uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID;
-    int side = acc != ACC_FETCH;
     int e = -1;
     if (!(m->status & MIPS_SR_TS)) {
-        int h = m->tlb_hint[side];
-        if (h >= 0 && tlb_match(m, h, vpn, asid)) {
-            e = h;
-        } else {
+        e = tlbc_get(m, vpn, asid);
+        if (e < 0) {
             e = tlb_search(m, vpn, asid);
             if (e >= 0) {
-                m->tlb_hint[side] = (int8_t)e;
+                tlbc_put(m, vpn, asid, e);
             }
         }
     }
@@ -368,10 +393,10 @@ static inline uint32_t merge(uint32_t w, uint32_t pa, int size, uint32_t v)
 
 /* ---- Looking without side effects (the wait-loop skip) ---- */
 
-/* va's physical address for a fetch (side 0) or a load (1): no exception,
- * the TLB's hints and TS untouched; false where the access would fault, the
- * TLB is shut down or two different entries match */
-static bool peek_translate(const mips_t *m, uint32_t va, int side, uint32_t *pa, bool *cached)
+/* va's physical address: no exception, TS untouched (the recent lookups may
+ * gain it: a cache, no state the CPU shows); false where the access would
+ * fault, the TLB is shut down or two different entries match */
+static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
 {
     if ((int32_t)va < 0) {
         if (m->status & MIPS_SR_KUC) {
@@ -387,9 +412,8 @@ static bool peek_translate(const mips_t *m, uint32_t va, int side, uint32_t *pa,
         return false;
     }
     uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID;
-    int e = m->tlb_hint[side];
-    if (e < 0 || !tlb_match(m, e, vpn, asid)) {
-        e = -1;
+    int e = tlbc_get(m, vpn, asid);
+    if (e < 0) {
         for (int i = 0; i < MIPS_TLB_ENTRIES; i++) {
             if (tlb_match(m, i, vpn, asid)) {
                 if (e >= 0 && (m->tlb[i].hi != m->tlb[e].hi || m->tlb[i].lo != m->tlb[e].lo)) {
@@ -401,6 +425,7 @@ static bool peek_translate(const mips_t *m, uint32_t va, int side, uint32_t *pa,
         if (e < 0) {
             return false;
         }
+        tlbc_put((mips_t *)m, vpn, asid, e);            /* (a cache of lookups: no state the CPU shows) */
     }
     uint32_t lo = m->tlb[e].lo;
     if (!(lo & MIPS_LO_V)) {
@@ -415,7 +440,7 @@ bool mips_peek_insn(const mips_t *m, uint32_t va, uint32_t *insn, uint32_t *pa_o
 {
     uint32_t pa;
     bool cached;
-    if ((va & 3) || !m->bus.peek || !peek_translate(m, va, 0, &pa, &cached)) {
+    if ((va & 3) || !m->bus.peek || !peek_translate(m, va, &pa, &cached)) {
         return false;
     }
     if (pa_out) {
@@ -437,7 +462,7 @@ bool mips_peek_load(const mips_t *m, uint32_t va, int size, uint32_t *value)
     uint32_t pa, w;
     bool cached;
     if ((va & (uint32_t)(size - 1)) || (m->status & MIPS_SR_ISC) || !m->bus.peek ||
-        !peek_translate(m, va, 1, &pa, &cached)) {
+        !peek_translate(m, va, &pa, &cached)) {
         return false;
     }
     const mips_cache_t *c = m->dcur;
@@ -626,8 +651,7 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
         m->context = (m->context & 0x001FFFFCu) | (v & 0xFFE00000u);
         break;
     case 10:
-        m->entryhi = v & HI_MASK;
-        tlb_forget(m);
+        m->entryhi = v & HI_MASK;                       /* (the recent lookups carry their ASID) */
         break;
     case 12: {
         uint32_t s = (m->status & (MIPS_SR_TS | MIPS_SR_PE)) | (v & (SR_WRITABLE | MIPS_SR_CM));
@@ -653,7 +677,6 @@ static void tlb_op(mips_t *m, uint32_t fn)
         int e = (m->index >> 8) & 63;
         m->entryhi = m->tlb[e].hi;
         m->entrylo = m->tlb[e].lo;
-        tlb_forget(m);
         break;
     }
     case 0x02:                          /* TLBWI */
@@ -661,7 +684,7 @@ static void tlb_op(mips_t *m, uint32_t fn)
         int e = fn == 0x02 ? (int)((m->index >> 8) & 63) : (int)mips_random(m);
         m->tlb[e].hi = m->entryhi & HI_MASK;
         m->tlb[e].lo = m->entrylo & LO_MASK;
-        tlb_forget(m);
+        m->tlbc_key[tlbc_slot(m->entryhi & 0xFFFFF000u)] = 1;     /* (a duplicate it makes: the full compare) */
         break;
     }
     case 0x08: {                        /* TLBP */
@@ -1267,7 +1290,7 @@ uint32_t mips_jit_raise(mips_t *m, uint32_t code, uint32_t pcd)
 
 bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
 {
-    return peek_translate(m, va, 0, pa, cached);
+    return peek_translate(m, va, pa, cached);
 }
 #endif
 

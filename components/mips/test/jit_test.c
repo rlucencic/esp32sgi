@@ -447,7 +447,7 @@ int main(int argc, char **argv)
         s.cpu.tlb[9].lo = (DATA_PA + 0x5000) | MIPS_LO_V | MIPS_LO_G;
         s.cpu.tlb[10].hi = 0x00402000u;
         s.cpu.tlb[10].lo = (DATA_PA + 0x6000) | MIPS_LO_G;
-        s.cpu.tlb_hint[0] = s.cpu.tlb_hint[1] = -1;
+        mips_tlb_changed(&s.cpu);
         /* the caches: the I-cache holds the program and the handler, the
            D-cache empty */
         memset(cache_mem, 0, sizeof(cache_mem));

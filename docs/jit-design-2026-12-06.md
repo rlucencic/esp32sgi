@@ -267,3 +267,25 @@ of recent pages (the interpreter gains too); blocks jumping to each other
 D-cache's tag); smaller blocks (shared routines for the calls and exits) and
 a higher heat threshold against the arena's churn; CP0's moves and the TLB
 refill handler.
+
+## The TLB's recent lookups (2026-12-07)
+
+The first of those steps. The two one-entry hints (the last entry a fetch
+and a data access matched) gave way to a table in `mips_t` of 256 recent
+lookups, direct mapped by VPN: each the VPN and ASID looked up and the
+entry that matched, checked against that entry on a hit (it still maps the
+VPN for the ASID). A TLB write empties the slot of the VPN it writes, so a
+duplicate it makes is still found by the full compare (and shuts the TLB
+down as before); EntryHi's ASID needs nothing (the slots carry theirs).
+The interpreter, the side-effect-free peeks and so the translator's PC
+lookup all go through it. A cache of lookups only: no state the CPU shows,
+so the runs are the same.
+
+- Host, the interpreter over the boot, the login and the desktop to 260 s:
+  the same 863,665,234 instructions, final state and pictures as before, in
+  16.8 s instead of 19.4 s (14%); programs.py's TLB cases, jit_test, the
+  machine's tests the same; the translated run to the same desktop.
+- The table sits at `mips_t`'s end: before the translator's fields it moved
+  `exc_taken` beyond a 12-bit offset from s0, and `mips_jit_init()` refused
+  (its check).
+- The Tab5: not measured yet.

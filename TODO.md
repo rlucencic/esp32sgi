@@ -505,9 +505,11 @@ Left in phase 6 (graphics):
   - [x] The translating core's first stage (2026-12-06, `mips_jit*.c`):
     exact against the interpreter (jit_test; IRIX in lockstep with
     SGI_JITEXACT), on the Tab5 (`J 0|1`), but no faster there yet.
-  - [ ] Its next steps (the design doc's list): the TLB through a table of
-    recent pages (23% of the board's core 1 while busy), blocks linked,
-    loads and stores inline, smaller blocks, CP0's moves.
+  - [x] The TLB through a table of recent lookups (2026-12-07; 23% of the
+    board's core 1 while busy before; host 14% faster, the same runs; the
+    Tab5 not measured yet).
+  - [ ] Its next steps (the design doc's list): blocks linked, loads and
+    stores inline, smaller blocks, CP0's moves.
 
 ---
 

@@ -71,6 +71,7 @@ enum {
 /* The TLB */
 #define MIPS_TLB_ENTRIES    64
 #define MIPS_TLB_WIRED      8           /* Random never picks entries 0-7 */
+#define MIPS_TLB_CACHE      256         /* mips_t's table of recent lookups */
 #define MIPS_LO_N       0x00000800u     /* non-cacheable */
 #define MIPS_LO_D       0x00000400u     /* dirty: writable */
 #define MIPS_LO_V       0x00000200u     /* valid */
@@ -172,8 +173,6 @@ typedef struct mips {
     uint8_t irq;                        /* the six interrupt inputs (bit n: Int n), levels */
     uint8_t cpcond;                     /* the CpCond0-3 inputs (bit n) */
     struct { uint32_t hi, lo; } tlb[MIPS_TLB_ENTRIES];
-    int8_t tlb_hint[2];                 /* the last entry an instruction fetch / a data access
-                                           matched (-1: none; forgotten when the TLB or ASID changes) */
 
     mips_cache_t ic, dc;                /* the I- and D-cache */
     mips_cache_t *icur, *dcur;          /* the ones fetches and data use (swapped by SwC) */
@@ -209,6 +208,14 @@ typedef struct mips {
        translated code counts them: the interpreter's runs then compare with
        translated ones of one instruction a block clock for clock */
     bool fetch_hit;
+    /* The TLB's recent lookups (a cache, no state the CPU shows): by VPN,
+       direct mapped, each the VPN and ASID looked up and the entry that
+       matched, checked on a hit; a TLB write empties its VPN's slot (a
+       duplicate it makes is then found by the full compare). Written
+       directly, the TLB needs mips_tlb_changed(). (Last: the fields translated
+       code reaches stay within a 12-bit offset) */
+    uint32_t tlbc_key[MIPS_TLB_CACHE];  /* VPN | ASID (bits 0-5 clear; 1: empty) */
+    int8_t tlbc_e[MIPS_TLB_CACHE];
 } mips_t;
 
 /* The bytes the caches need (the machine provides them, aligned to 4) */
@@ -271,11 +278,13 @@ void mips_set_reg(mips_t *m, int r, uint32_t v);
 /* CP0 register n as MFC0 reads it, as MTC0 writes it */
 uint32_t mips_cp0_read(mips_t *m, int n);
 void mips_cp0_write(mips_t *m, int n, uint32_t v);
+/* After writing m->tlb[] directly (tests): the recent lookups forgotten */
+void mips_tlb_changed(mips_t *m);
 /* Random's value now (63 down to 8, one a clock) */
 uint32_t mips_random(const mips_t *m);
 
-/* Without side effects (no exception, no bus access but bus.peek, the TLB's
- * hints and the caches untouched): the instruction word at va (from the
+/* Without side effects (no exception, no bus access but bus.peek, the caches
+ * untouched; the TLB's recent lookups may gain the page): the instruction word at va (from the
  * I-cache on a hit, else memory) and its physical address; a load of size
  * bytes at va (a D-cache hit, or uncached plain memory). False where the
  * access would fault, miss the D-cache or reach a device
