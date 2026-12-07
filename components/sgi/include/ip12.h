@@ -19,8 +19,9 @@
  * the DSP's SRAM (as memory: the DSP56001 doesn't run, so the PROM finds no
  * audio processor).
  *
- * The Seeq 8003 Ethernet chip (seeq8003.h) with HPC1.5's Ethernet channels,
- * on a segment with no other station (frames leave, none come in).
+ * The Seeq 8003 Ethernet chip (seeq8003.h) with HPC1.5's Ethernet channels:
+ * the frames IRIX sends go to the host (net_send), the host's come in
+ * through ip12_net_receive() (a network of the host's: esp32emu's usernet).
  *
  * The Z85130 ESCCs (escc.h: esp32emu's Z8530 and what the ESCC adds); the
  * keyboard and the mouse (sgikbd.h) on the first one's channels A and B.
@@ -82,6 +83,13 @@ typedef struct {
     /* The clock's time at power-on, Unix seconds (as local time); NULL: a new
        clock, stopped */
     int64_t (*time_now)(void *ctx);
+    /* A frame the Indigo sent onto the Ethernet (destination, source, type,
+       data; no CRC), as its transmit DMA finishes: NULL none (the frames go
+       nowhere). net_buf: IP12_ENET_MAX bytes of the host's where a frame is
+       put together (PSRAM on the Tab5: the machine's own state stays small;
+       a longer frame is dropped) */
+    void (*net_send)(void *ctx, const uint8_t *frame, int len);
+    uint8_t *net_buf;
     void *ctx;
 } ip12_config_t;
 
@@ -94,6 +102,8 @@ typedef enum {
     IP12_RESET_POWER,
     IP12_RESET_SYSRESET,            /* the PIC's CPU control bit 9 (VME SYSRESET) */
 } ip12_reset_t;
+
+#define IP12_ENET_MAX   1514        /* an Ethernet frame's bytes at most (no CRC) */
 
 /* Where the physical address space's 4 MB units of local memory go */
 enum { IP12_UNIT_NONE, IP12_UNIT_RAM, IP12_UNIT_EMPTY };
@@ -138,6 +148,7 @@ typedef struct ip12 {
     uint8_t enet_tx_status, enet_rx_status;     /* the Seeq's last statuses as the HPC latched them */
     uint32_t enet_frame;            /* the frame going out: its bytes so far */
     uint32_t enet_frames;           /* frames sent */
+    uint32_t enet_rx_frames;        /* frames received into memory */
     uint64_t next_event;
     uint64_t next_vblank;           /* the graphics' next vertical retrace (60 Hz) */
     bool vr_pending;                /* the retrace's interrupt latched (local 1 bit 7) */
@@ -170,6 +181,15 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg);
 void ip12_reset(ip12_t *m, ip12_reset_t kind);
 /* Runs until the CPU's clock reaches `until` */
 void ip12_run(ip12_t *m, uint64_t until);
+/* A frame from the Ethernet (destination first, no CRC; under 60 bytes
+ * padded): IP12_NET_TAKEN (in IRIX's next receive buffer), IP12_NET_DROPPED
+ * (not for this station by the Seeq's address match, its receiver or the
+ * interface reset, or no Ethernet frame: gone, as on a real segment),
+ * IP12_NET_BUSY (the receive channel stopped or out of buffers: offer it
+ * again later). Between ip12_run()s, on the machine's thread */
+enum { IP12_NET_TAKEN, IP12_NET_DROPPED, IP12_NET_BUSY };
+int ip12_net_receive(ip12_t *m, const uint8_t *frame, int len);
+
 /* A character into a serial line's receiver (it lands at the line's rate);
  * false if its queue is full
  */

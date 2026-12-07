@@ -56,3 +56,24 @@ void seeq8003_frame_sent(seeq8003_t *s, uint8_t status)
         s->tx_int = true;
     }
 }
+
+bool seeq8003_accepts(const seeq8003_t *s, const uint8_t dst[6])
+{
+    static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    switch (s->rx_cmd >> 6) {
+    case 0:
+        return false;                                   /* the receiver off */
+    case 1:
+        return true;                                    /* every frame */
+    default:
+        if (!memcmp(dst, s->station, 6) || !memcmp(dst, bcast, 6)) {
+            return true;
+        }
+        return (dst[0] & 1) && (s->rx_cmd >> 6) == 3;   /* (multicast: the first bit) */
+    }
+}
+
+void seeq8003_frame_received(seeq8003_t *s, uint8_t status)
+{
+    s->rx_status = (uint8_t)((status & 0x3F) | SEEQ_OLDNEW);
+}

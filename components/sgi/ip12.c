@@ -805,9 +805,25 @@ static void scsi_trace_int(void *ctx, uint8_t status)
  * Transmit descriptors: the byte count (13 bits; 31 the end of a packet, 15
  * an interrupt when done), the buffer (31 the end of the chain), the next
  * descriptor; the channel leaves the next descriptor register at the first
- * one it hasn't done. The segment has no other station (ours, until a host
- * network comes: TODO.md): a frame goes out with no collision, none comes
- * in. The interrupt: INT2's local 0 bit 3 ---- */
+ * one it hasn't done, the current one at the last it did (IRIX's if_ec2
+ * reclaims up to there). A frame goes out at once, with no collision, to
+ * the host (net_send).
+ * Receive descriptors, as IRIX 5.3's if_ec2.o fills and reads them: the
+ * byte count (13 bits: the buffer's size, written back as what's left; 31
+ * set by the driver while the HPC may fill it, cleared when it has), the
+ * buffer (31 the end of the chain), the next. A frame fills one buffer: two
+ * bytes the driver skips, the frame, the Seeq's status byte (IRIX: length =
+ * size - 3 - left, the status after the frame). The channel then sits at
+ * the next descriptor, the current one (0x54) the buffer it filled; after
+ * the chain's end it stops (IRIX restarts it from 0x54's next). The
+ * receive status shows in 0x38 bits 15:8. A frame with no buffer waits
+ * (the host offers it again: ours, no overflow modelled).
+ * The interrupt: INT2's local 0 bit 3, at once after each received frame.
+ * 0x2C delays it (a count of 30 ns; bit 24 set: no delay): IRIX's seeq_init
+ * writes 0x01000000, and ec_rcvint_delay's 13333 (~0.4 ms) only in the
+ * promiscuous mode it falls back to after overflows. Taken for "receive
+ * interrupt off" first, received frames waited for the next interrupt of
+ * another kind: pings of ~1 s. The delay isn't modelled ---- */
 
 #define HPC_ENX_CBUF    (0x0C >> 2)
 #define HPC_ENX_NDBP    (0x10 >> 2)
@@ -816,6 +832,11 @@ static void scsi_trace_int(void *ctx, uint8_t status)
 #define HPC_ENX_CTL     (0x34 >> 2)
 #define HPC_ENR_CTL     (0x38 >> 2)
 #define HPC_EN_RESET    (0x3C >> 2)
+#define HPC_ENR_BC      (0x48 >> 2)
+#define HPC_ENR_CBP     (0x4C >> 2)
+#define HPC_ENR_NDBP    (0x50 >> 2)
+#define HPC_ENR_CDP     (0x54 >> 2)
+#define HDD_RX_HPC      0x80000000u     /* (a receive descriptor's: the HPC may fill it) */
 #define ENX_ACTIVE      0x00400000u
 #define ENR_ACTIVE      0x00004000u
 #define HDD_EOP         0x80000000u
@@ -844,10 +865,20 @@ static void enet_transmit(ip12_t *m)
         r[HPC_ENX_CBUF] = (buf & HDD_EOX) | ((buf + n) & 0x0FFFFFFFu);
         r[HPC_ENX_BC] = 0;
         r[HPC_ENX_NDBP] = next & 0x0FFFFFFFu;
+        if (m->cfg.net_buf && m->enet_frame + n <= IP12_ENET_MAX) {
+            dma_copy(m, buf & 0x0FFFFFFFu, m->cfg.net_buf + m->enet_frame, n, false);
+        }
         m->enet_frame += n;
         if (ctl & HDD_EOP) {                            /* the frame out on the wire */
+            if (m->cfg.net_send && m->cfg.net_buf && m->enet_frame >= 14 && m->enet_frame <= IP12_ENET_MAX) {
+                m->cfg.net_send(m->cfg.ctx, m->cfg.net_buf, (int)m->enet_frame);
+            }
+            /* the HPC reads the Seeq's transmit status at the frame's end
+               (its copy is 0x34's bits 23:16): the Seeq's interrupt ends
+               there. IRIX's if_ec2 enables all four (0x0F) and reads only
+               0x34: a status left unread interrupted for ever (ours) */
             seeq8003_frame_sent(&m->seeq, SEEQ_TXSTAT_GOOD);
-            m->enet_tx_status = SEEQ_TXSTAT_GOOD;
+            m->enet_tx_status = (uint8_t)(seeq8003_read(&m->seeq, 7) & 0x0F);
             m->enet_frames++;
             m->enet_frame = 0;
         }
@@ -859,6 +890,49 @@ static void enet_transmit(ip12_t *m)
         }
     }
     enet_irq(m);
+}
+
+int ip12_net_receive(ip12_t *m, const uint8_t *frame, int len)
+{
+    uint32_t *r = m->hpc_regs;
+    if (len < 14 || len > IP12_ENET_MAX || (r[HPC_EN_RESET] & 0x01) || !seeq8003_accepts(&m->seeq, frame)) {
+        return IP12_NET_DROPPED;
+    }
+    if (!(r[HPC_ENR_CTL] & ENR_ACTIVE)) {
+        return IP12_NET_BUSY;
+    }
+    uint32_t d = r[HPC_ENR_NDBP] & 0x0FFFFFFFu;
+    uint32_t ctl = phys_word(m, d), buf = phys_word(m, d + 4), next = phys_word(m, d + 8);
+    uint32_t size = ctl & 0x1FFF, n = len < 60 ? 60 : (uint32_t)len;
+    if (!(ctl & HDD_RX_HPC) || size < n + 3) {
+        return IP12_NET_BUSY;                           /* (not the HPC's to fill, or too small: ours) */
+    }
+    static const uint8_t zero[60];
+    uint32_t pa = buf & 0x0FFFFFFFu;
+    uint8_t status = SEEQ_RXSTAT_GOOD | SEEQ_RXSTAT_EOF;
+    dma_copy(m, pa, (uint8_t *)zero, 2, true);          /* (the two bytes IRIX skips) */
+    dma_copy(m, pa + 2, (uint8_t *)frame, (uint32_t)len, true);
+    if ((uint32_t)len < n) {
+        dma_copy(m, pa + 2 + (uint32_t)len, (uint8_t *)zero, n - (uint32_t)len, true);
+    }
+    dma_copy(m, pa + 2 + n, &status, 1, true);
+    uint32_t left = size - (n + 3);
+    uint8_t w[4];
+    be_put(w, 4, (ctl & ~(HDD_RX_HPC | 0x1FFFu)) | left);
+    dma_copy(m, d, w, 4, true);
+    r[HPC_ENR_CDP] = d;
+    r[HPC_ENR_CBP] = (buf & HDD_EOX) | ((pa + n + 3) & 0x0FFFFFFFu);
+    r[HPC_ENR_BC] = left;
+    r[HPC_ENR_NDBP] = next & 0x0FFFFFFFu;
+    seeq8003_frame_received(&m->seeq, status);
+    m->enet_rx_status = status;
+    m->enet_rx_frames++;
+    if (buf & HDD_EOX) {
+        r[HPC_ENR_CTL] &= ~ENR_ACTIVE;                  /* (the chain's end: stopped) */
+    }
+    m->enet_pending = true;                             /* (at once: 0x2C's delay not modelled) */
+    enet_irq(m);
+    return IP12_NET_TAKEN;
 }
 
 static uint32_t enet_read(ip12_t *m, uint32_t reg)
@@ -887,7 +961,7 @@ static void enet_write(ip12_t *m, uint32_t reg, uint32_t v)
         }
         return;
     case HPC_ENR_CTL:
-        r[reg] = v & ENR_ACTIVE;                        /* (armed: no frame comes) */
+        r[reg] = v & ENR_ACTIVE;                        /* (armed: the host's frames come in ip12_net_receive()) */
         return;
     case HPC_EN_RESET:
         if (v & 0x01) {                                 /* the chip and both channels */

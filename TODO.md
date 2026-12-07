@@ -177,12 +177,12 @@ Do not claim full SGI graphics hardware compatibility until verified.
 
 ## 9. Networking
 
-- [ ] Implement Ethernet controller emulation.
+- [x] Implement Ethernet controller emulation. (the IP12's Seeq 8003, 2026-12-07)
 - [ ] Implement MAC addressing.
 - [ ] Implement packet transmission and reception.
-- [ ] Investigate host networking integration.
+- [x] Investigate host networking integration. (usernet, a NAT in user mode)
 - [ ] Support TAP networking where practical.
-- [ ] Test TCP/IP networking under IRIX.
+- [x] Test TCP/IP networking under IRIX. (IRIX 5.3, 2026-12-07)
 
 Networking should not be required for the initial firmware boot milestone.
 
@@ -492,8 +492,16 @@ Left in phase 6 (graphics):
 - [ ] Graphics acceleration research.
 
 ### Phase 7 — Networking and optimization
-- [ ] Ethernet.
-- [ ] Host networking.
+- [x] Ethernet. (2026-12-07: the Seeq 8003 and HPC1.5's channels as
+  IRIX 5.3's if_ec2.o drives them: frames out to the host, the host's into
+  IRIX's receive ring; t_enet, ten planted bugs caught; docs/hardware.md)
+- [x] Host networking. (2026-12-07, the user's choice of a NAT over a TAP:
+  esp32emu's usernet in sgi_host (`SGI_NET`) and sdlsgi (the Network row);
+  IRIX 5.3 at 192.0.2.15 pings the gateway (11 ms), takes the default route
+  from RIP, resolves names through the PC and reaches the internet (HTTP
+  200 from example.com), telnet both ways through a forward:
+  docs/irix-install.md. Not on the Tab5 yet: usernet over lwIP and WiFi;
+  no TAP)
 - [x] Performance profiling. (2026-12-06, docs/jit-design-2026-12-06.md:
   the Tab5's interpreter ~200 P4 clocks an instruction, spread over the
   whole path; `SGI_OPSTAT`: ~94% of IRIX's boot was its idle loop)

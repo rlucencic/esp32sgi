@@ -384,9 +384,59 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   carry an OWN bit (30); 0x3C bit 1 reads the interrupt pending and a 1
   written clears it; NetBSD's reset writes 3 then 0, the PROM and sash 5
   then 4 (bit 2: NetBSD "external loopback", MAME "normal": a
-  contradiction, not modelled) [NB if_sq.c, hpcreg.h; PROM]. Emulated as a
-  segment with no other station: frames go out with no collision, none
-  arrive (ours, until a host network: TODO.md).
+  contradiction, not modelled) [NB if_sq.c, hpcreg.h; PROM].
+- Ethernet as IRIX 5.3's own driver uses it (`/usr/cpu/sysgen/IP12boot/
+  if_ec2.o`, disassembled 2026-12-07; its master.d says "SGI
+  Hollywood/Magnum ethernet driver"). Descriptors are 16 bytes (the
+  fourth word the driver's mbuf). Receive: the driver gives a buffer to
+  the HPC by setting bit 31 of the descriptor's first word, the byte count
+  1586 (`ec_reset`, the refill in `if_ecintr`), and takes bit 31 clear as
+  filled; the end of the chain is bit 31 of the buffer word, moved to the
+  newest buffer at each refill. The buffer the HPC fills starts 24 bytes
+  into the mbuf's data and the frame at 26: two bytes skipped; the frame's
+  length is 1583 less the byte count left (so size - 3 - left: the two
+  bytes and the status byte), the Seeq's status byte right after the frame
+  (bit 5 good, else 3 short, 2 dribble, 1 CRC, 0 overflow). A frame under
+  14 bytes is padded with zeros and counted an error. When the channel has
+  stopped (0x38 bit 14 clear) the driver reads 0x54, the current
+  descriptor, and restarts from its next one (0x50, then 0x38 = 0x4000);
+  if 0x54 isn't the last one it refilled it marks that one empty (byte
+  count 1583, bit 31 clear) first, a frame cut short. 0x3C bit 3 (the
+  receive buffer overflow) gets a message and is written back as 0xC. The
+  receive command it writes with each restart: 0x3E (every receive
+  interrupt but overflow's) and the match mode. 0x2C gets
+  `ec_rcvint_delay` (13333, "delay * 30ns to recv intrpt == .4ms").
+  Transmit: the driver sets bit 30 of each descriptor it queues (and
+  clears it as it reclaims them), bits 31 (end of packet) and 15
+  (interrupt) and the buffer word's bit 31 (end of chain) on a frame's
+  last descriptor, clearing the end of chain and the interrupt of the one
+  before; it starts the channel (0x10, 0x20, 0x24, then 0x34 = 0x400000)
+  only while it's stopped. Reclaiming: from 0x20 (the current descriptor),
+  the frame it's part of to its end of packet, every queued descriptor
+  before that is done; a descriptor without bit 30 there stops the walk
+  (0x34 = 0, 0x10 at it). Collisions: `enet_collision` on the IP12
+  (registers 0 and 1 read as a count only for an 80C03).
+- Emulated (2026-12-07): a frame goes out whole when the descriptor with
+  the end of packet is done (`net_send`; the Seeq's status 0x08, sent,
+  read at once by the HPC into 0x34: IRIX's 8003 setting turns on all four
+  transmit interrupts (TX command 0x0F, `seeq_init`) and it never reads
+  the Seeq's status registers but in `idbg_ec2_dump`, so a status left
+  unread held the interrupt for ever: an interrupt storm once IRIX's
+  network came up, 2026-12-07);
+  one comes in through `ip12_net_receive()` into the buffer at 0x50 as
+  above (two zero bytes, the frame padded to 60, the status 0x30: good,
+  end of frame), bit 31 cleared, the count left written back, 0x54 at it,
+  0x50 at the next, the channel stopped after the end of the chain, 0x38's
+  bits 15:8 the status, the interrupt at once (0x2C is its delay, bit 24
+  set: none, IRIX's normal setting; taken for "off" at first, pings came
+  back after ~1 s, 2026-12-07); the Seeq's status register read at
+  once (the HPC writes it after the frame, so it can't stay unread and
+  discard the next one: ours). A frame with no buffer waits for the host
+  to offer it again; no overflow modelled, no delay (0x2C's count).
+- 0x2C, the receive interrupt's delay: IRIX's `seeq_init` writes
+  0x01000000 (no delay); `if_ecintr` writes `ec_rcvint_delay` (13333, x 30
+  ns ~0.4 ms) only in the promiscuous mode it takes after too many
+  overflows [if_ec2.o; master.d/if_ec2's comment].
 - 0x130-0x13F: the parallel port's external registers (NetBSD's
   HPC1_LPT_DEVREGS at 0x132, one byte) [NB hpcreg.h]; IRIX 5.3's kernel
   writes 0x1FB80135 (0, then 3) at boot. Emulated as byte latches (ours: no
@@ -952,11 +1002,15 @@ RealityEngine with MCO, Crimson Extreme & Challenge M only".)
   register and ACK held.
 - **Seeq 8003 EDLC** (IP12) and **80C03** (IP22/IP24): eight byte registers:
   0-5 station address (write), 6 RX command (write: interrupt enables, 7:6
-  match mode 0 off, 1 all, 2 station/broadcast, 3 + multicast) / RX status
+  match mode 0 the receiver off, 1 every frame, 2 the station's address or
+  broadcast, 3 also multicast: the first bit of the destination) / RX status
   (read: 0 overflow, 1 CRC, 2 dribble, 3 short, 4 end of frame, 5 good, 7
   old/new), 7 TX command (0 underflow, 1 collision, 2 16 collisions, 3
   success interrupt enables) / TX status (the same bits, 7 old/new) [SEEQ;
-  NB dev/ic/seeq8003reg.h]. The 80C03 adds register banks selected by TX
+  NB dev/ic/seeq8003reg.h]. The receive status register holds a "frame
+  of interest"'s status (one whose bits the RX command enables) until it's
+  read; a frame ending meanwhile is discarded (RxDC, the FIFO cleared)
+  [SEEQ p. 4-6]. The 80C03 adds register banks selected by TX
   command bits 6:5 (bank 1 multicast hash bytes 0-5; bank 2 hash 6-7, TX
   control, configuration) [NB seeq8003reg.h].
 - **8254**: three 16-bit counters and a control word (7:6 counter or 3

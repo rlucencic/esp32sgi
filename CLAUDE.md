@@ -40,7 +40,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 - NVS namespace `sgi`: `model`, `ram_mb`, `nvram` (the 93CS56's 256 bytes);
   `sgidisks` the drives' images (esp32emu's disks.c).
 - Needs esp32emu's `z8530`, `term`, `scsi` and `diskspace` components
-  (shared with esp32sun).
+  (shared with esp32sun); sgi_host and sdlsgi also `usernet`.
 - The keyboard goes to what the screen shows (2026-12-05, decided here):
   with LG1 (the setup's Graphics row, the default) the screen is LG1's
   picture and the keys the Indigo's keyboard's; without, a terminal on
@@ -62,7 +62,9 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   trace hook, ~2x), SGI_GFX (LG1), SGI_CONSOLE=g|d (the NVRAM's console),
   SGI_SHOT=<prefix>, SGI_SHOT_EVERY=<ms> (LG1's picture as PPM),
   SGI_KTYPE=<ms>:<text>;... (typed on the Indigo's keyboard),
-  SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;..., SGI_OPSTAT=<from>[:<to>] ms (each
+  SGI_MOUSE=<ms>:<dx>:<dy>:<buttons>;..., SGI_NET=1|<port>:<IRIX's port>,...
+  (the Ethernet on esp32emu's usernet, machine time kept to real time;
+  docs/irix-install.md), SGI_OPSTAT=<from>[:<to>] ms (each
   opcode's share, the segments, exceptions, the hottest PCs: what the CPU
   spends its instructions on), SGI_NOWAIT (no wait-loop skip), SGI_NOJIT (the
   translating core off; it runs with SGI_FAST only), SGI_JITARENA=<KB>,
@@ -102,7 +104,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
 |---|---|
 | `main/main.c` | The Indigo as an `emu_machine_t`: memory (two 8 MB banks in PSRAM), the PROM from its partition, the NVRAM in NVS (its console following the Graphics row), the screen LG1's picture (its rows by their keys) or a terminal on serial port 1 (esp32emu's `term`), the keyboard to what's shown (the Indigo's keyboard through `sgikbd_from_hid()`, or the terminal), the mouse and the touchpad the Indigo's mouse, the console's `T` (typed into what's shown), `Y` (port 1's output), `V` (the other view), `K`, `M`, `H` (the emulation held: a still picture for `L`), `C 0|1` (LG1's copies for the presenter off, as before, or on), `J [0|1]` (the translating core off or on, its counts), the SCSI drives (the disks page, `sgi_storage.c`), status |
 | `main/settings.c` | NVS `sgi`: the model, the memory (16 MB on the Tab5), the graphics (`gfx`: 0 none, 1 LG1) |
-| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (Ethernet: a segment with no other station), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
+| `components/sgi/` | The workstations: `sgi.c` (models, PROMs: the byte order, MAME's dumps and nekochan's copy by CRC-32); `ip12.c` the IP12 (the bus and memory map, the PIC and its banks, INT2, HPC1.5, interrupts, time, resets; every decision there and in docs/hardware.md); its chips, no machine in them: `pit8254.c`, `dp8573.c`, `eeprom93cs56.c` (the NVRAM), `wd33c93.c` (the SCSI chip as an initiator on esp32emu's targets), `seeq8003.c` (the Ethernet chip: its address match; HPC1.5's channels in ip12.c, frames to the host's `net_send` and in through `ip12_net_receive()`: esp32emu's usernet in sgi_host and sdlsgi), `escc.c` (the Z85130 ESCC: esp32emu's Z8530 with WR7', the transmit FIFO, local loopback), `sgikbd.c` (the keyboard and mouse: keyboard(7), mouse(7)), `lg1.c` (LG1: REX, the VC1, the Bt479; its memory the host's, PSRAM on the Tab5); `sgi_drives.c` (the drives SGI fitted: INQUIRY strings, geometry), `sgi_storage.c` (the drives on image files, both hosts: their free space through esp32emu's diskspace, IRIX's memory for the Free RAM row), `irix_kernel.c` (/unix's ECOFF symbols physmem, freemem, maxmem from the boot disk's EFS); `host/` sgi_host; `test/` |
 | `components/mips/` | The CPU: `mips.c` (MIPS I, both delay slots, the R3000A's CP0, TLB, exceptions, the caches as tag/valid/data per word with IsC/SwC), `mips_wait.c` (the wait-loop skip: a loop that only reads memory and comes back to its start unchanged passes the rest of `mips_run()`'s slice without the CPU; on when the bus has `peek`: IRIX's idle loop), `mips_jit.c`/`mips_jit_rv.c`/`rv.h` (the translating core, MIPS_JIT builds: the Tab5 and the host's tests; blocks into RISC-V in a PSRAM arena, linked to each other; loads and stores (SB/SH/SW) through routines with the TLB's recent lookups and the D-cache inline, stores into the bus's RAM (`mips_bus_t.ram`: the IP12's units, no wait states, its memory bus's last word) directly; LWL/LWR/SWL/SWR, devices and pages with code through the interpreter's own code; docs/jit-design-2026-12-06.md), `mips_fpu.c` (the R3010 through the host's IEEE arithmetic and `<fenv.h>`; UnImp for what it leaves to the kernel), `mips_dis.c` (LLVM's syntax); the machine through callbacks with physical addresses; `test/`. Its decisions: docs/plan.md "The CPU"; undefined cases decided: docs/hardware.md |
 | `tools/` | `irix_install.py` (IRIX onto a blank disk: fx, inst, the first boot; `--stage gfx` the graphics subsystems on an installed disk), `sgi_expect.py` (sgi_host as a terminal), `efs.py` (files on an IRIX disk's or CD's EFS: ls, cat, find) |
 | `docs/` | The plan, the hardware reference, `irix-install.md` |
@@ -212,6 +214,14 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   could be hurt. In 2e0840d's build mips_jit_run() happened to reload s8
   before its next use (objdump), so nothing broke yet. The prologue now
   keeps s0-s11; a new register in generated code goes into its saves.
+- **A chip's interrupt that only its status read ends needs a reader**
+  (2026-12-07): the Seeq's transmit interrupt ends when its status
+  register is read; IRIX enables it (0x0F) but reads only the HPC's copy
+  in 0x34, never the Seeq. Modelled without the HPC's read, the interrupt
+  stayed up once IRIX's network started: 301 s of machine time in 8 min,
+  INT2 local 0 bit 3 pending and enabled. Check who reads a status
+  register in the OS's driver before deciding when an interrupt ends;
+  test it with the OS's own settings (t_enet now sets 0x0F).
 - **Plant the bug a check guards against: the test may never reach it**
   (2026-12-07): jit_test's read-only TLB page was never written (base
   0x00400F00, offsets of +-256 stop at 0x00400FFF), so translated stores

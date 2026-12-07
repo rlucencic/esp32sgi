@@ -73,6 +73,57 @@ static void tx(void *ctx, int line, uint8_t byte)
     }
 }
 
+/* The Ethernet (t_enet): the frames the machine sends; between slices of
+ * the run, the answers to its first */
+static uint8_t s_net_buf[IP12_ENET_MAX], s_sent[IP12_ENET_MAX];
+static int s_sent_len, s_sent_n, s_net_rc[5], s_net_offered;
+static void (*s_between)(void);
+
+static void net_send(void *ctx, const uint8_t *frame, int len)
+{
+    (void)ctx;
+    memcpy(s_sent, frame, (size_t)len);
+    s_sent_len = len;
+    s_sent_n++;
+}
+
+static void enet_answer(void)
+{
+    if (s_sent_n == 2 && s_net_offered == 1) {        /* (the receiver off now) */
+        s_net_offered = 2;
+        uint8_t f[60];
+        memset(f, 0xFF, sizeof(f));
+        s_net_rc[4] = ip12_net_receive(&s_m, f, 60);
+        return;
+    }
+    if (s_sent_n != 1 || s_net_offered) {
+        return;
+    }
+    s_net_offered = 1;
+    static const uint8_t station[6] = { 0x08, 0x00, 0x69, 0x12, 0x34, 0x56 };
+    static const uint8_t other[6] = { 0x08, 0x00, 0x69, 0x00, 0x00, 0x01 };
+    static const uint8_t peer[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    uint8_t f[100];
+    for (int i = 0; i < 100; i++) {
+        f[i] = (uint8_t)i;
+    }
+    memcpy(f, other, 6);                                /* another station's */
+    memcpy(f + 6, peer, 6);
+    f[12] = 0x08;
+    f[13] = 0x06;
+    s_net_rc[0] = ip12_net_receive(&s_m, f, 42);
+    memset(f, 0xFF, 6);                                 /* a short broadcast */
+    s_net_rc[1] = ip12_net_receive(&s_m, f, 42);
+    memcpy(f, station, 6);                              /* the station's */
+    f[12] = 0x08;
+    f[13] = 0x00;
+    for (int i = 14; i < 100; i++) {
+        f[i] = (uint8_t)(i * 3);
+    }
+    s_net_rc[2] = ip12_net_receive(&s_m, f, 100);
+    s_net_rc[3] = ip12_net_receive(&s_m, f, 100);      /* no buffer left */
+}
+
 /* BREAK ends a test PROM */
 static void hook(mips_t *cpu)
 {
@@ -91,7 +142,8 @@ static void hook(mips_t *cpu)
 static void machine(bool with_hook)
 {
     ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .log = quiet, .serial_tx = tx, .cache_mem = s_cache,
-                          .sram = s_sram };
+                          .sram = s_sram, .net_send = net_send, .net_buf = s_net_buf };
+    s_sent_n = s_net_offered = 0;
     ip12_memory_banks(16, cfg.bank_mb);
     for (int i = 0; i < 3; i++) {
         if (cfg.bank_mb[i]) {
@@ -149,7 +201,13 @@ static bool run(const char *dir, const char *name)
     s_done = false;
     uint64_t end = 2000ull * 1000 * s_m.clk_us;
     while (!s_done && s_m.cpu.clk < end) {
-        ip12_run(&s_m, end);
+        if (s_between) {                                /* (in slices of a millisecond) */
+            uint64_t t = s_m.cpu.clk + 1000ull * s_m.clk_us;
+            ip12_run(&s_m, t < end ? t : end);
+            s_between();
+        } else {
+            ip12_run(&s_m, end);
+        }
     }
     uint32_t checks = mips_reg(&s_m.cpu, 22), failed = mips_reg(&s_m.cpu, 23);
     printf("%-6s %2u checks, %u failed", name, (unsigned)checks, (unsigned)failed);
@@ -305,6 +363,22 @@ int main(int argc, char **argv)
     }
     check(written, "SCSI: block 3 written by DMA from memory");
     check(s_disk[4 * 512] == 4, "SCSI: block 4 untouched");
+    s_between = enet_answer;
+    run(dir, "enet");
+    s_between = NULL;
+    {
+        bool frame = s_sent_n == 2 && s_sent_len == 60 && s_sent[0] == 0xFF && s_sent[5] == 0xFF && s_sent[6] == 0x08 &&
+                     s_sent[11] == 0x56 && s_sent[12] == 0x08 && s_sent[13] == 0x06;
+        for (int i = 14; i < 60 && frame; i++) {
+            frame = s_sent[i] == i;
+        }
+        check(frame, "Ethernet: the frame sent, its bytes from the descriptor's buffer");
+        check(s_net_rc[0] == IP12_NET_DROPPED, "Ethernet: a frame for another station dropped");
+        check(s_net_rc[1] == IP12_NET_TAKEN && s_net_rc[2] == IP12_NET_TAKEN, "Ethernet: broadcast and station frames taken");
+        check(s_net_rc[3] == IP12_NET_BUSY, "Ethernet: no buffer left: offered again later");
+        check(s_m.enet_rx_frames == 2, "Ethernet: two frames received");
+        check(s_net_rc[4] == IP12_NET_DROPPED, "Ethernet: the receiver off: a broadcast dropped");
+    }
     {
         static lg1_t gfx;                               /* the graphics DMA's: an LG1 */
         uint8_t *gmem = malloc(LG1_MEM_BYTES);

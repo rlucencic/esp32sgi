@@ -64,6 +64,13 @@
  *                      a move every 100 ms) a move of c counts, |c| > 4,
  *                      takes the pointer 2c - 4 pixels; it starts at
  *                      (511, 383)
+ *   SGI_NET=1          the Ethernet on esp32emu's usernet (192.0.2.0/24: the
+ *                      gateway 192.0.2.2 is this PC's 127.0.0.1 and the way
+ *                      out, DNS at .3; IRIX's own 192.0.2.1 fits);
+ *                      SGI_NET=<host port>:<guest port>[,...] also forwards
+ *                      this PC's ports (127.0.0.1 only) to IRIX's. The
+ *                      machine then never runs ahead of real time (IRIX's
+ *                      timers, TCP's and routed's, against the PC's)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
@@ -80,11 +87,70 @@
 #include <unistd.h>
 #include "ip12.h"
 #include "sgi_drives.h"
+#include "usernet.h"
 #ifdef MIPS_JIT
 #include "mips_jit.h"
 #endif
 
 static ip12_t s_m;
+
+/* ---- The Ethernet on usernet (SGI_NET) ---- */
+
+static usernet_t *s_net;
+static uint8_t s_net_buf[IP12_ENET_MAX];
+
+static void net_send(void *ctx, const uint8_t *frame, int len)
+{
+    (void)ctx;
+    usernet_from_guest(s_net, frame, len);
+}
+
+static void net_log(void *ctx, const char *text)
+{
+    (void)ctx;
+    fprintf(stderr, "%s\n", text);
+}
+
+/* Between slices: the sockets, then the frames the Indigo has buffers for */
+static void net_run(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    usernet_poll(s_net, (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000));
+    const uint8_t *f;
+    int n;
+    while ((n = usernet_peek(s_net, &f)) > 0 && ip12_net_receive(&s_m, f, n) != IP12_NET_BUSY) {
+        usernet_pop(s_net);
+    }
+}
+
+static bool net_start(const char *spec)
+{
+    usernet_config_t nc = { .loopback_only = true, .log = net_log };
+    for (const char *p = spec; *p && strchr(p, ':') && nc.nfwd < USERNET_FORWARDS;) {
+        unsigned h, g;
+        if (sscanf(p, "%u:%u", &h, &g) != 2 || !h || h > 65535 || !g || g > 65535) {
+            fprintf(stderr, "SGI_NET: %s: not <host port>:<guest port>[,...]\n", spec);
+            return false;
+        }
+        nc.fwd[nc.nfwd].host_port = (uint16_t)h;
+        nc.fwd[nc.nfwd++].guest_port = (uint16_t)g;
+        p = strchr(p, ',');
+        if (!p) {
+            break;
+        }
+        p++;
+    }
+    s_net = usernet_new(&nc);
+    if (!s_net) {
+        fprintf(stderr, "SGI_NET: no network\n");
+        return false;
+    }
+    for (int i = 0; i < nc.nfwd; i++) {
+        fprintf(stderr, "network: 127.0.0.1:%u -> IRIX's port %u\n", nc.fwd[i].host_port, nc.fwd[i].guest_port);
+    }
+    return true;
+}
 static uint8_t s_prom[IP12_PROM_BYTES];
 static uint16_t s_nvram[IP12_NVRAM_WORDS];
 static uint8_t *s_bank[IP12_BANKS];
@@ -792,6 +858,13 @@ int main(int argc, char **argv)
     }
     ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .sram = s_sram, .log = logger, .serial_tx = serial_tx,
                           .time_now = host_time };
+    if ((e = getenv("SGI_NET")) && *e && strcmp(e, "0")) {
+        if (!net_start(e)) {
+            return 1;
+        }
+        cfg.net_send = net_send;
+        cfg.net_buf = s_net_buf;
+    }
     if (getenv("SGI_GFX")) {
         s_gfx = calloc(1, sizeof(*s_gfx));
         lg1_init(s_gfx, malloc(LG1_MEM_BYTES), logger, NULL);
@@ -927,6 +1000,19 @@ int main(int argc, char **argv)
             }
         }
         keyboard_run(s_m.cpu.clk, &to);
+        if (s_net) {                                    /* (frames between slices of 10 ms of machine time) */
+            net_run();
+            struct timespec tn;
+            clock_gettime(CLOCK_MONOTONIC, &tn);
+            double real_ms = (double)(tn.tv_sec - t0.tv_sec) * 1000.0 + (double)(tn.tv_nsec - t0.tv_nsec) / 1e6;
+            double ahead = (double)s_m.cpu.clk / (1000.0 * s_m.clk_us) - real_ms;
+            if (ahead > 1.0) {                          /* (not ahead of real time: a moment's wait) */
+                usleep((useconds_t)((ahead < 10.0 ? ahead : 10.0) * 1000.0));
+                continue;
+            }
+            uint64_t slice = s_m.cpu.clk + 10ull * 1000 * s_m.clk_us;
+            to = slice < to ? slice : to;
+        }
         if (shot_prefix && shot_every > 0) {
             uint64_t at = (uint64_t)(next_shot * 1000.0 * s_m.clk_us);
             if (at <= s_m.cpu.clk) {

@@ -157,3 +157,32 @@ it happens and on SIGUSR1; the three runs after it didn't meet it.
   IRIX's interrupt handler reads the interrupted instruction through k0
   (mips.c now fetches first, as the R3000's pipeline does).
 - The clock showed 1920: IRIX 5.3 counts the DP8573A's year from 1970.
+
+## The network (2026-12-07)
+
+The Ethernet (the Seeq 8003 and HPC1.5's channels) is on esp32emu's
+usernet: a NAT in user mode on the host, 192.0.2.0/24. sgi_host:
+`SGI_NET=1` (or `SGI_NET=2323:23` to forward the PC's 127.0.0.1:2323 to
+IRIX's telnet); sdlsgi: the Network row (on by default; 2323 to telnet,
+`SDLSGI_FORWARDS` for others). Not on the Tab5 yet.
+
+IRIX 5.3 keeps its Ethernet down while its host name has the factory
+address ("IRIS's Internet address is the default. Using standalone
+network mode."): give IRIS another one on the network, then restart the
+network (or reboot), as root:
+
+```sh
+sed 's/^192.0.2.1[^0-9]/192.0.2.15 /' /etc/hosts > /tmp/h; cp /tmp/h /etc/hosts
+/etc/init.d/network stop; /etc/init.d/network start
+echo nameserver 192.0.2.3 > /etc/resolv.conf      # names through the PC's resolver
+```
+
+Then nothing more: routed takes the default route from usernet's RIP
+announcements (`netstat -rn`: default 192.0.2.2), 192.0.2.2 is the PC
+(its 127.0.0.1), everything off the network goes out through the PC.
+Checked on sgi_host and sdlsgi (2026-12-07): `ping 192.0.2.2` (11 ms),
+`telnet example.com 80` and `HEAD /` (HTTP/1.1 200 OK from the
+internet), telnet from IRIX to a server on the PC, and from the PC into
+IRIX's telnetd through the forward (root's login, `uname -a`). ICMP
+beyond the gateway isn't forwarded: ping the internet doesn't answer,
+TCP and UDP do.
