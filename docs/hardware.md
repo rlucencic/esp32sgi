@@ -451,9 +451,73 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   to SRAM word 0, a program copied into the SRAM (from 0x8000 and split
   across 0x8000 + n and 0x18000 + n), 8 to 0x1B0, 50 ms, then SRAM word 0
   (24 bits) must read 1 or 2 and word 1's bit 7 clear (its low byte the
-  revision) for hinv's "Audio processor" (0xBFC02440) [PROM]. With the SRAM
-  as memory and no DSP running, word 0 keeps the PROM's 0xFFFFFF: no audio
-  processor, as the emulator has it.
+  revision) for hinv's "Audio processor" (0xBFC02440) [PROM]. Without a DSP
+  (an ip12_config_t with none) word 0 keeps the PROM's 0xFFFFFF: no audio
+  processor. With one: "The DSP56001" below.
+- **The DSP56001** (2026-12-07; esp32emu's dsp56k core, ip12.c's "The
+  DSP56001" with every decision; how IRIX 5.3 and the PROM drive it, read
+  from their code: docs/dsp-irix-2026-12-07.md):
+  - The SRAM: one 32-bit word a 24-bit word to the CPU (0x1FBE0000); in all
+    the DSP's external space (A15 not decoded: ours), Y: straight (Y:$8000
+    = word 0) and X:/P: with A14 inverted (P:$E000 = word $2000), as
+    dsploader's getsgiaddress() maps .LOD addresses; Y:$FFC0-$FFFF I/O.
+  - The registers at 0x1FB80180 + 4i are Y:$FFE0 + i to the DSP; most are
+    one register both sides use, but 0x1A0/0x1A4 (the CPU's interrupt
+    status and mask) and Y:$FFE8/$FFE9 (the DSP's) can't be the same: the
+    CPU sets its mask to 6 and the DSP its own to $E1, each after the
+    other. Status bits clear when 0 is written to them (both drivers write
+    ~bit). The CPU's interrupt: INT2 local 1 bit 4 [IP12.h VECTOR_DSP 12].
+  - The DSP's interrupt sources as hdsp.lod's IRQA dispatcher needs them: a
+    DMA's end, the CPU's read of HANDTX, INTPOL bit 7 rising (the program
+    writes 0 then $80 to give way to its scheduler: inferred, nothing else
+    writes INTPOL). Not modelled: bit 6 (no source anyone uses).
+  - COUNTER: the DSP's clocks / 512 (39 kHz, ours: the real rate isn't
+    known, and hdsp.lod measures it against its own clock for its 1 ms
+    rounds, so any rate works). A poll (the same instruction reading it
+    again with no other I/O between) waits for the next tick: the main
+    loop's wait comes to ~40 turns a round instead of ~1000.
+  - The DMA: DMAWDCNT words between the physical byte address GIOADDM:L
+    (big-endian 32-bit words) and SRAM word PBUSADD; to memory sign-extended
+    when MISCSR bit 6 is set (hdsp.lod's $48 for the audio rings: their
+    samples come back as the AL's int32s), else zero-extended; 16 + 3 DSP
+    clocks a word (ours).
+  - The audio chip on port B (PB12-8 register, PB7-0 data, PB13 /RD, PB14
+    /WR; written as /WR falls: SGI's code holds the data through the
+    strobe, so either edge works): register 5 the revision, 10 here (ours:
+    any value with bit 7 clear passes the PROM; hinv shows it), register 8
+    $F3 (the two events hdsp.lod's init waits for pending; /IRQB never
+    asserted: no AES input), register 10 the output rate (hdsp.h's
+    HDSP_RATE_* codes: bits 3-2 48 kHz, 44.1 kHz or the AES input's clock,
+    bit 1 x 2/3, bits 6-4 / 1-8). The PROM sets $8D, the AES clock with
+    nothing on the input: taken as 48 kHz. Its start-up chime then plays a
+    C major arpeggio at 258, 328, 387 and 527 Hz (FFT, 12 Hz bins:
+    C4-E4-G4-C5 are 262, 330, 392, 523); at 44.1 kHz it would be 8% flat.
+  - The converters: one 24-bit word an SSI frame, two frames a stereo
+    sample (the first after TE left, IRIX's interleaving), the sample bits
+    23-8, at 2 x the rate; scaled for the speaker by the MDACs (0-255
+    linear, Y:$FFFD left as IRIX's left gain goes there, $FFFC right).
+    Receive: silence at the output's rate (register 9 not followed).
+  - Time: the DSP at 20 MHz [MAME], run up to the CPU at least every
+    millisecond of machine time (its own round) and before every CPU access
+    to its registers or SRAM. Every 100 us cut IRIX's idle loop skips into
+    ten times as many and cost the CPU 15% more instructions.
+  - Cost (sgi_host on the Linux PC, IRIX 5.3 booted and idle, 150 s of
+    machine time): 51.7 s on the host against 42.1 s without the DSP. With
+    hdsp.lod loaded the DSP runs ~1.5 M instructions a second of machine
+    time: two SSI interrupts for each of 96,000 words a second, the SCI
+    timer's at 19.5 kHz, the main loop's COUNTER poll at least once a word
+    (it can't sleep past the next word: the SSI's interrupts must be taken
+    on time); gprof: 27% of the host's time in the DSP.
+  - Checked: the PROM's probe (hinv "System option: Audio processor,
+    revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
+    /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and
+    /etc/init.d/audio's dsploader loads and starts hdsp.lod at the next boot (HDSP_ACTIVATE's wait for
+    HANDTX $FFFF ends), and `sfplay /usr/lib/tour/sounds/action.aiff` (16
+    kHz stereo) comes out of the converters as the file's samples x 128 /
+    256 (the MDACs at IRIX's default 128), bit for bit, but for its last
+    83-211 frames (5-13 ms; three plays): silence, as much as the DSP's own
+    512-word ring may still hold when sfplay closes and IRIX frees the
+    ring. Whether a real Indigo loses them too isn't known.
 - Up to two more HPC1.5s on GIO cards (E++ Ethernet, GIO32 SCSI) at
   0x1FB00000 and 0x1F980000, interrupting through INT2 local 0 bit 6 [NB
   hpc/hpc.c].

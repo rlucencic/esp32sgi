@@ -55,6 +55,8 @@ static void *s_jit_state;              /* the translating core's bookkeeping and
 static uint8_t *s_jit_arena;
 static uint32_t s_jit_arena_bytes;
 static uint32_t *s_sram;
+static dsp56k_t *s_dsp;                 /* the DSP56001 (internal RAM if it fits) and its sound */
+static int16_t *s_dsp_audio;
 static bool s_running;
 static volatile bool s_hold;            /* the console's H: the emulation held between frames */
 static uint32_t s_frame_rem;
@@ -89,6 +91,9 @@ static void reserve_memory(void)
     s_icache = internal_first(ip12_icache_bytes(), &ic_int);
     s_dcache = internal_first(ip12_dcache_bytes(), &dc_int);
     s_sram = heap_caps_malloc(IP12_SRAM_WORDS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    bool dsp_int;
+    s_dsp = internal_first(sizeof(*s_dsp), &dsp_int);  /* (its RAMs and page tables: every instruction's) */
+    s_dsp_audio = heap_caps_malloc(IP12_AUDIO_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
@@ -102,11 +107,12 @@ static void reserve_memory(void)
     ESP_LOGI(TAG, "the translating core: %u KB of code, %s", (unsigned)(s_jit_arena_bytes >> 10),
              s_jit_state ? "its state ok" : "no state (the interpreter alone)");
     ESP_LOGI(TAG, "RAM banks %s %s, the machine (%u KB) in %s, the I- and D-cache (%u + %u KB) in %s and %s, "
-             "DSP SRAM %s, LG1 %s, its picture's copies %s; internal RAM left %u KB",
+             "DSP SRAM %s, the DSP56001 (%u KB) %s, LG1 %s, its picture's copies %s; internal RAM left %u KB",
              s_bank[0] ? "ok" : "MISSING", s_bank[1] ? "ok" : "MISSING", (unsigned)(sizeof(*s_mach) >> 10),
              mach_int ? "internal RAM" : "PSRAM", (unsigned)(ip12_icache_bytes() >> 10),
              (unsigned)(ip12_dcache_bytes() >> 10), ic_int ? "internal RAM" : "PSRAM",
-             dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING", s_gfx && s_gfx_mem ? "ok" : "MISSING",
+             dc_int ? "internal RAM" : "PSRAM", s_sram ? "ok" : "MISSING", (unsigned)(sizeof(*s_dsp) >> 10),
+             !s_dsp || !s_dsp_audio ? "MISSING" : dsp_int ? "in internal RAM" : "in PSRAM", s_gfx && s_gfx_mem ? "ok" : "MISSING",
              s_gfx_frames ? "ok" : "MISSING (the picture tears)", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
 }
 
@@ -435,7 +441,8 @@ static bool start(void)
         return false;
     }
     ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_icache, .dcache_mem = s_dcache, .sram = s_sram, .nvram = s_nvram,
-                          .log = machine_log, .serial_tx = serial_tx, .time_now = host_time };
+                          .log = machine_log, .serial_tx = serial_tx, .time_now = host_time,
+                          .dsp = s_dsp, .audio_buf = s_dsp_audio };
     sgi_storage_bus(cfg.scsi);
     if (!ip12_memory_banks(settings.ram_mb, cfg.bank_mb) || cfg.bank_mb[2] || cfg.bank_mb[0] > 8 ||
         cfg.bank_mb[1] > 8) {
@@ -477,15 +484,18 @@ static void reset(void)
     }
 }
 
-/* ---- Sound: the keyboard's beeper (sgikbd_sound(): its beeps and
- * clicks), 8000 samples a second, a frame's share at a time into the ring
- * the speaker's task reads (one producer, one consumer). The Indigo's own
- * audio (the DSP56001) isn't emulated yet. The ring in PSRAM ---- */
+/* ---- Sound: the DSP56001's (ip12_audio_render(): IRIX's audio, the PROM's
+ * chime) with the keyboard's beeper (sgikbd_sound(): its beeps and clicks)
+ * added, 48000 stereo frames a second, a frame's share at a time into the
+ * ring the speaker's task reads (one producer, one consumer). The ring and
+ * the frame's buffers in PSRAM ---- */
 
-#define SGI_AUDIO_HZ    8000
-#define AUDIO_RING      4096            /* (a power of two: half a second) */
+#define SGI_AUDIO_HZ    48000
+#define AUDIO_RING      16384           /* stereo frames (a power of two: a third of a second) */
+#define FRAME_MAX       1024
 
 static int16_t *s_ring;
+static int16_t *s_frame_buf;            /* FRAME_MAX stereo frames, then FRAME_MAX of the beeper's */
 static volatile uint32_t s_ring_head, s_ring_tail;
 static unsigned s_audio_rem;
 static sgikbd_voice_t s_kbd_voice;
@@ -493,20 +503,25 @@ static sgikbd_voice_t s_kbd_voice;
 static void audio_frame(uint64_t t0_us)
 {
     if (!s_ring) {
-        s_ring = heap_caps_calloc(AUDIO_RING, sizeof(int16_t), MALLOC_CAP_SPIRAM);
-        if (!s_ring) {
+        s_ring = heap_caps_calloc(AUDIO_RING * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        s_frame_buf = heap_caps_calloc(FRAME_MAX * 3, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        if (!s_ring || !s_frame_buf) {
             return;
         }
     }
     s_audio_rem += SGI_AUDIO_HZ;
     int n = (int)(s_audio_rem / 60);
     s_audio_rem %= 60;
-    int16_t buf[160];
-    memset(buf, 0, sizeof(buf));
-    sgikbd_sound(&s_mach->kbd, &s_kbd_voice, buf, n, SGI_AUDIO_HZ, t0_us);
+    int16_t *buf = s_frame_buf, *beep = s_frame_buf + 2 * FRAME_MAX;
+    ip12_audio_render(s_mach, buf, n);
+    memset(beep, 0, (size_t)n * sizeof(int16_t));
+    sgikbd_sound(&s_mach->kbd, &s_kbd_voice, beep, n, SGI_AUDIO_HZ, t0_us);
     uint32_t head = s_ring_head;
     for (int i = 0; i < n && head - s_ring_tail < AUDIO_RING; i++) {
-        s_ring[head++ % AUDIO_RING] = buf[i];
+        int16_t *p = s_ring + 2 * (head++ % AUDIO_RING);
+        int l = buf[2 * i] + beep[i], r = buf[2 * i + 1] + beep[i];
+        p[0] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        p[1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
     s_ring_head = head;
 }
@@ -525,7 +540,9 @@ static int sgi_audio_render(int16_t *dst, int frames)
     uint32_t tail = s_ring_tail, n = s_ring_head - tail;
     n = n < (uint32_t)frames ? n : (uint32_t)frames;
     for (uint32_t i = 0; i < n; i++) {
-        dst[2 * i] = dst[2 * i + 1] = s_ring[(tail + i) % AUDIO_RING];
+        const int16_t *p = s_ring + 2 * ((tail + i) % AUDIO_RING);
+        dst[2 * i] = p[0];
+        dst[2 * i + 1] = p[1];
     }
     s_ring_tail = tail + n;
     return (int)n;

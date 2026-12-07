@@ -58,6 +58,8 @@ static void quiet(void *ctx, const char *text)
 }
 
 static lg1_t *s_gfx;                    /* LG1 for the machine (NULL: none) */
+static dsp56k_t s_dsp;                  /* the DSP56001, in every machine (as in every Indigo) */
+static int16_t s_audio[IP12_AUDIO_FRAMES * 2];
 static int s_kbd_config;                /* configuration requests sent to the keyboard */
 static uint8_t s_console = 'd';
 
@@ -142,7 +144,8 @@ static void hook(mips_t *cpu)
 static void machine(bool with_hook)
 {
     ip12_config_t cfg = { .prom = s_prom, .nvram = s_nvram, .log = quiet, .serial_tx = tx, .cache_mem = s_cache,
-                          .sram = s_sram, .net_send = net_send, .net_buf = s_net_buf };
+                          .sram = s_sram, .net_send = net_send, .net_buf = s_net_buf, .dsp = &s_dsp,
+                          .audio_buf = s_audio };
     s_sent_n = s_net_offered = 0;
     ip12_memory_banks(16, cfg.bank_mb);
     for (int i = 0; i < 3; i++) {
@@ -275,7 +278,11 @@ static void real_prom(const char *path)
     check(strstr(s_out, "SCSI device/cable diagnostic") == NULL, "the SCSI diagnostic passes with a disk");
     check(strstr(s_out, "SCSI Disk: dksc(0,1)") != NULL, "hinv: the disk at ID 1");
     check(strstr(s_out, "Keyboard/Mouse diagnostic") == NULL, "the DUART test passes (the ESCCs, the mouse channel's loopback)");
-    printf("prom   %d checks, %d failed\n", 8, s_failed - before);
+    check(strstr(s_out, "System option: Audio processor, revision 10") != NULL,
+          "hinv: the audio processor (the PROM's DSP program answered in SRAM word 0)");
+    check(s_sram[0] == 2 && s_m.mdac[0] == 128 && s_m.mdac[1] == 128,
+          "the DSP: the start-up chime played to its end (word 0 = 2), the MDACs ramped to the volume");
+    printf("prom   %d checks, %d failed\n", 10, s_failed - before);
     if (s_failed != before) {
         printf("--- its output:\n%s\n---\n", s_out);
     }
@@ -379,6 +386,9 @@ int main(int argc, char **argv)
         check(s_m.enet_rx_frames == 2, "Ethernet: two frames received");
         check(s_net_rc[4] == IP12_NET_DROPPED, "Ethernet: the receiver off: a broadcast dropped");
     }
+    run(dir, "dsp");
+    check(ip12_audio_rate(&s_m) == 44100, "DSP: the audio chip's register 10 ($04): 44.1 kHz");
+    check(s_m.cfg.dsp->in_reset, "DSP: held by MISCSR 9");
     {
         static lg1_t gfx;                               /* the graphics DMA's: an LG1 */
         uint8_t *gmem = malloc(LG1_MEM_BYTES);

@@ -72,6 +72,13 @@
  *                      machine then never runs ahead of real time (IRIX's
  *                      timers, TCP's and routed's, against the PC's)
  *
+ *   SGI_DSP=0          no DSP56001 (its registers latches, no audio processor
+ *                      for the PROM to find)
+ *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
+ *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
+ *   SGI_WAV=<file>     the DSP's sound (ip12_audio_read()) as a 16-bit stereo
+ *                      WAV file, at the converters' rate when it starts
+ *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
  */
@@ -156,6 +163,48 @@ static uint16_t s_nvram[IP12_NVRAM_WORDS];
 static uint8_t *s_bank[IP12_BANKS];
 static void *s_cache;
 static uint32_t s_sram[IP12_SRAM_WORDS];
+static dsp56k_t s_dsp;
+static int16_t s_audio[IP12_AUDIO_FRAMES * 2];
+static FILE *s_wav;
+static uint32_t s_wav_frames, s_wav_rate;
+
+static void wav_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* The WAV file's header (again at the end, with the sizes) */
+static void wav_header(void)
+{
+    uint8_t h[44] = { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
+                      0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0 };
+    wav_put32(h + 4, 36 + s_wav_frames * 4);
+    wav_put32(h + 24, s_wav_rate);
+    wav_put32(h + 28, s_wav_rate * 4);
+    wav_put32(h + 40, s_wav_frames * 4);
+    fseek(s_wav, 0, SEEK_SET);
+    fwrite(h, 1, sizeof(h), s_wav);
+    fseek(s_wav, 0, SEEK_END);
+}
+
+static void wav_drain(void)
+{
+    int16_t buf[512 * 2];
+    int n;
+    while ((n = ip12_audio_read(&s_m, buf, 512)) > 0) {
+        if (!s_wav_rate) {
+            s_wav_rate = ip12_audio_rate(&s_m);
+        }
+        for (int i = 0; i < 2 * n; i++) {              /* (little-endian samples) */
+            uint8_t b[2] = { (uint8_t)buf[i], (uint8_t)((uint16_t)buf[i] >> 8) };
+            fwrite(b, 1, 2, s_wav);
+        }
+        s_wav_frames += (uint32_t)n;
+    }
+}
 static scsi_target_t s_scsi[8];
 static int s_scsi_fd[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
@@ -865,6 +914,18 @@ int main(int argc, char **argv)
         cfg.net_send = net_send;
         cfg.net_buf = s_net_buf;
     }
+    if (!((e = getenv("SGI_DSP")) && !strcmp(e, "0"))) {
+        cfg.dsp = &s_dsp;
+        cfg.audio_buf = s_audio;
+    }
+    double dsplog_ms = (e = getenv("SGI_DSPLOG")) ? atof(e) : 0, next_dsplog = dsplog_ms;
+    if ((e = getenv("SGI_WAV")) && *e) {
+        if (!(s_wav = fopen(e, "wb"))) {
+            perror(e);
+            return 1;
+        }
+        wav_header();
+    }
     if (getenv("SGI_GFX")) {
         s_gfx = calloc(1, sizeof(*s_gfx));
         lg1_init(s_gfx, malloc(LG1_MEM_BYTES), logger, NULL);
@@ -899,6 +960,7 @@ int main(int argc, char **argv)
     cfg.cache_mem = s_cache;
     ip12_init(&s_m, &cfg);
     s_m.cpu.hook = getenv("SGI_FAST") ? NULL : hook;
+    s_m.dsp_trace = (e = getenv("SGI_DSPTRACE")) ? (uint32_t)atol(e) : 0;
     if (getenv("SGI_NOWAIT")) {
         s_m.cpu.wait_skip = false;
     }
@@ -1035,9 +1097,36 @@ int main(int argc, char **argv)
             }
             to = at < to ? at : to;
         }
+        if (s_wav) {                                    /* (drained well before the 4096 frames fill) */
+            uint64_t slice = s_m.cpu.clk + 40ull * 1000 * s_m.clk_us;
+            to = slice < to ? slice : to;
+        }
         ip12_run(&s_m, to);
+        if (s_wav) {
+            wav_drain();
+        }
+        if (dsplog_ms > 0 && s_m.cfg.dsp && (double)s_m.cpu.clk >= next_dsplog * 1000.0 * s_m.clk_us) {
+            const dsp56k_t *d = &s_dsp;
+            printf("[%9.3f ms] DSP %s PC %04X SR %04X OMR %02X SP %02X LA %04X LC %04X A %014llX B %014llX R0 %04X "
+                   "insns %u words 0-3 %06X %06X %06X %06X\n", next_dsplog, d->in_reset ? "reset" : "run", d->pc, d->sr,
+                   d->omr, d->sp, d->la, d->lc, (unsigned long long)(dsp56k_acc(d, 0) & 0xFFFFFFFFFFFFFFull),
+                   (unsigned long long)(dsp56k_acc(d, 1) & 0xFFFFFFFFFFFFFFull), d->r[0], d->insns, s_sram[0],
+                   s_sram[1], s_sram[2], s_sram[3]);
+            next_dsplog += dsplog_ms;
+        }
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (s_wav) {
+        wav_header();
+        fclose(s_wav);
+        printf("WAV: %u frames at %u Hz\n", (unsigned)s_wav_frames, (unsigned)s_wav_rate);
+    }
+    if (s_m.cfg.dsp) {
+        printf("DSP: %s, PC %04X, %u instructions, %llu clocks, HANDTX %u, DMAs %u, MISCSR %X, chip regs 9/10 %02X/%02X,"
+               " MDACs %u/%u\n", s_dsp.in_reset ? "held in reset" : "running", (unsigned)s_dsp.pc, (unsigned)s_dsp.insns,
+               (unsigned long long)s_dsp.clk, (unsigned)s_m.hd.handtx, (unsigned)s_m.hd.dmas, (unsigned)s_m.hd.reg[12],
+               s_m.hd.chip[9], s_m.hd.chip[10], s_m.mdac[1], s_m.mdac[0]);
+    }
     printf("\n");
     ring();
     opstat_report();

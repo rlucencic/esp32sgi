@@ -16,8 +16,13 @@
  * (scsi.h: the machine's disks, CD-ROM, floppy drive), with HPC1.5's SCSI
  * DMA channel (descriptor chains in memory).
  *
- * the DSP's SRAM (as memory: the DSP56001 doesn't run, so the PROM finds no
- * audio processor).
+ * the DSP56001 (esp32emu's dsp56k, when the host gives the machine one: else
+ * its SRAM is memory and its interface's registers latches, and the PROM
+ * finds no audio processor) behind HPC1.5's DSP interface: the 32K-word SRAM
+ * both share, the registers both see (Y:$FFE0-$FFEF to the DSP), its DMA
+ * between the SRAM and main memory, the interrupts each way (INT2 local 1
+ * bit 4, the DSP's IRQA), the audio chip on its port B, the converters on
+ * its SSI (the sound: ip12_audio_render()), the headphone MDACs.
  *
  * The Seeq 8003 Ethernet chip (seeq8003.h) with HPC1.5's Ethernet channels:
  * the frames IRIX sends go to the host (net_send), the host's come in
@@ -31,9 +36,8 @@
  *
  * Not emulated yet (each answers as absent hardware: a read is a bus error,
  * a write the PIC's bus error interrupt; the first access logged): GR2
- * graphics, LG1's second head, GIO cards, VME. HPC1.5's parallel DMA channel and DSP
- * interface keep their registers but move no data; the
- * headphone gain MDACs are latches with nothing behind.
+ * graphics, LG1's second head, GIO cards, VME. HPC1.5's parallel DMA channel
+ * keeps its registers but moves no data.
  *
  * Time: the CPU's clocks (mips_t.clk) since power-on, 33 MHz.
  */
@@ -49,12 +53,15 @@
 #include "seeq8003.h"
 #include "sgikbd.h"
 #include "lg1.h"
+#include "dsp56k.h"
 #include "sgi.h"
 
 #define IP12_BANKS          4       /* the PIC decodes four; an Indigo has sockets for three */
 #define IP12_PROM_BYTES     (256 * 1024)
 #define IP12_NVRAM_WORDS    128
 #define IP12_SRAM_WORDS     32768   /* the DSP's: 32K x 24 bits */
+#define IP12_DSP_HZ         20000000    /* the DSP56001's clock (MAME's ip12.cpp: a 20 MHz crystal) */
+#define IP12_AUDIO_FRAMES   4096        /* the DSP's sound waiting for the host: stereo frames */
 
 /* The memory a size in MB is made of on an Indigo: banks of four SIMMs, 8,
  * 16 or 32 MB a bank, at most one of 4 MB SIMMs (docs/hardware.md), the
@@ -90,6 +97,11 @@ typedef struct {
        a longer frame is dropped) */
     void (*net_send)(void *ctx, const uint8_t *frame, int len);
     uint8_t *net_buf;
+    /* The DSP56001 (the host's memory, dsp56k_init()'d by the machine): NULL
+       none. audio_buf: IP12_AUDIO_FRAMES x 2 samples for its sound (NULL:
+       its sound goes nowhere) */
+    dsp56k_t *dsp;
+    int16_t *audio_buf;
     void *ctx;
 } ip12_config_t;
 
@@ -134,8 +146,32 @@ typedef struct ip12 {
     uint8_t aux;                    /* 0x1BF: 3 DI, 2 SK, 1 CS, 0 the console LED and PRE */
     uint32_t hpc_endian;
     uint32_t hpc_regs[64];          /* its DMA channels' registers (0x00-0xFF; the SCSI channel's 0x88-0x97 move data) */
-    uint32_t hpc_dsp[16];           /* the DSP interface's (0x180-0x1BB: kept, no DSP) */
-    uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F: latches) */
+    struct {                        /* HPC1.5's DSP interface (ip12.c, "The DSP56001") */
+        uint32_t reg[16];           /* 0x180 + 4i, Y:$FFE0 + i: what both sides share (i 0-4, 6, 7, 12, 13),
+                                       the CPU's own 10, 11, 14 (latches) */
+        uint8_t cintstat, cintmask; /* the CPU's interrupt (0x1A0, 0x1A4) */
+        uint16_t intstat, intmask, intconf, intpol;     /* the DSP's (Y:$FFE8-$FFEB) */
+        uint64_t cpu_seen;          /* the CPU's clock the DSP was run up to */
+        uint64_t target;            /* ... in DSP clocks */
+        uint32_t ratio, frac;       /* DSP clocks a CPU clock (0.32), the fraction carried */
+        uint64_t next_sync;         /* the CPU's clock at which the DSP is run up to it again */
+        bool dma_busy;
+        uint64_t dma_due;           /* (DSP clocks) */
+        uint64_t next_slot;         /* the SSI's next word (DSP clocks) */
+        uint32_t slot_frac;
+        uint64_t slot_step;         /* DSP clocks a word (32.32) */
+        unsigned rate;              /* the converters' frames a second (the audio chip's register 10) */
+        unsigned words;             /* words sent since TE: even left, odd right */
+        int16_t left;
+        uint32_t audio_in, audio_out;   /* frames put into audio_buf, taken from it */
+        uint16_t counter_pc;        /* the last COUNTER read's instruction (its poll seen) */
+        uint32_t io_seq, counter_seq;
+        uint16_t pb;                /* port B's pins as the DSP drives them */
+        uint8_t chip[32];           /* the audio chip's registers as written */
+        uint32_t handtx;            /* HANDTX writes (statistics) */
+        uint32_t dmas;              /* DMAs (statistics) */
+    } hd;
+    uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F; the DSP's Y:$FFFC-$FFFF) */
     uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */
     eeprom93cs56_t eeprom;
     dp8573_t rtc;
@@ -157,6 +193,7 @@ typedef struct ip12 {
     uint32_t logged;                /* absent devices already logged */
     uint32_t io_trace_lo, io_trace_hi;      /* physical accesses logged between these (0: none) */
     bool scsi_trace;                /* each CDB and the WD33C93A's interrupts logged */
+    uint32_t dsp_trace;             /* the DSP's next n instructions logged (disassembled, with SP, LA, LC) */
     uint64_t resets;
 } ip12_t;
 
@@ -189,6 +226,16 @@ void ip12_run(ip12_t *m, uint64_t until);
  * again later). Between ip12_run()s, on the machine's thread */
 enum { IP12_NET_TAKEN, IP12_NET_DROPPED, IP12_NET_BUSY };
 int ip12_net_receive(ip12_t *m, const uint8_t *frame, int len);
+
+/* The DSP's sound (its SSI's words to the converters, scaled by the
+ * headphone MDACs as the speaker hears them) since the last call:
+ * ip12_audio_read() the stereo frames as made, at ip12_audio_rate() frames
+ * a second, up to max; ip12_audio_render() all of them stretched to n
+ * frames (a host's share of an emulated frame; nothing made: silence).
+ * Between ip12_run()s, on the machine's thread */
+int ip12_audio_read(ip12_t *m, int16_t *dst, int max);
+unsigned ip12_audio_rate(const ip12_t *m);
+void ip12_audio_render(ip12_t *m, int16_t *dst, int n);
 
 /* A character into a serial line's receiver (it lands at the line's rate);
  * false if its queue is full

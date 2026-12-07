@@ -65,7 +65,7 @@
 enum {
     DEV_LOCAL, DEV_VME, DEV_GFX, DEV_GIO, DEV_GIO_HPC, DEV_PIC, DEV_HPC, DEV_SEEQ, DEV_SCSI, DEV_DSP,
     DEV_SCC2, DEV_MDAC, DEV_PBUS, DEV_INT2, DEV_SRAM, DEV_PROM_HIGH, DEV_HIGH, DEV_DMA, DEV_WATCHDOG,
-    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR, DEV_LPT, DEV_GDMA,
+    DEV_SCSI_DMA_NOWHERE, DEV_SCSI_DMA_DIR, DEV_LPT, DEV_GDMA, DEV_DSP_IO, DEV_DSP_HANDRX,
 };
 
 static const char *const s_dev_names[] = {
@@ -84,6 +84,9 @@ static const char *const s_dev_names[] = {
     "the parallel port's external registers (0x1FB80130-13F, NetBSD's HPC1_LPT_DEVREGS at 0x132: latches, no "
     "printer)",
     "the PIC's graphics DMA to a GIO address with no LG1 there (nothing moves)",
+    "the DSP's I/O space where nothing is known (Y:$FFC0-$FFDF, $FFEE-$FFEF, $FFFE-$FFFF; the SCCs at "
+    "$FFF0-$FFFB: not reached from the DSP)",
+    "HANDRX from the CPU (no program seen uses it: kept, the DSP not told)",
 };
 
 static void logf_(ip12_t *m, const char *fmt, unsigned a, unsigned b)
@@ -173,6 +176,7 @@ static inline uint64_t now_us(const ip12_t *m)
 }
 
 static void scc_after(ip12_t *m);
+static void dsp_sync(ip12_t *m);
 
 static void plan_events(ip12_t *m)
 {
@@ -191,6 +195,9 @@ static void plan_events(ip12_t *m)
             uint64_t r = pit8254_next_rise(&m->pit, i, m->cpu.clk);
             t = r < t ? r : t;
         }
+    }
+    if (m->cfg.dsp && !m->cfg.dsp->in_reset && m->hd.next_sync < t) {
+        t = m->hd.next_sync;                            /* (the DSP run up to the CPU now and then) */
     }
     m->next_event = t;
 }
@@ -235,6 +242,9 @@ static void events(ip12_t *m)
     }
     if (timers(m)) {
         update_irq(m);
+    }
+    if (m->cfg.dsp && m->cpu.clk >= m->hd.next_sync) {
+        dsp_sync(m);
     }
     plan_events(m);
 }
@@ -998,6 +1008,542 @@ static uint8_t aux_read(ip12_t *m)
     return (uint8_t)(m->aux | (eeprom93cs56_q(&m->eeprom, m->cpu.clk) ? 0x10 : 0));
 }
 
+/* ---- The DSP56001 behind HPC1.5's DSP interface (docs/hardware.md, "The
+ * DSP56001"; how IRIX 5.3 and the PROM drive it: its driver hdsp.o, its
+ * loader dsploader, its program hdsp.lod and the PROM's own, read there).
+ *
+ * The SRAM: 32K words both share. The CPU sees one a 32-bit word at
+ * 0x1FBE0000 (the low 24 bits); the DSP in all its external space (A15 not
+ * decoded: ours), Y: straight (Y:$8000 = word 0), X: and P: with A14
+ * inverted (P:$E000 = word $2000: where the PROM and dsploader put the
+ * program, X:$C000 = word 0), as dsploader's getsgiaddress() maps .LOD
+ * addresses. Y:$FFC0-$FFFF is I/O: $FFE0 + i the interface's register at
+ * 0x1FB80180 + 4i, $FFFC/$FFFD the headphone MDACs (0x1FB80D30/D34).
+ *
+ * The registers: DMAWDCNT, GIOADDL/M, PBUSADD, DMACTRL, HANDTX, HANDRX,
+ * MISCSR and BURSTCTL are one register both sides read and write; COUNTER
+ * counts DSP time; 0x1A0/0x1A4 are the CPU's interrupt status and mask,
+ * Y:$FFE8-$FFEB the DSP's (the two can't be one: the CPU sets its mask to
+ * 6, the DSP its to $E1, and each needs its own). Status bits are cleared
+ * by writing 0 to them, 1 leaves a bit alone (both drivers write ~bit).
+ * - the CPU's (INT2 local 1 bit 4 while status & mask): bit 1 the DSP wrote
+ *   HANDTX, bit 2 it read HANDRX, bit 0 a DMA ended;
+ * - the DSP's (IRQA while status & mask, a level): bit 0 a DMA ended, bit 5
+ *   the CPU read HANDTX (hdsp.lod sends its next queued value then), bit 7
+ *   INTPOL's bit 7 rose (hdsp.lod's E591 writes 0 then $80 to give way to
+ *   its scheduler). Bit 6 (where-is-the-DSP: SSH into SRAM word 0) has no
+ *   source anyone uses: never set (ours).
+ * - MISCSR: bit 0 holds the DSP in reset (the CPU's 9 and 8; the DSP's
+ *   writes keep it); bit 6 set: DMA to main memory sign-extends the 24-bit
+ *   words to 32 (the DSP's $48 for the audio rings, 8 for the command
+ *   rings: zeros). Bit 3 (32K) changes nothing here: the PROM loads past 8K
+ *   with it clear.
+ * - The DMA (DMACTRL bit 0 starts it, bit 1 set: SRAM to main memory):
+ *   DMAWDCNT words between the physical byte address GIOADDM:GIOADDL (32-bit
+ *   big-endian words, their low 24 bits to the SRAM) and SRAM word PBUSADD
+ *   (the DSP's Y: address). It takes 16 + 3 DSP clocks a word (ours), then
+ *   sets both status bits 0 and clears GO.
+ * - COUNTER: the DSP's clocks / 512 (39 kHz; ours: its rate isn't known,
+ *   and hdsp.lod measures it against its own clock to pace its 1 ms
+ *   rounds). A read from the same instruction as the last with no other
+ *   I/O between (a poll) waits for the next tick: the main loop's wait for
+ *   its round comes to ~40 turns a round.
+ *
+ * The audio chip on port B (an SGI part: input select and attenuation, the
+ * two sample clocks, AES channel status): PB12-8 its register, PB7-0 data,
+ * PB13 /RD, PB14 /WR (written on its fall). Register 5 reads the revision,
+ * bit 7 clear (the PROM's presence test; 10, ours); 8 reads $F3 (events 2
+ * and 3 pending, which hdsp.lod's init waits for; /IRQB never asserted: no
+ * AES input); the others read back. Register 10 sets the converters' rate:
+ * bits 3-2 the base (0 48 kHz, 1 44.1 kHz, 3 the AES input's clock: 48 kHz
+ * here), bit 1 x 2/3, bits 6-4 divide by 1-8 (hdsp.h's HDSP_RATE_*).
+ * Register 9 (the input's rate) isn't followed: the SSI receives at the
+ * output's rate, silence.
+ *
+ * The converters: the SSI's frame sync and clock from outside, one 24-bit
+ * word a frame, two frames a stereo sample (the first word after TE left:
+ * IRIX's interleaving), the sample bits 23-8; scaled for the speaker by the
+ * MDACs, Y:$FFFD left and $FFFC right (IRIX's left gain goes to $FFFD), 0-255
+ * linear.
+ */
+
+#define DSP_COUNTER_SHIFT   9
+#define DSP_QUANTUM_US      1000                        /* the DSP run up to the CPU at least this often */
+#define DSP_DMA_CLOCKS(n)   (16u + 3u * (n))
+#define DSP_CHIP_REV        10
+#define DSP_SSI_TE          0x1000                      /* CRB's TE */
+
+enum { HD_DMAWDCNT, HD_GIOADDL, HD_GIOADDM, HD_PBUSADD, HD_DMACTRL, HD_COUNTER, HD_HANDTX, HD_HANDRX,
+       HD_INTSTAT, HD_INTMASK, HD_INTCONF, HD_INTPOL, HD_MISCSR, HD_BURSTCTL };
+
+static inline uint32_t hd_counter(uint64_t clk)
+{
+    return (uint32_t)(clk >> DSP_COUNTER_SHIFT) & 0xFFFFFFu;
+}
+
+static void hd_cpu_irq(ip12_t *m)
+{
+    uint8_t l1 = (m->hd.cintstat & m->hd.cintmask) ? (uint8_t)(m->local1 | 0x10) : (uint8_t)(m->local1 & ~0x10);
+    if (l1 != m->local1) {
+        m->local1 = l1;
+        update_irq(m);
+    }
+}
+
+static void hd_irqa(ip12_t *m)
+{
+    dsp56k_set_irqa(m->cfg.dsp, (m->hd.intstat & m->hd.intmask) != 0);
+}
+
+/* The converters' rate from the audio chip's register 10 */
+static void hd_rate(ip12_t *m)
+{
+    uint8_t c = m->hd.chip[10];
+    unsigned base = ((c >> 2) & 3) == 1 ? 44100 : 48000;
+    if (c & 2) {
+        base = base * 2 / 3;
+    }
+    unsigned rate = base / (((c >> 4) & 7) + 1u);
+    if (rate != m->hd.rate) {
+        m->hd.rate = rate;
+        m->hd.slot_step = ((uint64_t)IP12_DSP_HZ << 32) / (2u * rate);
+    }
+}
+
+static void hd_chip_write(ip12_t *m, unsigned reg, uint8_t v)
+{
+    m->hd.chip[reg & 31] = v;
+    if (reg == 10) {
+        hd_rate(m);
+    }
+}
+
+static uint8_t hd_chip_read(ip12_t *m, unsigned reg)
+{
+    switch (reg) {
+    case 5: return DSP_CHIP_REV;
+    case 8: return 0xF3;
+    default: return m->hd.chip[reg & 31];
+    }
+}
+
+static void hd_port_out(void *ctx, int port, uint16_t levels, uint16_t ddr)
+{
+    ip12_t *m = ctx;
+    (void)ddr;
+    if (port == 0) {
+        uint16_t old = m->hd.pb;
+        m->hd.pb = levels;
+        if ((old & 0x4000) && !(levels & 0x4000)) {
+            hd_chip_write(m, (levels >> 8) & 0x1F, (uint8_t)levels);
+        }
+    }
+}
+
+static uint16_t hd_port_in(void *ctx, int port)
+{
+    ip12_t *m = ctx;
+    if (port != 0) {
+        return 0xFFFF;                                  /* (port C's GPIO pins: nothing there) */
+    }
+    uint16_t v = m->hd.pb;
+    if (!(v & 0x2000)) {
+        v = (uint16_t)((v & 0xFF00) | hd_chip_read(m, (v >> 8) & 0x1F));
+    }
+    return v;
+}
+
+static void hd_dma_finish(ip12_t *m)
+{
+    m->hd.dma_busy = false;
+    uint32_t n = m->hd.reg[HD_DMAWDCNT] & 0xFFFF;
+    uint32_t pa = (m->hd.reg[HD_GIOADDM] & 0xFFFF) << 16 | (m->hd.reg[HD_GIOADDL] & 0xFFFF);
+    uint32_t w = m->hd.reg[HD_PBUSADD];
+    bool to_memory = (m->hd.reg[HD_DMACTRL] & 2) != 0, sign = (m->hd.reg[HD_MISCSR] & 0x40) != 0;
+    uint32_t *sram = m->cfg.sram;
+    uint8_t buf[256];
+    while (n) {
+        uint32_t k = n < 64 ? n : 64;
+        if (to_memory) {
+            for (uint32_t i = 0; i < k; i++) {
+                uint32_t v = sram[(w + i) & (IP12_SRAM_WORDS - 1)];
+                be_put(buf + 4 * i, 4, sign && (v & 0x800000) ? v | 0xFF000000u : v);
+            }
+            dma_copy(m, pa, buf, 4 * k, true);
+        } else {
+            dma_copy(m, pa, buf, 4 * k, false);
+            for (uint32_t i = 0; i < k; i++) {
+                sram[(w + i) & (IP12_SRAM_WORDS - 1)] = be_get(buf + 4 * i, 4) & 0xFFFFFFu;
+            }
+        }
+        pa += 4 * k;
+        w += k;
+        n -= k;
+    }
+    m->hd.reg[HD_DMACTRL] &= ~1u;
+    m->hd.dmas++;
+    m->hd.intstat |= 1;
+    m->hd.cintstat |= 1;
+    hd_irqa(m);
+    hd_cpu_irq(m);
+}
+
+/* A register from the DSP's side (Y:$FFE0 + i) */
+static uint32_t hd_dsp_read(ip12_t *m, unsigned i)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    if (i == HD_COUNTER) {
+        uint64_t now = d->clk + d->cyc;
+        if (d->pc == m->hd.counter_pc && m->hd.io_seq == m->hd.counter_seq) {
+            uint64_t to = ((now >> DSP_COUNTER_SHIFT) + 1) << DSP_COUNTER_SHIFT;
+            if (d->until < to) {
+                to = d->until;                          /* (not past the run's end) */
+            }
+            if (to > now) {
+                d->wait += (uint32_t)(to - now);        /* (a poll: on to the next tick or the run's end) */
+                now = to;
+            }
+        }
+        m->hd.counter_pc = d->pc;
+        m->hd.counter_seq = m->hd.io_seq;
+        return hd_counter(now);
+    }
+    m->hd.io_seq++;
+    switch (i) {
+    case HD_HANDRX:
+        m->hd.cintstat |= 4;
+        hd_cpu_irq(m);
+        return m->hd.reg[i];
+    case HD_INTSTAT: return m->hd.intstat;
+    case HD_INTMASK: return m->hd.intmask;
+    case HD_INTCONF: return m->hd.intconf;
+    case HD_INTPOL: return m->hd.intpol;
+    default: return m->hd.reg[i];
+    }
+}
+
+static void hd_dsp_write(ip12_t *m, unsigned i, uint32_t v)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    m->hd.io_seq++;
+    switch (i) {
+    case HD_COUNTER:
+        return;
+    case HD_DMACTRL:
+        m->hd.reg[i] = v;
+        if (v & 1) {
+            m->hd.dma_busy = true;
+            m->hd.dma_due = d->clk + d->cyc + DSP_DMA_CLOCKS(m->hd.reg[HD_DMAWDCNT] & 0xFFFF);
+            if (d->until > m->hd.dma_due) {
+                d->until = m->hd.dma_due;               /* (the run ends where it does) */
+            }
+        }
+        return;
+    case HD_HANDTX:
+        m->hd.reg[i] = v;
+        m->hd.handtx++;
+        m->hd.cintstat |= 2;
+        hd_cpu_irq(m);
+        return;
+    case HD_INTSTAT: m->hd.intstat &= (uint16_t)v; break;
+    case HD_INTMASK: m->hd.intmask = (uint16_t)v; break;
+    case HD_INTCONF: m->hd.intconf = (uint16_t)v; return;
+    case HD_INTPOL:
+        if (~m->hd.intpol & v & 0x80) {
+            m->hd.intstat |= 0x80;
+        }
+        m->hd.intpol = (uint16_t)v;
+        break;
+    case HD_MISCSR:
+        m->hd.reg[i] = (v & ~1u) | (m->hd.reg[i] & 1);
+        return;
+    default:
+        m->hd.reg[i] = v;
+        return;
+    }
+    hd_irqa(m);
+}
+
+/* Y:$FF00-$FFFF: the SRAM's last 192 words, then I/O */
+static uint32_t hd_bus_read(void *ctx, int space, uint16_t a)
+{
+    ip12_t *m = ctx;
+    if (space != DSP56K_Y || a < 0xFFC0) {
+        return m->cfg.sram[a & (IP12_SRAM_WORDS - 1)];
+    }
+    if (a >= 0xFFE0 && a < 0xFFEE) {
+        return hd_dsp_read(m, a - 0xFFE0);
+    }
+    m->hd.io_seq++;
+    if (a == 0xFFFC || a == 0xFFFD) {
+        return m->mdac[a & 3];
+    }
+    note(m, DEV_DSP_IO, a, false);
+    return 0;
+}
+
+static void hd_bus_write(void *ctx, int space, uint16_t a, uint32_t v)
+{
+    ip12_t *m = ctx;
+    if (space != DSP56K_Y || a < 0xFFC0) {
+        m->cfg.sram[a & (IP12_SRAM_WORDS - 1)] = v & 0xFFFFFFu;
+        return;
+    }
+    if (a >= 0xFFE0 && a < 0xFFEE) {
+        hd_dsp_write(m, a - 0xFFE0, v);
+        return;
+    }
+    m->hd.io_seq++;
+    if (a == 0xFFFC || a == 0xFFFD) {
+        m->mdac[a & 3] = (uint8_t)v;
+        return;
+    }
+    note(m, DEV_DSP_IO, a, true);
+}
+
+/* A word to the converters: a stereo frame every second one */
+static void hd_ssi_slot(ip12_t *m)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    unsigned f;
+    uint32_t tx = dsp56k_ssi_slot(d, 0, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+    if (!(d->ssi.crb & DSP_SSI_TE) || !(d->pcc & 0x1F8)) {
+        m->hd.words = 0;
+    } else if (f & DSP56K_SSI_TX_VALID) {
+        int16_t s = (int16_t)(uint16_t)(tx >> 8);
+        if (!(m->hd.words++ & 1)) {
+            m->hd.left = s;
+        } else if (m->cfg.audio_buf) {
+            if (m->hd.audio_in - m->hd.audio_out >= IP12_AUDIO_FRAMES) {
+                m->hd.audio_out++;                      /* (nobody takes them: the oldest goes) */
+            }
+            int16_t *p = m->cfg.audio_buf + 2 * (m->hd.audio_in++ & (IP12_AUDIO_FRAMES - 1));
+            p[0] = (int16_t)((m->hd.left * m->mdac[1]) >> 8);
+            p[1] = (int16_t)((s * m->mdac[0]) >> 8);
+        }
+    }
+    uint64_t step = m->hd.slot_step + m->hd.slot_frac;
+    m->hd.slot_frac = (uint32_t)step;
+    m->hd.next_slot += step >> 32;
+}
+
+/* The DSP's instructions one at a time, logged (ip12_t.dsp_trace) */
+static void dsp_trace(ip12_t *m, uint64_t stop)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    while (d->clk < d->until && m->dsp_trace) {
+        char dis[64], text[160];
+        dsp56k_disassemble(d, d->pc, dis, sizeof(dis));
+        snprintf(text, sizeof(text), "dsp %10llu %04X %-32s SR %04X SP %02X LA %04X LC %04X A1 %06X B1 %06X",
+                 (unsigned long long)d->clk, d->pc, dis, d->sr, d->sp, d->la, d->lc,
+                 (unsigned)(dsp56k_acc(d, 0) >> 24) & 0xFFFFFFu, (unsigned)(dsp56k_acc(d, 1) >> 24) & 0xFFFFFFu);
+        if (m->cfg.log) {
+            m->cfg.log(m->cfg.ctx, text);
+        }
+        dsp56k_step(d);
+        m->dsp_trace--;
+    }
+    if (d->clk < stop) {
+        dsp56k_run(d);
+    }
+}
+
+/* The DSP run up to `target` (its clocks): the DMA's end and the SSI's words
+ * on time */
+static void dsp_run_to(ip12_t *m, uint64_t target)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    while (d->clk < target) {
+        if (d->in_reset) {
+            d->until = target;
+            dsp56k_run(d);
+            m->hd.next_slot = d->clk + (m->hd.slot_step >> 32);
+            m->hd.words = 0;
+            return;
+        }
+        uint64_t stop = target;
+        if (m->hd.dma_busy && m->hd.dma_due < stop) {
+            stop = m->hd.dma_due;
+        }
+        if (m->hd.next_slot < stop) {
+            stop = m->hd.next_slot;
+        }
+        if (d->clk < stop) {
+            d->until = stop;
+            if (m->dsp_trace) {
+                dsp_trace(m, stop);
+            } else {
+                dsp56k_run(d);
+            }
+        }
+        if (m->hd.dma_busy && d->clk >= m->hd.dma_due) {
+            hd_dma_finish(m);
+        }
+        while (d->clk >= m->hd.next_slot) {
+            hd_ssi_slot(m);
+        }
+    }
+}
+
+/* The DSP run up to the CPU's present */
+static void dsp_sync(ip12_t *m)
+{
+    uint64_t dc = m->cpu.clk - m->hd.cpu_seen;
+    m->hd.cpu_seen = m->cpu.clk;
+    m->hd.next_sync = m->cpu.clk + (uint64_t)DSP_QUANTUM_US * m->clk_us;
+    while (dc) {
+        uint32_t c = dc > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)dc;
+        uint64_t p = (uint64_t)c * m->hd.ratio + m->hd.frac;
+        m->hd.frac = (uint32_t)p;
+        m->hd.target += p >> 32;
+        dc -= c;
+    }
+    dsp_run_to(m, m->hd.target);
+}
+
+static void dsp_init(ip12_t *m)
+{
+    dsp56k_t *d = m->cfg.dsp;
+    const dsp56k_bus_t bus = { .read = hd_bus_read, .write = hd_bus_write, .port_out = hd_port_out,
+                               .port_in = hd_port_in, .ctx = m };
+    dsp56k_init(d, &bus);
+    uint32_t *sram = m->cfg.sram;
+    for (uint32_t a = 0; a < 0x10000; a += 0x4000) {
+        dsp56k_map(d, DSP56K_X, a, 0x4000, sram + ((a ^ 0x4000) & 0x7FFF));
+        dsp56k_map(d, DSP56K_P, a, 0x4000, sram + ((a ^ 0x4000) & 0x7FFF));
+        dsp56k_map(d, DSP56K_Y, a, 0x4000, sram + (a & 0x7FFF));
+    }
+    dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);         /* (the SRAM's words below $FFC0 through the bus) */
+    m->hd.ratio = (uint32_t)(((uint64_t)IP12_DSP_HZ << 32) / m->info->cpu_hz);
+}
+
+/* The interface at a reset: the DSP held (MISCSR 1: ours, the PROM's first
+ * write is 9), nothing pending */
+static void dsp_reset(ip12_t *m)
+{
+    if (m->cfg.dsp) {
+        dsp_sync(m);
+        dsp56k_set_reset(m->cfg.dsp, true, 2);
+    }
+    memset(m->hd.reg, 0, sizeof(m->hd.reg));
+    m->hd.reg[HD_MISCSR] = 1;
+    m->hd.cintstat = m->hd.cintmask = 0;
+    m->hd.intstat = m->hd.intmask = m->hd.intconf = m->hd.intpol = 0;
+    m->hd.dma_busy = false;
+    m->hd.pb = 0x7FFF;
+    memset(m->hd.chip, 0, sizeof(m->hd.chip));
+    hd_rate(m);
+}
+
+/* A register from the CPU's side (0x1FB80180 + 4i) */
+static uint32_t hd_cpu_read(ip12_t *m, unsigned i)
+{
+    if (!m->cfg.dsp) {
+        return m->hd.reg[i];
+    }
+    dsp_sync(m);
+    switch (i) {
+    case HD_COUNTER: return hd_counter(m->cfg.dsp->clk);
+    case HD_HANDTX:
+        m->hd.intstat |= 0x20;
+        hd_irqa(m);
+        return m->hd.reg[i];
+    case 8: return m->hd.cintstat;
+    case 9: return m->hd.cintmask;
+    default: return m->hd.reg[i];
+    }
+}
+
+static void hd_cpu_write(ip12_t *m, unsigned i, uint32_t v, uint32_t pa)
+{
+    if (!m->cfg.dsp) {
+        m->hd.reg[i] = v;
+        note(m, DEV_DSP, pa, true);                     /* (no DSP56001 runs behind them) */
+        return;
+    }
+    dsp_sync(m);
+    dsp56k_t *d = m->cfg.dsp;
+    switch (i) {
+    case HD_COUNTER:
+        return;
+    case 8:
+        m->hd.cintstat &= (uint8_t)v;
+        hd_cpu_irq(m);
+        return;
+    case 9:
+        m->hd.cintmask = (uint8_t)v;
+        hd_cpu_irq(m);
+        return;
+    case HD_MISCSR: {
+        bool was = m->hd.reg[i] & 1;
+        m->hd.reg[i] = v & 0xFFFFFFu;
+        if ((v & 1) != was) {
+            dsp56k_set_reset(d, (v & 1) != 0, 2);       /* (MODB:MODA strapped 10: P:$E000) */
+            m->hd.dma_busy = false;
+            if (!(v & 1)) {
+                logf_(m, "DSP56001 started (MISCSR %X, PC %08X)", (unsigned)v, (unsigned)m->cpu.pc);
+                plan_events(m);
+                mips_lower_until(&m->cpu, m->next_event);
+            }
+        }
+        return;
+    }
+    case HD_HANDRX:
+        note(m, DEV_DSP_HANDRX, pa, true);
+        m->hd.reg[i] = v & 0xFFFFFFu;
+        return;
+    case HD_DMACTRL:
+        m->hd.reg[i] = v & 0xFFFFFFu;
+        if (v & 1) {
+            m->hd.dma_busy = true;
+            m->hd.dma_due = d->clk + DSP_DMA_CLOCKS(m->hd.reg[HD_DMAWDCNT] & 0xFFFF);
+        }
+        return;
+    default:
+        m->hd.reg[i] = v & 0xFFFFFFu;
+        return;
+    }
+}
+
+int ip12_audio_read(ip12_t *m, int16_t *dst, int max)
+{
+    int n = 0;
+    if (!m->cfg.audio_buf) {
+        return 0;
+    }
+    while (n < max && m->hd.audio_out != m->hd.audio_in) {
+        const int16_t *p = m->cfg.audio_buf + 2 * (m->hd.audio_out++ & (IP12_AUDIO_FRAMES - 1));
+        dst[2 * n] = p[0];
+        dst[2 * n + 1] = p[1];
+        n++;
+    }
+    return n;
+}
+
+unsigned ip12_audio_rate(const ip12_t *m)
+{
+    return m->hd.rate;
+}
+
+void ip12_audio_render(ip12_t *m, int16_t *dst, int n)
+{
+    uint32_t have = m->hd.audio_in - m->hd.audio_out;
+    if (!m->cfg.audio_buf || !have || n <= 0) {
+        memset(dst, 0, (size_t)n * 4);
+        m->hd.audio_out = m->hd.audio_in;
+        return;
+    }
+    const int16_t *buf = m->cfg.audio_buf;
+    uint32_t base = m->hd.audio_out;
+    for (int i = 0; i < n; i++) {                       /* (nearest: each output frame's source frame) */
+        uint32_t k = (uint32_t)(((uint64_t)i * have) / (uint32_t)n);
+        const int16_t *p = buf + 2 * ((base + k) & (IP12_AUDIO_FRAMES - 1));
+        dst[2 * i] = p[0];
+        dst[2 * i + 1] = p[1];
+    }
+    m->hd.audio_out = m->hd.audio_in;
+}
+
 static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
 {
     uint32_t off = pa & 0x7FFFF;
@@ -1031,8 +1577,8 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
         note(m, DEV_HPC, pa, false);
         return 1;
     }
-    if (off < 0x1BC) {                                  /* the DSP interface's registers: kept */
-        *v = lanes_get(m->hpc_dsp[(off - 0x180) >> 2], pa, size);
+    if (off < 0x1BC) {                                  /* the DSP interface's registers */
+        *v = lanes_get(hd_cpu_read(m, (off - 0x180) >> 2), pa, size);
         return 0;
     }
     if (off >= 0x1BC && off < 0x1C0) {
@@ -1070,6 +1616,9 @@ static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
         return 0;
     }
     if (off >= 0x60000) {                               /* 0x1FBE0000: the DSP's SRAM, 24 bits a word */
+        if (m->cfg.dsp) {
+            dsp_sync(m);
+        }
         *v = lanes_get(m->cfg.sram[(off >> 2) & (IP12_SRAM_WORDS - 1)], pa, size);  /* (bits 31:24 read 0: ours) */
         return 0;
     }
@@ -1121,9 +1670,8 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         return;
     }
     if (off < 0x1BC) {
-        uint32_t *r = &m->hpc_dsp[(off - 0x180) >> 2];
-        *r = size == 4 ? v : lanes_put(*r, pa, size, v);
-        note(m, DEV_DSP, pa, true);                     /* (no DSP56001 runs behind them) */
+        unsigned i = (off - 0x180) >> 2;
+        hd_cpu_write(m, i, size == 4 ? v : lanes_put(m->hd.reg[i], pa, size, v), pa);
         return;
     }
     if (off >= 0x1BC && off < 0x1C0) {
@@ -1156,6 +1704,9 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         return;                                         /* (the board revision: read only) */
     }
     if (off >= 0x60000) {
+        if (m->cfg.dsp) {
+            dsp_sync(m);
+        }
         uint32_t *r = &m->cfg.sram[(off >> 2) & (IP12_SRAM_WORDS - 1)];
         *r = (size == 4 ? v : lanes_put(*r, pa, size, v)) & 0x00FFFFFFu;
         return;
@@ -1432,6 +1983,9 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
     wd33c93_init(&m->scsi, &scsi);
     dp8573_init(&m->rtc, m->info->cpu_hz, cfg->time_now ? cfg->time_now(cfg->ctx) : -1, RTC_YEAR_BASE, 0);
     eeprom93cs56_init(&m->eeprom, cfg->nvram, (uint64_t)EEPROM_WRITE_US * m->clk_us);
+    if (cfg->dsp) {
+        dsp_init(m);
+    }
     ip12_reset(m, IP12_RESET_POWER);
 }
 
@@ -1473,7 +2027,7 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
         m->next_vblank = m->cpu.clk + m->info->cpu_hz / 60;
     }
     m->local0 = m->local1 = 0;
-    memset(m->hpc_dsp, 0, sizeof(m->hpc_dsp));
+    dsp_reset(m);
     memset(m->mdac, 0, sizeof(m->mdac));
     memset(m->lpt, 0, sizeof(m->lpt));
     if (kind == IP12_RESET_POWER) {

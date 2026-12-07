@@ -12,12 +12,13 @@ SGI     := ..
 Z8530   ?= ../../../../esp32emu/components/z8530
 SCSI    ?= ../../../../esp32emu/components/scsi
 DISKSPACE ?= ../../../../esp32emu/components/diskspace
+DSP56K  ?= ../../../../esp32emu/components/dsp56k
 BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include -I$(DSP56K)/include
 CHIPS   := $(SGI)/escc.c $(SGI)/sgikbd.c $(SGI)/lg1.c $(Z8530)/z8530.c $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
-MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
-HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h
+MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c $(DSP56K)/dsp56k.c $(DSP56K)/dsp56k_rom.c $(DSP56K)/dsp56k_dis.c
+HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(DSP56K)/include/dsp56k.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/prom_test $(BUILD)/chips_test $(BUILD)/storage_test $(BUILD)/machine_test $(PROMS)

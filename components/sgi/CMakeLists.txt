@@ -3,6 +3,6 @@
 # The CPU is components/mips, the SCC esp32emu's z8530, the SCSI targets esp32emu's scsi
 idf_component_register(SRCS "sgi.c" "ip12.c" "pit8254.c" "dp8573.c" "eeprom93cs56.c" "wd33c93.c" "seeq8003.c" "escc.c" "sgikbd.c" "lg1.c" "sgi_drives.c" "sgi_storage.c" "irix_kernel.c"
                        INCLUDE_DIRS "include"
-                       REQUIRES mips z8530 scsi diskspace
+                       REQUIRES mips z8530 scsi diskspace dsp56k
                        LDFRAGMENTS linker.lf)
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -fjump-tables -ftree-switch-conversion)

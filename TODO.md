@@ -169,11 +169,11 @@ Do not claim full SGI graphics hardware compatibility until verified.
 
 ## 8. Audio
 
-- [ ] Research SGI Indy audio hardware.
-- [ ] Implement audio device registers.
-- [ ] Implement basic audio playback.
-- [ ] Integrate audio output with the existing `sdlemu` audio system.
-- [ ] Test audio with original IRIX software.
+- [ ] Research SGI Indy audio hardware. (the Indigo's done: docs/dsp-irix-2026-12-07.md)
+- [x] Implement audio device registers. (the Indigo's DSP56001 and HPC1.5's DSP interface, 2026-12-07)
+- [x] Implement basic audio playback. (its SSI's words as stereo samples)
+- [x] Integrate audio output with the existing `sdlemu` audio system. (sdlsgi; the Tab5's built, not run)
+- [x] Test audio with original IRIX software. (IRIX 5.3's sfplay, the PROM's chime: docs/hardware.md)
 
 ## 9. Networking
 
@@ -193,7 +193,7 @@ Prioritize original SGI operating systems.
 - [ ] Boot SGI PROM.
 - [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
-- [ ] Test IRIX 5.x. (5.3 boots, logs in, reads a floppy; the window system, network and audio not yet)
+- [ ] Test IRIX 5.x. (5.3 boots, logs in, reads a floppy, plays sound with sfplay; the window system and network: phase 6 and 7)
 - [ ] Test IRIX 6.x.
 - [ ] Test X Window System.
 - [ ] Test desktop environment and standard utilities.
@@ -340,6 +340,7 @@ console on serial port 1):
 
 Left in phase 4:
 - The DSP56001 (its SRAM is memory; the PROM finds no audio processor).
+  Done 2026-12-07: phase 6's Audio.
 - The DP8573A's interrupt output (where INTR goes on the IP12 isn't known).
 
 ### Phase 5 — Storage and IRIX
@@ -508,8 +509,23 @@ Left in phase 6 (graphics):
   (chips_test), not seen on the panel by a camera.
 - [ ] Audio. The keyboard's beeps and clicks sound (2026-12-07:
   `sgikbd_sound()` in sdlsgi and on the Tab5, built, not tried on the
-  board); IRIX's audio needs the DSP56001 (its core's sketch:
-  esp32emu/docs/dsp56001-sketch-2026-12-07.md, being written).
+  board). The DSP56001 runs (2026-12-07: esp32emu's dsp56k behind HPC1.5's
+  DSP interface, docs/hardware.md "The DSP56001"): the PROM finds it and
+  plays its chime, IRIX 5.3 loads hdsp.lod at boot and sfplay's samples
+  come out bit for bit (sgi_host's SGI_WAV), sdlsgi plays them (48 kHz
+  stereo, the beeper added). Open:
+  - the Tab5: built, not run (the DSP's code in flash: with esp32emu's
+    dsp56k in internal RAM the link was 1513 bytes short); flash, listen,
+    and profile what the DSP costs the MIPS (its idle round: the 1 ms main
+    loop, the SCI timer at 19.5 kHz, the SSI's two interrupts a word; on
+    the PC 22% of the host's time with IRIX idle), then decide its code's
+    place (a noflash fragment here) and whether the setup screen needs a
+    row to leave it out;
+  - recording (the SSI receives silence; register 9's rate not followed),
+    the AES input and output, the chip's events (register 8, /IRQB);
+  - the last 5-13 ms of a sound (sfplay's tail: see hardware.md);
+  - the PROM's power-off tune and failure tune (tunes 1 and 2) not heard
+    yet; apanel and the AL's other programs not tried.
 - [ ] Graphics acceleration research.
 
 ### Phase 7 — Networking and optimization
