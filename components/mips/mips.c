@@ -279,6 +279,7 @@ static int tlb_search(mips_t *m, uint32_t vpn, uint32_t asid)
                     }
                 }
                 m->status |= MIPS_SR_TS;
+                mips_tlb_changed(m);                    /* (a shut-down TLB maps nothing) */
                 return -1;
             }
             found = e;
@@ -301,24 +302,23 @@ void mips_tlb_changed(mips_t *m)
     }
 }
 
-/* The entry vpn and asid matched last, still matching them; -1 if none */
-static inline int tlbc_get(const mips_t *m, uint32_t vpn, uint32_t asid)
+/* The EntryLo vpn and asid matched last (still the TLB's: a write empties
+   the slots of the entry's old and new VPN, a shutdown all of them) */
+static inline bool tlbc_get(const mips_t *m, uint32_t vpn, uint32_t asid, uint32_t *lo)
 {
     uint32_t s = tlbc_slot(vpn);
     if (m->tlbc_key[s] == (vpn | asid)) {
-        int e = m->tlbc_e[s];
-        if (tlb_match(m, e, vpn, asid)) {
-            return e;
-        }
+        *lo = m->tlbc_lo[s];
+        return true;
     }
-    return -1;
+    return false;
 }
 
-static inline void tlbc_put(mips_t *m, uint32_t vpn, uint32_t asid, int e)
+static inline void tlbc_put(mips_t *m, uint32_t vpn, uint32_t asid, uint32_t lo)
 {
     uint32_t s = tlbc_slot(vpn);
     m->tlbc_key[s] = vpn | asid;
-    m->tlbc_e[s] = (int8_t)e;
+    m->tlbc_lo[s] = lo;
 }
 
 /* kuseg and kseg2. A shut-down TLB maps nothing (its translations are
@@ -326,24 +326,25 @@ static inline void tlbc_put(mips_t *m, uint32_t vpn, uint32_t asid, int e)
  */
 static bool tlb_translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *cached)
 {
-    uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID;
-    int e = -1;
+    uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID, lo = 0;
+    bool found = false;
     if (!(m->status & MIPS_SR_TS)) {
-        e = tlbc_get(m, vpn, asid);
-        if (e < 0) {
-            e = tlb_search(m, vpn, asid);
+        found = tlbc_get(m, vpn, asid, &lo);
+        if (!found) {
+            int e = tlb_search(m, vpn, asid);
             if (e >= 0) {
-                tlbc_put(m, vpn, asid, e);
+                lo = m->tlb[e].lo;
+                tlbc_put(m, vpn, asid, lo);
+                found = true;
             }
         }
     }
     int code = acc == ACC_STORE ? MIPS_EXC_TLBS : MIPS_EXC_TLBL;
-    if (e < 0) {
+    if (!found) {
         /* no match: kuseg's refill through the UTLB vector, kseg2's the general */
         tlb_exception(m, va, code, (int32_t)va >= 0);
         return false;
     }
-    uint32_t lo = m->tlb[e].lo;
     if (!(lo & MIPS_LO_V)) {
         tlb_exception(m, va, code, false);
         return false;
@@ -414,9 +415,9 @@ static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cac
     if (m->status & MIPS_SR_TS) {
         return false;
     }
-    uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID;
-    int e = tlbc_get(m, vpn, asid);
-    if (e < 0) {
+    uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID, lo;
+    if (!tlbc_get(m, vpn, asid, &lo)) {
+        int e = -1;
         for (int i = 0; i < MIPS_TLB_ENTRIES; i++) {
             if (tlb_match(m, i, vpn, asid)) {
                 if (e >= 0 && (m->tlb[i].hi != m->tlb[e].hi || m->tlb[i].lo != m->tlb[e].lo)) {
@@ -428,9 +429,9 @@ static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cac
         if (e < 0) {
             return false;
         }
-        tlbc_put((mips_t *)m, vpn, asid, e);            /* (a cache of lookups: no state the CPU shows) */
+        lo = m->tlb[e].lo;
+        tlbc_put((mips_t *)m, vpn, asid, lo);           /* (a cache of lookups: no state the CPU shows) */
     }
-    uint32_t lo = m->tlb[e].lo;
     if (!(lo & MIPS_LO_V)) {
         return false;
     }
@@ -685,6 +686,7 @@ static void tlb_op(mips_t *m, uint32_t fn)
     case 0x02:                          /* TLBWI */
     case 0x06: {                        /* TLBWR */
         int e = fn == 0x02 ? (int)((m->index >> 8) & 63) : (int)mips_random(m);
+        m->tlbc_key[tlbc_slot(m->tlb[e].hi & 0xFFFFF000u)] = 1;   /* (its old mapping) */
         m->tlb[e].hi = m->entryhi & HI_MASK;
         m->tlb[e].lo = m->entrylo & LO_MASK;
         m->tlbc_key[tlbc_slot(m->entryhi & 0xFFFFF000u)] = 1;     /* (a duplicate it makes: the full compare) */

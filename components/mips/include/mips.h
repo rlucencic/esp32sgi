@@ -214,13 +214,15 @@ typedef struct mips {
        translated ones of one instruction a block clock for clock */
     bool fetch_hit;
     /* The TLB's recent lookups (a cache, no state the CPU shows): by VPN,
-       direct mapped, each the VPN and ASID looked up and the entry that
-       matched, checked on a hit; a TLB write empties its VPN's slot (a
-       duplicate it makes is then found by the full compare). Written
-       directly, the TLB needs mips_tlb_changed(). (Last: the fields translated
-       code reaches stay within a 12-bit offset) */
+       direct mapped, each the VPN and ASID looked up and the EntryLo that
+       matched; a TLB write empties the slots of the entry's old VPN and its
+       new one (a duplicate it makes is then found by the full compare), a
+       shutdown all of them. Written directly, the TLB needs
+       mips_tlb_changed(). Translated code reads it too (tlbc_lo right after
+       tlbc_key). (Last: the fields translated code reaches through s0 stay
+       within a 12-bit offset) */
     uint32_t tlbc_key[MIPS_TLB_CACHE];  /* VPN | ASID (bits 0-5 clear; 1: empty) */
-    int8_t tlbc_e[MIPS_TLB_CACHE];
+    uint32_t tlbc_lo[MIPS_TLB_CACHE];
 } mips_t;
 
 /* The bytes the caches need (the machine provides them, aligned to 4) */

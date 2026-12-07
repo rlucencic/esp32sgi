@@ -143,12 +143,12 @@ static uint32_t enc_i(uint32_t op, uint32_t rs, uint32_t rt, uint32_t imm)
 static uint32_t dst(void) { return 1 + below(15); }
 static uint32_t src(void)
 {
-    static const uint8_t pick[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 24, 25, 28, 29, 30, 31 };
+    static const uint8_t pick[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 24, 25, 28, 30, 31 };
     return pick[below(sizeof(pick))];
 }
 static uint32_t base(void)
 {
-    static const uint8_t pick[] = { 16, 16, 16, 17, 17, 18, 18, 21 };
+    static const uint8_t pick[] = { 16, 16, 16, 17, 17, 18, 18, 21, 24, 24, 29 };
     return pick[below(sizeof(pick))];
 }
 
@@ -157,6 +157,8 @@ static uint32_t s_prog[BODY + 16];
 static int s_nprog;
 static bool s_noicache;                                 /* (the second half: stores into the code) */
 static bool s_spin;                                     /* (a quarter: a tight loop of 2000 passes first) */
+static bool s_user;                                     /* (a quarter: the program in user mode, at a kuseg page) */
+static uint32_t s_code_va;                              /* the program's first instruction */
 
 static uint32_t mem_offset(int size)
 {
@@ -208,11 +210,13 @@ static uint32_t plain(int k)
         return enc_r(src(), src(), dst(), 0, x ? 0x22 : 0x20);
     }
     if (r < 92) {                                       /* left to the interpreter */
-        switch (below(4)) {
+        switch (below(6)) {
         case 0: return 0x0000000Cu;                     /* SYSCALL */
         case 1: return 0x0000000Du;                     /* BREAK */
         case 2: return 0x40006000u | dst() << 16;       /* MFC0 rt, Status */
-        default: return 0x44000000u | dst() << 16;      /* MFC1: no CU1, CpU */
+        case 3: return 0x44000000u | dst() << 16;       /* MFC1: no CU1, CpU */
+        case 4: return 0x40805000u | 28u << 16;         /* MTC0 gp, EntryHi: ASID 5 */
+        default: return 0x40805000u;                    /* MTC0 zero, EntryHi: ASID 0 */
         }
     }
     return 0;                                           /* NOP */
@@ -239,7 +243,7 @@ static void make_program(void)
             n += 2;
         } else if (r < 15 && left >= 3) {               /* J, JAL forward; JR, JALR to the loop's end */
             uint32_t x = below(4);
-            uint32_t at = CODE_PA + 4u * (uint32_t)n;
+            uint32_t at = s_code_va + 4u * (uint32_t)n;
             uint32_t to = at + 4 * (2 + below((uint32_t)(left - 1)));
             if (x < 2) {
                 s_prog[n] = (x ? 0x0C000000u : 0x08000000u) | ((to >> 2) & 0x03FFFFFFu);
@@ -414,16 +418,18 @@ int main(int argc, char **argv)
         put_word(0x4, 0);
         CODE_PA = below(2) ? 0x11000u : 0x11F00u;       /* (the second: blocks linked across a page, one page written) */
         s_spin = below(4) == 0;
+        bool uncached = below(4) == 0;
+        s_user = below(4) == 0;
+        s_code_va = s_user ? 0x00100000u | (CODE_PA & 0xFFFu) : (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
         make_program();
         for (int k = 0; k < s_nprog; k++) {
             put_word(CODE_PA + 4u * (uint32_t)k, s_prog[k]);
         }
-        bool uncached = below(4) == 0;
-        uint32_t code_va = (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
+        uint32_t code_va = s_code_va;
         /* (J/JAL's targets take the segment's top bits from the PC: kseg0's
            or kseg1's as the code's) */
         mips_reset(&s.cpu);
-        s.cpu.status = MIPS_SR_CU0;                     /* kernel, BEV off, interrupts off */
+        s.cpu.status = MIPS_SR_CU0 | (s_user ? MIPS_SR_KUC : 0);    /* BEV off, interrupts off */
         s.cpu.cause = 0;
         for (int i = 1; i < 32; i++) {
             uint32_t v = rnd();
@@ -439,7 +445,11 @@ int main(int argc, char **argv)
         s.cpu.r[18] = 0x00400F00u;
         s.cpu.r[19] = code_va + 4u * BODY;              /* (the loop's end) */
         s.cpu.r[20] = 3;
-        s.cpu.r[21] = 0xA0000000u | DEV_BASE;
+        s.cpu.r[21] = s_user ? 0x00200000u : 0xA0000000u | DEV_BASE;     /* (user mode: a TLB page, uncached) */
+        s.cpu.r[24] = 0xC0001F00u;                      /* (kseg2: a page, then one not mapped) */
+        s.cpu.r[28] = 5u << 6;                          /* (an ASID for EntryHi) */
+        s.cpu.r[29] = 0x00403000u;                      /* (the invalid page and an uncached one, both onto data the
+                                                           D-cache holds through kseg0) */
         s.cpu.r[26] = s.cpu.r[27] = 0;
         s.cpu.r[25] = 2000;                             /* (the tight loop's passes) */
         s.cpu.r[22] = code_va;                          /* (the body: overwritten through it) */
@@ -453,13 +463,25 @@ int main(int argc, char **argv)
         s.cpu.clk = 0xFFFFFFFFull - below(0x800);      /* (the clock's low word wraps during the case) */
         s.cpu.hilo_ready = 0;
         s.cpu.entryhi = 0;
-        /* the TLB: 0x00400000 valid and writable, 0x00401000 read only, 0x00402000 invalid */
+        /* the TLB: 0x00400000 valid and writable (ASID 0's only), 0x00401000
+           read only, 0x00402000 invalid; 0xC0001000 kseg2; the user mode
+           program's pages and the device's (uncached) */
         s.cpu.tlb[8].hi = 0x00400000u;
-        s.cpu.tlb[8].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[8].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V;
+        s.cpu.tlb[11].hi = 0xC0001000u;
+        s.cpu.tlb[11].lo = (DATA_PA + 0x8000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        for (int k = 0; k < 2; k++) {
+            s.cpu.tlb[12 + k].hi = s_user ? 0x00100000u + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
+            s.cpu.tlb[12 + k].lo = ((CODE_PA & ~0xFFFu) + 0x1000u * (uint32_t)k) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        }
+        s.cpu.tlb[15].hi = 0x00403000u;
+        s.cpu.tlb[15].lo = DATA_PA | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[14].hi = s_user ? 0x00200000u : 0x80002000u;
+        s.cpu.tlb[14].lo = DEV_BASE | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
         s.cpu.tlb[9].hi = 0x00401000u;
         s.cpu.tlb[9].lo = (DATA_PA + 0x5000) | MIPS_LO_V | MIPS_LO_G;
         s.cpu.tlb[10].hi = 0x00402000u;
-        s.cpu.tlb[10].lo = (DATA_PA + 0x6000) | MIPS_LO_G;
+        s.cpu.tlb[10].lo = DATA_PA | MIPS_LO_G;        /* (invalid, onto data the D-cache holds) */
         mips_tlb_changed(&s.cpu);
         /* the caches: the I-cache holds the program and the handler, the
            D-cache empty */
@@ -468,6 +490,11 @@ int main(int argc, char **argv)
             uint32_t pa = CODE_PA + 4u * (uint32_t)k, i = (pa >> 2) & s.cpu.ic.mask;
             s.cpu.ic.tag[i] = pa | 1;
             s.cpu.ic.data[i] = s_prog[k];
+        }
+        for (uint32_t pa = DATA_PA; pa < DATA_PA + 0x1000; pa += 4) {   /* (the D-cache holds the first 4 KB of data) */
+            uint32_t i = (pa >> 2) & s.cpu.dc.mask;
+            bus_peek(NULL, pa, &s.cpu.dc.data[i]);
+            s.cpu.dc.tag[i] = pa | 1;
         }
         for (uint32_t k = 0; k < 0x80 / 4 + sizeof(s_handler) / 4 && s.cpu.ic.tag; k++) {    /* (the vectors, the handler) */
             uint32_t pa = 4 * k, i = (pa >> 2) & s.cpu.ic.mask;

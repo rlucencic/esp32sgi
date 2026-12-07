@@ -343,3 +343,45 @@ each other while the clock is before `m->chain_end`.
 - The arena churns a little more (the pre-headers and slots: 232 flushes
   in 260 s instead of 177).
 - The Tab5: not measured yet.
+
+## Loads inline (2026-12-07)
+
+LB, LBU, LH, LHU and LW go through routines at the arena's start instead of
+the C helpers (LWL/LWR still call them): the site loads the address into a1
+and calls its routine, a record after the call (the PC and delay slot, the
+clocks pending, the instructions before) and the value back in a0.
+
+- **The fast path**: alignment; kseg0 by arithmetic in kernel mode, kuseg
+  and kseg2 through the TLB's recent lookups (now holding the EntryLo that
+  matched, not the entry: a TLB write empties the slots of the entry's old
+  VPN and its new one, a shutdown all of them), valid and cached; the
+  D-cache's tag, then the word from its data (host order: no swap), the byte
+  or halfword taken out. Anything else (a miss, kseg1, an uncached page, a
+  device, an exception) calls the helper with the site's clocks added to
+  `m->clk` around the call (the site's own sync adds them later), or leaves
+  for the dispatcher if it took an exception (the instructions before it
+  added to s2).
+- **Per chain in callee-saved registers** (CP0's moves aren't translated,
+  an exception leaves the chain, so they hold): the table, the D-cache's
+  tags, its data's distance, its index mask, the ASID, KUc.
+- **jit_test**: a quarter of the programs in user mode (kuseg code, the
+  device on an uncached page), a kseg2 page (and one not mapped after it),
+  a page only ASID 0's with MTC0 to EntryHi switching to 5 and back, the
+  invalid page and an uncached page onto data the D-cache holds (it starts
+  with the data's first 4 KB): 3000 of 3000. Seven planted bugs caught: LB
+  not sign-extended, no V check, no N check, no user-mode check, no ASID in
+  the lookup, the clocks not given back, an exception's instructions not
+  counted. The V and user-mode checks got through until the D-cache held
+  the data those pages reach (a miss fell to the helper, which was right).
+- **IRIX in lockstep**: 6.25 billion instructions, the pictures from 20 to
+  180 s and the final state the interpreter's. The normal run to 260 s: the
+  same desktop.
+- **The cost, by rvsim's counts** (the host's run to 260 s, `SGI_JITNOINLINE`
+  the helpers as before): calls into C 0.300 -> 0.139 a MIPS instruction,
+  RISC-V instructions run in the arena 9.25 -> 13.82 (the routines' ~20-30
+  against the helper's ~80-150 in C and ~18 at its site, which rvsim
+  doesn't count). Two such runs part after ~80 s: where the wait-loop skip
+  looks depends on when chains break, which depends on the arena's flushes
+  (232 -> 168 with smaller load sites), so the skip lands elsewhere;
+  exact mode shows the instructions themselves the same.
+- The Tab5: not measured yet.

@@ -41,7 +41,8 @@
  *                      branches (what a translating core meets)
  *   SGI_NOJIT=1        no translating core (it runs with SGI_FAST only: the
  *                      hook needs the interpreter); SGI_JITARENA=<KB> its
- *                      code's room (default 2048)
+ *                      code's room (default 2048); SGI_JITNOINLINE loads
+ *                      through the C helpers (to compare)
  *   SGI_FETCHHIT=1     cached fetches cost a hit's clock even when they miss
  *                      (the translator's rule; with SGI_JITMAX=1 a translated
  *                      run then matches the interpreter's clock for clock)
@@ -700,6 +701,10 @@ static void state(double secs)
         char rep[320];
         mips_jit_report(c, rep, sizeof(rep));
         printf("translator: %s\n", rep);
+        extern uint64_t rvsim_steps, rvsim_calls;
+        printf("translator: %llu RISC-V instructions run (%.2f a MIPS instruction), %llu calls into C (%.3f a MIPS "
+               "instruction)\n", (unsigned long long)rvsim_steps, c->insns ? (double)rvsim_steps / (double)c->insns : 0.0,
+               (unsigned long long)rvsim_calls, c->insns ? (double)rvsim_calls / (double)c->insns : 0.0);
     }
 #endif
     printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time)\n", (unsigned long long)c->wait.skips,
@@ -839,6 +844,7 @@ int main(int argc, char **argv)
                 s_m.cpu.jit->max_insns = (uint8_t)atoi(e);
             }
             s_m.cpu.jit->no_branch = getenv("SGI_JITNOBRANCH") != NULL;
+            s_m.cpu.jit->no_inline = getenv("SGI_JITNOINLINE") != NULL;
             s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
                                                                         the interpreter's run exactly) */
             if ((e = getenv("SGI_JITHOT"))) {

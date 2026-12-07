@@ -57,6 +57,11 @@ static rv_t s_rv;
 /* mips_t's fields from s0 */
 static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc, o_chain_end, o_chain_insns;
 
+/* The loads' routines at the arena's start (jit_rv_routines()): LB, LBU, LH,
+   LHU, LW */
+enum { RL_LB, RL_LBU, RL_LH, RL_LHU, RL_LW, RL_N };
+static uint32_t s_rload[RL_N];
+
 static inline uint32_t addr32(const void *p)
 {
     return (uint32_t)(uintptr_t)p;
@@ -527,6 +532,19 @@ static void load(tr_t *t, int i)
 {
     uint32_t w = t->w[i];
     unsigned rs = RS(w), rt = RT(w);
+    if (OP(w) != 0x22 && OP(w) != 0x26 && !t->j->no_inline) {
+        /* LB, LBU, LH, LHU, LW: their routine (a hit in the D-cache there, else
+           the helper with the clock up to date), the site's record after the
+           call: the PC (and the delay slot), the clocks pending and the
+           instructions before */
+        int a = get(A1, rs);
+        addimm(A1, a, SIMM(w));
+        int k = OP(w) == 0x20 ? RL_LB : OP(w) == 0x24 ? RL_LBU : OP(w) == 0x21 ? RL_LH : OP(w) == 0x25 ? RL_LHU : RL_LW;
+        jal_abs(RA, s_rload[k]);
+        rv_word(R, pcd(t, i));
+        rv_word(R, t->pend | (uint32_t)i << 16);
+        goto placed;
+    }
     sync(t);
     int a = get(A1, rs);
     addimm(A1, a, SIMM(w));
@@ -547,6 +565,7 @@ static void load(tr_t *t, int i)
     rv_mv(R, A0, S0);
     call(fn);
     check_exc(t, i);
+placed:
     if (t->commit_rt) {                                 /* (a load before this one: its value goes in first) */
         rv_lw(R, T0, o_ld_val, S0);
         rv_sw(R, T0, 4 * (int32_t)t->commit_rt, S0);
@@ -830,30 +849,186 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         sizeof(m->exc_taken) != 1) {
         return false;
     }
+    int32_t o_status = (int32_t)offsetof(mips_t, status), o_entryhi = (int32_t)offsetof(mips_t, entryhi);
+    int32_t o_dtag = (int32_t)(offsetof(mips_t, dc) + offsetof(mips_cache_t, tag));
+    int32_t o_tlbc = (int32_t)offsetof(mips_t, tlbc_key);
+    int32_t o_tlbc_lo = (int32_t)(offsetof(mips_t, tlbc_lo) - offsetof(mips_t, tlbc_key));
+    if (!imm12(o_status) || !imm12(o_entryhi) || !imm12(o_dtag) || !imm12(o_tlbc_lo)) {
+        return false;
+    }
     R->start = R->p = (uint32_t *)j->top;
     R->end = (uint32_t *)j->end;
     R->full = false;
     R->nlabels = R->nfixups = 0;
-    /* the prologue (a0 m, a1 the block): ra, s0, s1 kept */
+    /* the prologue (a0 m, a1 the block): ra, s0-s8 kept; what doesn't
+       change inside a chain (CP0's moves aren't translated, an exception
+       leaves it) for the loads' routines: s3 the TLB's recent lookups, s4
+       the D-cache's tags, s5 its data less its tags, s6 the ASID, s7 KUc, s8
+       the mask of a word's offset in the D-cache's arrays */
     j->enter = addr32(R->p);
-    rv_addi(R, SP, SP, -16);
-    rv_sw(R, RA, 12, SP);
-    rv_sw(R, S0, 8, SP);
-    rv_sw(R, S1, 4, SP);
-    rv_sw(R, S2, 0, SP);
+    rv_addi(R, SP, SP, -48);
+    rv_sw(R, RA, 44, SP);
+    for (int k = 0; k < 8; k++) {
+        rv_sw(R, k < 2 ? S0 + k : S2 + k - 2, 40 - 4 * k, SP);
+    }
     rv_mv(R, S0, A0);
     rv_mv(R, S2, X0);                                   /* (the instructions of a chain's linked blocks) */
+    rv_li(R, T0, (uint32_t)o_tlbc);
+    rv_add(R, S3, S0, T0);
+    rv_lw(R, S4, o_dtag, S0);
+    rv_li(R, S5, (m->dc.mask + 1) * 4);
+    rv_lw(R, T0, o_entryhi, S0);
+    rv_slli(R, T0, T0, 20);
+    rv_srli(R, T0, T0, 26);
+    rv_slli(R, S6, T0, 6);
+    rv_lw(R, T0, o_status, S0);
+    rv_andi(R, S7, T0, (int32_t)MIPS_SR_KUC);
+    rv_li(R, S8, m->dc.mask * 4);
     rv_jalr(R, X0, A1, 0);
     /* the exit (a0 the record): back to the dispatcher */
     j->exit = addr32(R->p);
     rv_sw(R, S2, o_chain_insns, S0);
-    rv_lw(R, RA, 12, SP);
-    rv_lw(R, S0, 8, SP);
-    rv_lw(R, S1, 4, SP);
-    rv_lw(R, S2, 0, SP);
-    rv_addi(R, SP, SP, 16);
+    rv_lw(R, RA, 44, SP);
+    for (int k = 0; k < 8; k++) {
+        rv_lw(R, k < 2 ? S0 + k : S2 + k - 2, 40 - 4 * k, SP);
+    }
+    rv_addi(R, SP, SP, 48);
     rv_ret(R);
-    if (R->full) {
+    /* an exception's record from a routine (its block's instructions added
+       to s2 there) */
+    uint32_t exc_rec = addr32(R->p);
+    rv_word(R, JIT_PC_SET);
+    rv_word(R, 0);
+    /* the loads (a1 the address, ra at the site's record: the PC | delay
+       slot, the clocks pending | the instructions before << 16; back to ra +
+       8 with the value in a0): a D-cache hit from kseg0 (kernel mode) or a
+       page in the TLB's recent lookups, valid and cached; else the helper,
+       the site's clocks in m->clk around it (an exception: out) */
+    static const void *const helper[RL_N] = {
+        (const void *)mips_jit_lb, (const void *)mips_jit_lbu, (const void *)mips_jit_lh,
+        (const void *)mips_jit_lhu, (const void *)mips_jit_lw,
+    };
+    for (int k = 0; k < RL_N; k++) {
+        s_rload[k] = addr32(R->p);
+        int slow = rv_new_label(R), kseg = rv_new_label(R), tlb = rv_new_label(R), cache = rv_new_label(R);
+        int other = rv_new_label(R);
+        if (k == RL_LW || k == RL_LH || k == RL_LHU) {
+            rv_andi(R, T0, A1, k == RL_LW ? 3 : 1);
+            rv_bnez(R, T0, slow);
+        }
+        rv_bcc(R, RV_BLT, A1, X0, kseg);
+        rv_place(R, tlb);                               /* (kuseg, kseg2: the recent lookups) */
+        rv_srli(R, T0, A1, 12);
+        rv_srli(R, T1, A1, 22);
+        rv_xor(R, T0, T0, T1);
+        rv_andi(R, T0, T0, MIPS_TLB_CACHE - 1);
+        rv_slli(R, T0, T0, 2);
+        rv_add(R, T0, T0, S3);
+        rv_lw(R, T1, 0, T0);
+        rv_srli(R, T2, A1, 12);
+        rv_slli(R, T2, T2, 12);
+        rv_or(R, T2, T2, S6);
+        rv_bcc(R, RV_BNE, T1, T2, slow);
+        rv_lw(R, T1, o_tlbc_lo, T0);
+        rv_andi(R, T2, T1, (int32_t)MIPS_LO_V);
+        rv_beqz(R, T2, slow);
+        rv_slli(R, T2, T1, 20);                         /* (N, bit 11: uncached) */
+        rv_bcc(R, RV_BLT, T2, X0, slow);
+        rv_srli(R, T1, T1, 12);
+        rv_slli(R, T1, T1, 12);
+        rv_slli(R, T2, A1, 20);
+        rv_srli(R, T2, T2, 20);
+        rv_or(R, T1, T1, T2);
+        rv_jl(R, cache);
+        rv_place(R, kseg);                              /* (kernel mode only; kseg0 here, kseg1 uncached) */
+        rv_bnez(R, S7, slow);
+        rv_srli(R, T0, A1, 29);
+        rv_addi(R, T0, T0, -4);
+        rv_bnez(R, T0, other);
+        rv_slli(R, T1, A1, 3);
+        rv_srli(R, T1, T1, 3);
+        rv_place(R, cache);                             /* (t1 the physical address) */
+        if (!m->dc.tag) {
+            rv_jl(R, slow);
+        } else {
+            rv_and(R, T0, T1, S8);
+            rv_add(R, T0, T0, S4);
+            rv_lw(R, T2, 0, T0);
+            if (k == RL_LW) {
+                rv_ori(R, T3, T1, 1);                   /* (aligned already) */
+            } else {
+                rv_andi(R, T3, T1, -4);
+                rv_ori(R, T3, T3, 1);
+            }
+            rv_bcc(R, RV_BNE, T2, T3, slow);
+            rv_add(R, T0, T0, S5);
+            rv_lw(R, A0, 0, T0);
+            if (k != RL_LW) {
+                bool byte = k == RL_LB || k == RL_LBU;
+                rv_andi(R, T3, T1, byte ? 3 : 2);
+                rv_xori(R, T3, T3, byte ? 3 : 2);
+                rv_slli(R, T3, T3, 3);
+                rv_srl(R, A0, A0, T3);
+                int sh = byte ? 24 : 16;
+                rv_slli(R, A0, A0, sh);
+                if (k == RL_LB || k == RL_LH) {
+                    rv_srai(R, A0, A0, sh);
+                } else {
+                    rv_srli(R, A0, A0, sh);
+                }
+            }
+            rv_jalr(R, X0, RA, 8);
+        }
+        rv_place(R, other);                             /* (kseg1: the helper; kseg2: the lookups) */
+        rv_addi(R, T0, T0, -1);
+        rv_beqz(R, T0, slow);
+        rv_jl(R, tlb);
+        rv_place(R, slow);
+        {
+            int nc = rv_new_label(R), nb = rv_new_label(R), exc = rv_new_label(R);
+            rv_addi(R, SP, SP, -16);
+            rv_sw(R, RA, 12, SP);
+            rv_lw(R, A2, 0, RA);
+            rv_lw(R, T0, 4, RA);
+            rv_sw(R, T0, 8, SP);
+            rv_slli(R, T0, T0, 16);
+            rv_srli(R, T0, T0, 16);
+            rv_lw(R, T1, o_clk, S0);                    /* (clk += the site's clocks) */
+            rv_add(R, T2, T1, T0);
+            rv_sw(R, T2, o_clk, S0);
+            rv_bcc(R, RV_BGEU, T2, T1, nc);
+            rv_lw(R, T3, o_clk + 4, S0);
+            rv_addi(R, T3, T3, 1);
+            rv_sw(R, T3, o_clk + 4, S0);
+            rv_place(R, nc);
+            rv_mv(R, A0, S0);
+            call(helper[k]);
+            rv_lbu(R, T0, o_exc, S0);
+            rv_bnez(R, T0, exc);
+            rv_lw(R, T0, 8, SP);                        /* (clk -= them: the site's own sync adds them) */
+            rv_slli(R, T0, T0, 16);
+            rv_srli(R, T0, T0, 16);
+            rv_lw(R, T1, o_clk, S0);
+            rv_sub(R, T2, T1, T0);
+            rv_sw(R, T2, o_clk, S0);
+            rv_bcc(R, RV_BGEU, T1, T0, nb);
+            rv_lw(R, T3, o_clk + 4, S0);
+            rv_addi(R, T3, T3, -1);
+            rv_sw(R, T3, o_clk + 4, S0);
+            rv_place(R, nb);
+            rv_lw(R, RA, 12, SP);
+            rv_addi(R, SP, SP, 16);
+            rv_jalr(R, X0, RA, 8);
+            rv_place(R, exc);                           /* (the exception taken: its block's instructions, out) */
+            rv_lw(R, T0, 8, SP);
+            rv_srli(R, T0, T0, 16);
+            rv_add(R, S2, S2, T0);
+            rv_addi(R, SP, SP, 16);
+            rv_li(R, A0, exc_rec);
+            jal_abs(X0, j->exit);
+        }
+    }
+    if (R->full || !rv_link(R)) {
         return false;
     }
     j->top = (uint8_t *)R->p;

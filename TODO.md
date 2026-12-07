@@ -511,8 +511,12 @@ Left in phase 6 (graphics):
   - [x] Blocks linked (2026-12-07): exits to a fixed PC jump to their
     target's block; exact in lockstep; 4.5 -> 17.9 instructions a dispatch on
     the host; the Tab5 not measured yet.
-  - [ ] Its next steps (the design doc's list): loads and stores inline,
-    smaller blocks and a higher heat threshold, CP0's moves.
+  - [x] Loads inline (2026-12-07): LB/LBU/LH/LHU/LW through routines (the
+    TLB's recent lookups and the D-cache's tag inline); exact in lockstep;
+    calls into C 0.30 -> 0.14 a MIPS instruction; the Tab5 not measured yet.
+  - [ ] Its next steps (the design doc's list): stores inline (a bus
+    callback for RAM's host memory), smaller blocks and a higher heat
+    threshold, CP0's moves.
 
 ---
 
