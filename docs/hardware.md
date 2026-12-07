@@ -524,7 +524,11 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
   2005 Hz).
 - Mouse: IRIX 5.3's mouse(7) [IRIX]: 4800 baud, 8N1; a five-byte block on
   any change of position or buttons: sync 10000LMR (0 pressed), X1, Y1, X2,
-  Y2, signed, positive right and up [NB dev/zs_ms.c agrees].
+  Y2, signed, positive right and up [NB dev/zs_ms.c agrees]. A move byte of
+  -121 to -128 (0x80-0x87) reads as a block's start to IRIX's X server: a
+  move of 127 down sent as -127 (0x81) lost that block and the pointer
+  stayed put (2026-12-07, sgi_host's SGI_MOUSE). The emulator sends at most
+  120 left or down a byte, the rest in the next block (ours).
 
 ## Clock and NVRAM (IP12)
 

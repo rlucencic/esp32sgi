@@ -194,9 +194,13 @@ void sgims_move(sgims_t *m, int dx, int dy, uint8_t buttons)
     m->changed = m->changed || dx || dy || m->buttons != m->sent;
 }
 
+/* A move's byte, at most 120 left or down: -121 to -128 are 0x80-0x87, the
+ * block's first byte, on which IRIX's X server finds a block's start again:
+ * a move of -127 (0x81) lost the block and the moves after it (ours, seen
+ * 2026-12-07 under sgi_host's SGI_MOUSE) */
 static int8_t take(int *v)
 {
-    int d = *v < -127 ? -127 : *v > 127 ? 127 : *v;
+    int d = *v < -120 ? -120 : *v > 127 ? 127 : *v;
     *v -= d;
     return (int8_t)d;
 }

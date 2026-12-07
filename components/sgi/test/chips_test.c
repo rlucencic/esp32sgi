@@ -968,8 +968,14 @@ static void test_kbd(void)
     sgims_move(&m, -300, 0, 2);
     sgims_block(&m, b);
     CHECK("mouse: right pressed", b[0], 0x86);
-    CHECK("mouse: -254 in one block", (int8_t)b[1] + (int8_t)b[3], -254);
-    CHECK("mouse: the rest in the next", sgims_block(&m, b) && (int8_t)b[1] == -46, 1);
+    CHECK("mouse: -240 in one block", (int8_t)b[1] + (int8_t)b[3], -240);
+    CHECK("mouse: no move byte looks like a block's first (0x80-0x87)",
+          (b[1] & 0xF8) == 0x80 || (b[2] & 0xF8) == 0x80 || (b[3] & 0xF8) == 0x80 || (b[4] & 0xF8) == 0x80, 0);
+    CHECK("mouse: the rest in the next", sgims_block(&m, b) && (int8_t)b[1] == -60, 1);
+    sgims_move(&m, 0, 300, 2);                          /* (down: the mouse's y negative) */
+    sgims_block(&m, b);
+    CHECK("mouse: 300 down, no byte 0x80-0x87", (b[2] & 0xF8) == 0x80 || (b[4] & 0xF8) == 0x80, 0);
+    CHECK("mouse: 300 down, the rest next", sgims_block(&m, b) && (int8_t)b[2] == -60, 1);
     sgims_move(&m, 0, 0, 4);
     sgims_block(&m, b);
     CHECK("mouse: middle pressed", b[0], 0x85);

@@ -335,7 +335,7 @@ static void shot(const char *path)
 
 static struct { double ms; char text[256]; } s_ktype[32];
 static int s_ktype_n, s_ktype_next;
-static struct { double ms; int dx, dy, b; } s_mouse[64];
+static struct { double ms; int dx, dy, b; } s_mouse[2048];
 static int s_mouse_n, s_mouse_next;
 
 static void parse_ktype(const char *spec)
@@ -367,7 +367,7 @@ static void parse_ktype(const char *spec)
 
 static void parse_mouse(const char *spec)
 {
-    while (spec && *spec && s_mouse_n < 64) {
+    while (spec && *spec && s_mouse_n < 2048) {
         double ms;
         int dx, dy, b, used = 0;
         if (sscanf(spec, "%lf:%d:%d:%d%n", &ms, &dx, &dy, &b, &used) != 4) {

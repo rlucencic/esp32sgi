@@ -228,6 +228,15 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   that ignored the D bit passed 3000 of 3000 until the base moved to
   0x00400F80. Nine other planted store bugs were caught at once.
 
+- **A protocol's data byte can look like its sync byte** (2026-12-07):
+  mouse(7)'s blocks start with 0x80-0x87, and the moves are signed bytes,
+  so a move of -127 (0x81) read as a new block's start to IRIX's X server:
+  the pointer stopped answering, which first looked like the X server
+  ignoring the mouse while a window opened. Found only because a script
+  moved the pointer in big steps. The moves now stop at -120 (esp32sun's
+  Mouse Systems mouse the same). Check a framed protocol's data bytes
+  against its framing.
+
 ## Working with the user
 
 - Expects changes built, flashed and checked on the board, then a short
