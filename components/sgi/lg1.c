@@ -768,6 +768,100 @@ static inline bool past_xend(const lg1_t *g, int x, int xdir)
     return xdir > 0 ? x > xendi(g) : x < xendi(g);
 }
 
+/* A pixel's byte as fast_span() writes it: the byte (dbm 0), or with double
+ * buffers the low nibble (1), the high one (2), both (3), none (4: a
+ * double-buffered write to neither buffer, counted all the same) */
+static inline void fast_put(uint8_t *q, uint8_t v, unsigned dbm)
+{
+    switch (dbm) {
+    case 0: *q = v; break;
+    case 1: *q = (uint8_t)((*q & 0xF0) | (v & 15)); break;
+    case 2: *q = (uint8_t)((*q & 0x0F) | (v & 15) << 4); break;
+    case 3: *q = (uint8_t)((v & 15) * 0x11); break;
+    default: break;
+    }
+}
+
+/* A span the plain way (the colour planes (with double buffers: their
+ * nibbles), no screen
+ * masks but the first as a rectangle passing every clip ID (a GL window's),
+ * no compare, the logic op SOURCE, every plane written, no patterns or host
+ * data, rightwards: GL's and the X server's fills and clears) written
+ * straight into its row: the same pixels and colours as pixel_put()'s way
+ * (the colours step at hidden pixels too), without its per-pixel tests.
+ * False if the span isn't such a one
+ */
+static bool fast_span(lg1_t *g, draw_t *d, uint32_t c, int x, int y, int count)
+{
+    unsigned en = d->aux2 & 15;
+    if (d->p != PLANES_COLOUR || d->comp != 7 || d->wmask != 0xFF || d->op != 3 ||
+        (c & (CMD_COLORAUX | CMD_ENZPATTERN | CMD_ENLSPATTERN | CMD_LOGICSRC)) || count <= 0 ||
+        (en && (en != 1 || !(d->aux2 & 0x10) || ((d->aux2 >> 8) & 15) != 15))) {
+        return false;
+    }
+    int sy = ((y + d->yoff) & 0xFFF) - 2048;
+    uint8_t *row = (unsigned)sy < LG1_VRAM_ROWS ? &g->vram[sy * LG1_WIDTH] : NULL;
+    int xlo = 0, xhi = LG1_WIDTH - 1;                   /* the visible columns: the screen's, mask 1's */
+    if (en && row) {
+        uint32_t mx = g->smask[0], my = g->smask[1];
+        int yy = sy & 0x7FF, l = (int)(mx & 0x7FF), r = (int)((mx >> 16) & 0x7FF);
+        if (yy < (int)(my & 0x7FF) || yy > (int)((my >> 16) & 0x7FF)) {
+            row = NULL;
+        }
+        xlo = l > xlo ? l : xlo;
+        xhi = r < xhi ? r : xhi;
+    }
+    int ux = (x + d->xoff) & 0xFFF, written = 0;
+    unsigned dbm = d->db ? (d->db_dst ? d->db_dst : 4u) : 0u;
+    if (c & CMD_SHADE) {                                /* a colour a pixel */
+        for (int i = 0; i < count; i++) {
+            uint8_t v = colour_at(g, d, x + i, y);
+            int sx = ((ux + i) & 0xFFF) - 2048;
+            if (row && sx >= xlo && sx <= xhi) {
+                fast_put(&row[sx], v, dbm);
+                written++;
+            }
+        }
+    } else if (row) {
+        uint8_t v[4];                                   /* flat: four colours at most (the dither's columns) */
+        for (int k = 0; k < 4; k++) {
+            v[k] = colour_at(g, d, x + k, y);
+        }
+        if (ux + count <= 4096) {                       /* (no wrap of the 12-bit x inside it) */
+            int sx0 = ux - 2048, i0 = sx0 < xlo ? xlo - sx0 : 0, i1 = count < xhi + 1 - sx0 ? count : xhi + 1 - sx0;
+            if (i1 > i0) {
+                uint8_t *q = row + sx0 + i0;
+                if (!(c & CMD_DITHER) && (dbm == 0 || dbm == 3)) {
+                    memset(q, dbm ? (v[0] & 15) * 0x11 : v[0], (size_t)(i1 - i0));
+                } else {
+                    for (int i = i0; i < i1; i++) {
+                        fast_put(q++, v[i & 3], dbm);
+                    }
+                }
+                written = i1 - i0;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                int sx = ((ux + i) & 0xFFF) - 2048;
+                if (sx >= xlo && sx <= xhi) {
+                    fast_put(&row[sx], v[i & 3], dbm);
+                    written++;
+                }
+            }
+        }
+    }
+    if (written) {
+        g->pixels += (uint32_t)written;
+        if (sy != d->row) {
+            if ((unsigned)d->row < LG1_HEIGHT) {
+                g->line_ver[d->row]++;
+            }
+            d->row = sy;
+        }
+    }
+    return true;
+}
+
 /* One span at row y from x: to XEND (STOPONX, and in a block never past
  * it), or 32 pixels (LENGTH32), or the host's word (COLORAUX: RWAUX1's
  * four bytes, MSB first, with QUADMODE, its low byte without; with STOPONX
@@ -791,6 +885,9 @@ static int span(lg1_t *g, draw_t *d, int x, int y)
     }
     if (d->p <= 0) {
         return x + xdir * count;
+    }
+    if (xdir > 0 && fast_span(g, d, c, x, y, count)) {
+        return x + count;
     }
     if ((c & CMD_LOGICSRC) && count) {                  /* the source row read first: overlaps either way (ours) */
         for (int i = 0; i < count; i++) {

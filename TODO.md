@@ -462,6 +462,15 @@ Left in phase 6 (graphics):
   from the X server and nothing from the kernel; the PROM and the kernel
   write the VC1's timing once, the same each time. clock runs (its hands
   in thin dithered spans: not compared with a real Indigo).
+- Fast spans (2026-12-07): electropaint's full-screen frames went through
+  pixel_put() 1.4 billion times in a run (gprof: LG1's drawing ~37% of
+  the PC's time, the interpreter the rest); spans in the colour planes
+  (double-buffered nibbles too) with no masks but a GL window's
+  rectangle, no compare, SOURCE, every plane, no patterns now go straight
+  into their rows (`fast_span()`): the same pixels to the byte (bongo,
+  buttonfly, clock, gr_osview and electropaint against the old code's
+  pictures and LG1 memory), sgi_host's electropaint run 81 s -> 55 s,
+  sdlsgi on the Pi 5 from 78-80% of real time to 100%.
 - GL (2026-12-06, the user's request: "lines, shading and GL clipping"):
   buttonfly draws as it should (its bevelled buttons, stroke lettering,
   the flight to a submenu, double-buffered and swapped) and stays clipped
