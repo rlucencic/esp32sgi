@@ -49,7 +49,9 @@ static struct {
     mips_t cpu;
     uint8_t ram[RAM_SIZE];
     uint32_t dev_count, dev_hash;
+    uint32_t last;                      /* the memory bus's last word (as the IP12's) */
 } s;
+static uint8_t *s_units[RAM_SIZE >> 12];  /* the bus's RAM for the translator's stores: 4 KB units */
 
 static uint32_t cache_mem[2 * 2 * 8192];
 
@@ -83,7 +85,12 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
 {
     (void)ctx;
     if (pa < RAM_SIZE) {
-        s.cpu.clk += WAIT_RAM;
+        /* (no wait states, the bytes and the bus's last word: what mips.h
+           asks of the bus's RAM) */
+        int sh = 8 * (4 - (int)(pa & 3) - size);
+        sh = sh > 0 ? sh : 0;
+        uint32_t mask = (size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1) << sh;
+        s.last = (s.last & ~mask) | ((v << sh) & mask);
         for (int i = size - 1; i >= 0; i--) {
             s.ram[pa + (uint32_t)i] = (uint8_t)v;
             v >>= 8;
@@ -307,7 +314,7 @@ typedef struct {
     uint32_t r[32], hi, lo, pc, npc, ld_reg, ld_val, status, cause, epc, badvaddr, context, entryhi;
     uint64_t clk, hilo, insns, exceptions;
     bool delay;
-    uint32_t dev_count, dev_hash, ram_hash, dtag_hash;
+    uint32_t dev_count, dev_hash, ram_hash, dtag_hash, last;
 } result_t;
 
 static uint32_t hash_bytes(const void *p, size_t n)
@@ -341,6 +348,7 @@ static void take(result_t *r)
     r->exceptions = s.cpu.exceptions;
     r->dev_count = s.dev_count;
     r->dev_hash = s.dev_hash;
+    r->last = s.last;
     r->ram_hash = hash_bytes(s.ram + DATA_PA, DATA_SIZE);
     r->dtag_hash = hash_bytes(s.cpu.dc.tag, (s.cpu.dc.mask + 1) * 4) ^ hash_bytes(s.cpu.dc.data, (s.cpu.dc.mask + 1) * 4);
 }
@@ -357,7 +365,7 @@ static int compare(const result_t *a, const result_t *b, int c)
     }
     CMP(hi); CMP(lo); CMP(pc); CMP(npc); CMP(delay); CMP(ld_reg); CMP(ld_val); CMP(status); CMP(cause); CMP(epc);
     CMP(badvaddr); CMP(context); CMP(entryhi); CMP(clk); CMP(hilo); CMP(insns); CMP(exceptions); CMP(dev_count);
-    CMP(dev_hash); CMP(ram_hash); CMP(dtag_hash);
+    CMP(dev_hash); CMP(ram_hash); CMP(dtag_hash); CMP(last);
 #undef CMP
     return bad;
 }
@@ -378,7 +386,8 @@ int main(int argc, char **argv)
     int show = e ? atoi(e) : -1;
     mips_model_t model = { .prid = 0x0230, .icache_kb = 32, .dcache_kb = 32, .iblock = 16, .dblock = 4,
                            .fpu = false, .fcr0 = 0, .fpu_irq = 0 };
-    mips_bus_t bus = { .ctx = NULL, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek };
+    mips_bus_t bus = { .ctx = NULL, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek,
+                       .ram = s_units, .ram_units = RAM_SIZE >> 12, .ram_shift = 12, .ram_last = &s.last };
     if (mips_cache_bytes(&model) > sizeof(cache_mem)) {
         printf("cache memory too small\n");
         return 2;
@@ -414,6 +423,13 @@ int main(int argc, char **argv)
         for (uint32_t k = 0; k < sizeof(s_handler) / 4; k++) {
             put_word(0x80 + 4 * k, s_handler[k]);
         }
+        for (uint32_t u = 0; u < RAM_SIZE >> 12; u++) {
+            s_units[u] = s.ram + (u << 12);
+        }
+        if (below(4) == 0) {                            /* (a page of data not the bus's RAM: the helpers) */
+            s_units[(DATA_PA >> 12) + below(DATA_SIZE >> 12)] = NULL;
+        }
+        s.last = rnd();
         put_word(0x0, 0x08000020u);                     /* UTLB vector: j 0x80000080 */
         put_word(0x4, 0);
         CODE_PA = below(2) ? 0x11000u : 0x11F00u;       /* (the second: blocks linked across a page, one page written) */
@@ -442,7 +458,7 @@ int main(int argc, char **argv)
         }
         s.cpu.r[16] = 0x80000000u | (DATA_PA + 0x100);
         s.cpu.r[17] = 0xA0000000u | (DATA_PA + 0x800);
-        s.cpu.r[18] = 0x00400F00u;
+        s.cpu.r[18] = 0x00400F80u;                      /* (a TLB page, then the read-only one: stores there fault) */
         s.cpu.r[19] = code_va + 4u * BODY;              /* (the loop's end) */
         s.cpu.r[20] = 3;
         s.cpu.r[21] = s_user ? 0x00200000u : 0xA0000000u | DEV_BASE;     /* (user mode: a TLB page, uncached) */
@@ -513,6 +529,7 @@ int main(int argc, char **argv)
         memcpy(s_ram0, s.ram, sizeof(s.ram));
         s_cpu0 = s.cpu;
         memcpy(s_cache0, cache_mem, sizeof(cache_mem));
+        uint32_t last0 = s.last;
 
         /* the interpreter */
         result_t a, b;
@@ -542,6 +559,7 @@ int main(int argc, char **argv)
         s.cpu = s_cpu0;
         s.dev_count = 0;
         s.dev_hash = 0;
+        s.last = last0;
         mips_jit_flush(&s.cpu);
         s.cpu.jit_on = true;
         uint64_t blocks0 = s.cpu.jit->st.block_insns;

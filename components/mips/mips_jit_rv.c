@@ -10,7 +10,9 @@
  * call into C). Loads and stores call mips.c's helpers (the interpreter's
  * load() and store(): the segments, the TLB, the D-cache, the bus), with
  * the clock brought up to date first; an exception they take leaves the
- * block at once.
+ * block at once. LB/LBU/LH/LHU/LW and SB/SH/SW go through routines at the
+ * arena's start first (jit_rv_routines()): a D-cache hit, a store into the
+ * bus's RAM, without C.
  *
  * The load delay, as the interpreter has it: a load's value is written at
  * once unless the next instruction in the block reads its register; then it
@@ -57,10 +59,12 @@ static rv_t s_rv;
 /* mips_t's fields from s0 */
 static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc, o_chain_end, o_chain_insns;
 
-/* The loads' routines at the arena's start (jit_rv_routines()): LB, LBU, LH,
-   LHU, LW */
+/* The loads' and stores' routines at the arena's start (jit_rv_routines()):
+   LB, LBU, LH, LHU, LW; SB, SH, SW (those only with the bus's RAM and a
+   D-cache: s_rstore[0] 0 otherwise) */
 enum { RL_LB, RL_LBU, RL_LH, RL_LHU, RL_LW, RL_N };
-static uint32_t s_rload[RL_N];
+enum { RS_SB, RS_SH, RS_SW, RS_N };
+static uint32_t s_rload[RL_N], s_rstore[RS_N];
 
 static inline uint32_t addr32(const void *p)
 {
@@ -593,6 +597,22 @@ static void store(tr_t *t, int i)
 {
     uint32_t w = t->w[i];
     unsigned rs = RS(w), rt = RT(w);
+    if (OP(w) != 0x2A && OP(w) != 0x2E && s_rstore[0] && !t->j->no_inline) {
+        /* SB, SH, SW: their routine (RAM through the D-cache there, else the
+           helper with the clock up to date), the site's record after the
+           call as a load's */
+        int a = get(A1, rs);
+        addimm(A1, a, SIMM(w));
+        if (rt) {
+            rv_lw(R, A2, 4 * (int32_t)rt, S0);
+        } else {
+            rv_mv(R, A2, X0);
+        }
+        jal_abs(RA, s_rstore[OP(w) == 0x28 ? RS_SB : OP(w) == 0x29 ? RS_SH : RS_SW]);
+        rv_word(R, pcd(t, i));
+        rv_word(R, t->pend | (uint32_t)i << 16);
+        return;
+    }
     sync(t);
     int a = get(A1, rs);
     addimm(A1, a, SIMM(w));
@@ -832,6 +852,106 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     return entry;
 }
 
+/* (the routines) a1's physical address into t1 for an access through the
+   D-cache: kseg0 by arithmetic in kernel mode, kuseg and kseg2 through the
+   TLB's recent lookups (s3), valid, cached and, for a store, dirty;
+   anything else (kseg1, a miss, user mode outside kuseg) to slow. t0-t2
+   used */
+static void emit_translate(int slow, bool store, int32_t o_tlbc_lo)
+{
+    int kseg = rv_new_label(R), tlb = rv_new_label(R), other = rv_new_label(R), done = rv_new_label(R);
+    rv_bcc(R, RV_BLT, A1, X0, kseg);
+    rv_place(R, tlb);                                   /* (kuseg, kseg2: the recent lookups) */
+    rv_srli(R, T0, A1, 12);
+    rv_srli(R, T1, A1, 22);
+    rv_xor(R, T0, T0, T1);
+    rv_andi(R, T0, T0, MIPS_TLB_CACHE - 1);
+    rv_slli(R, T0, T0, 2);
+    rv_add(R, T0, T0, S3);
+    rv_lw(R, T1, 0, T0);
+    rv_srli(R, T2, A1, 12);
+    rv_slli(R, T2, T2, 12);
+    rv_or(R, T2, T2, S6);
+    rv_bcc(R, RV_BNE, T1, T2, slow);
+    rv_lw(R, T1, o_tlbc_lo, T0);
+    rv_andi(R, T2, T1, (int32_t)MIPS_LO_V);
+    rv_beqz(R, T2, slow);
+    if (store) {
+        rv_andi(R, T2, T1, (int32_t)MIPS_LO_D);
+        rv_beqz(R, T2, slow);
+    }
+    rv_slli(R, T2, T1, 20);                             /* (N, bit 11: uncached) */
+    rv_bcc(R, RV_BLT, T2, X0, slow);
+    rv_srli(R, T1, T1, 12);
+    rv_slli(R, T1, T1, 12);
+    rv_slli(R, T2, A1, 20);
+    rv_srli(R, T2, T2, 20);
+    rv_or(R, T1, T1, T2);
+    rv_jl(R, done);
+    rv_place(R, other);                                 /* (kseg1: slow; kseg2: the lookups) */
+    rv_addi(R, T0, T0, -1);
+    rv_beqz(R, T0, slow);
+    rv_jl(R, tlb);
+    rv_place(R, kseg);                                  /* (kernel mode only; kseg0 here) */
+    rv_bnez(R, S7, slow);
+    rv_srli(R, T0, A1, 29);
+    rv_addi(R, T0, T0, -4);
+    rv_bnez(R, T0, other);
+    rv_slli(R, T1, A1, 3);
+    rv_srli(R, T1, T1, 3);
+    rv_place(R, done);
+}
+
+/* (the routines) the helper, the site's clocks added to m->clk around the
+   call (the site's own sync adds them later): a load's (m, a1, the site's
+   PC) or a store's (m, a1, a2, the site's PC); back to the site, or, if it
+   took an exception, out to the dispatcher with the instructions before it
+   added to s2 */
+static void emit_slow(const void *helper, bool store, uint32_t exc_rec, uint32_t exit)
+{
+    int nc = rv_new_label(R), nb = rv_new_label(R), exc = rv_new_label(R);
+    rv_addi(R, SP, SP, -16);
+    rv_sw(R, RA, 12, SP);
+    rv_lw(R, store ? A3 : A2, 0, RA);
+    rv_lw(R, T0, 4, RA);
+    rv_sw(R, T0, 8, SP);
+    rv_slli(R, T0, T0, 16);
+    rv_srli(R, T0, T0, 16);
+    rv_lw(R, T1, o_clk, S0);                            /* (clk += the site's clocks) */
+    rv_add(R, T2, T1, T0);
+    rv_sw(R, T2, o_clk, S0);
+    rv_bcc(R, RV_BGEU, T2, T1, nc);
+    rv_lw(R, T3, o_clk + 4, S0);
+    rv_addi(R, T3, T3, 1);
+    rv_sw(R, T3, o_clk + 4, S0);
+    rv_place(R, nc);
+    rv_mv(R, A0, S0);
+    call(helper);
+    rv_lbu(R, T0, o_exc, S0);
+    rv_bnez(R, T0, exc);
+    rv_lw(R, T0, 8, SP);                                /* (clk -= them) */
+    rv_slli(R, T0, T0, 16);
+    rv_srli(R, T0, T0, 16);
+    rv_lw(R, T1, o_clk, S0);
+    rv_sub(R, T2, T1, T0);
+    rv_sw(R, T2, o_clk, S0);
+    rv_bcc(R, RV_BGEU, T1, T0, nb);
+    rv_lw(R, T3, o_clk + 4, S0);
+    rv_addi(R, T3, T3, -1);
+    rv_sw(R, T3, o_clk + 4, S0);
+    rv_place(R, nb);
+    rv_lw(R, RA, 12, SP);
+    rv_addi(R, SP, SP, 16);
+    rv_jalr(R, X0, RA, 8);
+    rv_place(R, exc);                                   /* (the exception taken: its block's instructions, out) */
+    rv_lw(R, T0, 8, SP);
+    rv_srli(R, T0, T0, 16);
+    rv_add(R, S2, S2, T0);
+    rv_addi(R, SP, SP, 16);
+    rv_li(R, A0, exc_rec);
+    jal_abs(X0, exit);
+}
+
 bool jit_rv_routines(mips_t *m, mips_jit_t *j)
 {
     o_hi = (int32_t)offsetof(mips_t, hi);
@@ -856,20 +976,27 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     if (!imm12(o_status) || !imm12(o_entryhi) || !imm12(o_dtag) || !imm12(o_tlbc_lo)) {
         return false;
     }
+    /* stores inline: with the bus's RAM (units of a page at least, all
+       below the pages translated code can come from) and a D-cache */
+    const mips_bus_t *bus = &m->bus;
+    bool stores = bus->ram && m->dc.tag && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
+                  ((uint64_t)bus->ram_units << bus->ram_shift) <= JIT_PHYS_PAGES * 4096ull;
     R->start = R->p = (uint32_t *)j->top;
     R->end = (uint32_t *)j->end;
     R->full = false;
     R->nlabels = R->nfixups = 0;
-    /* the prologue (a0 m, a1 the block): ra, s0-s8 kept; what doesn't
+    /* the prologue (a0 m, a1 the block): ra, s0-s11 kept; what doesn't
        change inside a chain (CP0's moves aren't translated, an exception
-       leaves it) for the loads' routines: s3 the TLB's recent lookups, s4
-       the D-cache's tags, s5 its data less its tags, s6 the ASID, s7 KUc, s8
-       the mask of a word's offset in the D-cache's arrays */
+       leaves it) for the loads' and stores' routines: s3 the TLB's recent
+       lookups, s4 the D-cache's tags, s5 its data less its tags, s6 the
+       ASID, s7 KUc, s8 the mask of a word's offset in the D-cache's arrays,
+       s9 the bus's RAM units, s10 the translator's pages with code
+       (code_bits), s11 the bus's last word */
     j->enter = addr32(R->p);
-    rv_addi(R, SP, SP, -48);
-    rv_sw(R, RA, 44, SP);
-    for (int k = 0; k < 8; k++) {
-        rv_sw(R, k < 2 ? S0 + k : S2 + k - 2, 40 - 4 * k, SP);
+    rv_addi(R, SP, SP, -64);
+    rv_sw(R, RA, 60, SP);
+    for (int k = 0; k < 12; k++) {
+        rv_sw(R, k < 2 ? S0 + k : S2 + k - 2, 56 - 4 * k, SP);
     }
     rv_mv(R, S0, A0);
     rv_mv(R, S2, X0);                                   /* (the instructions of a chain's linked blocks) */
@@ -884,15 +1011,20 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     rv_lw(R, T0, o_status, S0);
     rv_andi(R, S7, T0, (int32_t)MIPS_SR_KUC);
     rv_li(R, S8, m->dc.mask * 4);
+    if (stores) {
+        rv_li(R, S9, addr32(bus->ram));
+        rv_li(R, S10, addr32(j->code_bits));
+        rv_li(R, S11, addr32(bus->ram_last));
+    }
     rv_jalr(R, X0, A1, 0);
     /* the exit (a0 the record): back to the dispatcher */
     j->exit = addr32(R->p);
     rv_sw(R, S2, o_chain_insns, S0);
-    rv_lw(R, RA, 44, SP);
-    for (int k = 0; k < 8; k++) {
-        rv_lw(R, k < 2 ? S0 + k : S2 + k - 2, 40 - 4 * k, SP);
+    rv_lw(R, RA, 60, SP);
+    for (int k = 0; k < 12; k++) {
+        rv_lw(R, k < 2 ? S0 + k : S2 + k - 2, 56 - 4 * k, SP);
     }
-    rv_addi(R, SP, SP, 48);
+    rv_addi(R, SP, SP, 64);
     rv_ret(R);
     /* an exception's record from a routine (its block's instructions added
        to s2 there) */
@@ -901,54 +1033,21 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     rv_word(R, 0);
     /* the loads (a1 the address, ra at the site's record: the PC | delay
        slot, the clocks pending | the instructions before << 16; back to ra +
-       8 with the value in a0): a D-cache hit from kseg0 (kernel mode) or a
-       page in the TLB's recent lookups, valid and cached; else the helper,
-       the site's clocks in m->clk around it (an exception: out) */
-    static const void *const helper[RL_N] = {
+       8 with the value in a0): a D-cache hit through emit_translate(); else
+       the helper */
+    static const void *const lhelper[RL_N] = {
         (const void *)mips_jit_lb, (const void *)mips_jit_lbu, (const void *)mips_jit_lh,
         (const void *)mips_jit_lhu, (const void *)mips_jit_lw,
     };
     for (int k = 0; k < RL_N; k++) {
         s_rload[k] = addr32(R->p);
-        int slow = rv_new_label(R), kseg = rv_new_label(R), tlb = rv_new_label(R), cache = rv_new_label(R);
-        int other = rv_new_label(R);
+        int slow = rv_new_label(R);
         if (k == RL_LW || k == RL_LH || k == RL_LHU) {
             rv_andi(R, T0, A1, k == RL_LW ? 3 : 1);
             rv_bnez(R, T0, slow);
         }
-        rv_bcc(R, RV_BLT, A1, X0, kseg);
-        rv_place(R, tlb);                               /* (kuseg, kseg2: the recent lookups) */
-        rv_srli(R, T0, A1, 12);
-        rv_srli(R, T1, A1, 22);
-        rv_xor(R, T0, T0, T1);
-        rv_andi(R, T0, T0, MIPS_TLB_CACHE - 1);
-        rv_slli(R, T0, T0, 2);
-        rv_add(R, T0, T0, S3);
-        rv_lw(R, T1, 0, T0);
-        rv_srli(R, T2, A1, 12);
-        rv_slli(R, T2, T2, 12);
-        rv_or(R, T2, T2, S6);
-        rv_bcc(R, RV_BNE, T1, T2, slow);
-        rv_lw(R, T1, o_tlbc_lo, T0);
-        rv_andi(R, T2, T1, (int32_t)MIPS_LO_V);
-        rv_beqz(R, T2, slow);
-        rv_slli(R, T2, T1, 20);                         /* (N, bit 11: uncached) */
-        rv_bcc(R, RV_BLT, T2, X0, slow);
-        rv_srli(R, T1, T1, 12);
-        rv_slli(R, T1, T1, 12);
-        rv_slli(R, T2, A1, 20);
-        rv_srli(R, T2, T2, 20);
-        rv_or(R, T1, T1, T2);
-        rv_jl(R, cache);
-        rv_place(R, kseg);                              /* (kernel mode only; kseg0 here, kseg1 uncached) */
-        rv_bnez(R, S7, slow);
-        rv_srli(R, T0, A1, 29);
-        rv_addi(R, T0, T0, -4);
-        rv_bnez(R, T0, other);
-        rv_slli(R, T1, A1, 3);
-        rv_srli(R, T1, T1, 3);
-        rv_place(R, cache);                             /* (t1 the physical address) */
-        if (!m->dc.tag) {
+        emit_translate(slow, false, o_tlbc_lo);
+        if (!m->dc.tag) {                               /* (t1 the physical address) */
             rv_jl(R, slow);
         } else {
             rv_and(R, T0, T1, S8);
@@ -979,54 +1078,101 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
             }
             rv_jalr(R, X0, RA, 8);
         }
-        rv_place(R, other);                             /* (kseg1: the helper; kseg2: the lookups) */
-        rv_addi(R, T0, T0, -1);
-        rv_beqz(R, T0, slow);
-        rv_jl(R, tlb);
         rv_place(R, slow);
-        {
-            int nc = rv_new_label(R), nb = rv_new_label(R), exc = rv_new_label(R);
-            rv_addi(R, SP, SP, -16);
-            rv_sw(R, RA, 12, SP);
-            rv_lw(R, A2, 0, RA);
-            rv_lw(R, T0, 4, RA);
-            rv_sw(R, T0, 8, SP);
-            rv_slli(R, T0, T0, 16);
-            rv_srli(R, T0, T0, 16);
-            rv_lw(R, T1, o_clk, S0);                    /* (clk += the site's clocks) */
-            rv_add(R, T2, T1, T0);
-            rv_sw(R, T2, o_clk, S0);
-            rv_bcc(R, RV_BGEU, T2, T1, nc);
-            rv_lw(R, T3, o_clk + 4, S0);
-            rv_addi(R, T3, T3, 1);
-            rv_sw(R, T3, o_clk + 4, S0);
-            rv_place(R, nc);
-            rv_mv(R, A0, S0);
-            call(helper[k]);
-            rv_lbu(R, T0, o_exc, S0);
-            rv_bnez(R, T0, exc);
-            rv_lw(R, T0, 8, SP);                        /* (clk -= them: the site's own sync adds them) */
-            rv_slli(R, T0, T0, 16);
-            rv_srli(R, T0, T0, 16);
-            rv_lw(R, T1, o_clk, S0);
-            rv_sub(R, T2, T1, T0);
-            rv_sw(R, T2, o_clk, S0);
-            rv_bcc(R, RV_BGEU, T1, T0, nb);
-            rv_lw(R, T3, o_clk + 4, S0);
-            rv_addi(R, T3, T3, -1);
-            rv_sw(R, T3, o_clk + 4, S0);
-            rv_place(R, nb);
-            rv_lw(R, RA, 12, SP);
-            rv_addi(R, SP, SP, 16);
-            rv_jalr(R, X0, RA, 8);
-            rv_place(R, exc);                           /* (the exception taken: its block's instructions, out) */
-            rv_lw(R, T0, 8, SP);
-            rv_srli(R, T0, T0, 16);
-            rv_add(R, S2, S2, T0);
-            rv_addi(R, SP, SP, 16);
-            rv_li(R, A0, exc_rec);
-            jal_abs(X0, j->exit);
+        emit_slow(lhelper[k], false, exc_rec, j->exit);
+    }
+    /* the stores (a1 the address, a2 the value, ra at the site's record as
+       a load's; back to ra + 8): cached RAM through emit_translate(), not on
+       a page translated code came from (the helper drops its blocks), as
+       mips.c's store() does it: the D-cache written through (a word always,
+       a byte or halfword merged on a hit; its data host-order words, so the
+       lane of byte k is at k ^ 3), RAM's big-endian bytes, the bus's last
+       word (a host-order word too); else the helper */
+    static const void *const shelper[RS_N] = {
+        (const void *)mips_jit_sb, (const void *)mips_jit_sh, (const void *)mips_jit_sw,
+    };
+    s_rstore[0] = 0;
+    for (int k = 0; stores && k < RS_N; k++) {
+        int size = k == RS_SB ? 1 : k == RS_SH ? 2 : 4, lane = size == 1 ? 3 : 2;
+        int sh = 32 - (int)bus->ram_shift;
+        s_rstore[k] = addr32(R->p);
+        int slow = rv_new_label(R), miss = rv_new_label(R);
+        if (size > 1) {
+            rv_andi(R, T0, A1, size - 1);
+            rv_bnez(R, T0, slow);
         }
+        emit_translate(slow, true, o_tlbc_lo);
+        rv_srli(R, T2, T1, (int)bus->ram_shift);       /* (t1 the physical address; t2 its unit's bytes) */
+        if (bus->ram_units < 2048) {
+            rv_sltiu(R, T3, T2, (int32_t)bus->ram_units);
+            rv_beqz(R, T3, slow);
+        } else {
+            rv_li(R, T3, bus->ram_units);
+            rv_bcc(R, RV_BGEU, T2, T3, slow);
+        }
+        rv_slli(R, T2, T2, sizeof(void *) == 8 ? 3 : 2);  /* (the host's pointers: their low word, rvsim's addresses) */
+        rv_add(R, T2, T2, S9);
+        rv_lw(R, T2, 0, T2);
+        rv_beqz(R, T2, slow);
+        rv_srli(R, T3, T1, 15);                         /* (a page with code: code_bits[pa >> 15] bit (pa >> 12) & 7) */
+        rv_add(R, T3, T3, S10);
+        rv_lbu(R, T3, 0, T3);
+        rv_srli(R, T4, T1, 12);
+        rv_andi(R, T4, T4, 7);
+        rv_srl(R, T3, T3, T4);
+        rv_andi(R, T3, T3, 1);
+        rv_bnez(R, T3, slow);
+        rv_and(R, T0, T1, S8);                          /* (the D-cache: t0 the tag) */
+        rv_add(R, T0, T0, S4);
+        if (size == 4) {
+            rv_ori(R, T3, T1, 1);
+            rv_sw(R, T3, 0, T0);
+            rv_add(R, T0, T0, S5);
+            rv_sw(R, A2, 0, T0);
+        } else {
+            rv_lw(R, T3, 0, T0);
+            rv_andi(R, T4, T1, -4);
+            rv_ori(R, T4, T4, 1);
+            rv_bcc(R, RV_BNE, T3, T4, miss);
+            rv_add(R, T0, T0, S5);
+            rv_andi(R, T3, T1, lane);
+            rv_xori(R, T3, T3, lane);
+            rv_add(R, T0, T0, T3);
+            if (size == 1) {
+                rv_sb(R, A2, 0, T0);
+            } else {
+                rv_sh(R, A2, 0, T0);
+            }
+            rv_place(R, miss);
+        }
+        rv_slli(R, T3, T1, sh);                         /* (RAM: the unit's bytes + pa's offset in it) */
+        rv_srli(R, T3, T3, sh);
+        rv_add(R, T2, T2, T3);
+        for (int b = size - 1; b >= 0; b--) {
+            if (b == size - 1) {
+                rv_sb(R, A2, b, T2);
+            } else {
+                rv_srli(R, T3, A2, 8 * (size - 1 - b));
+                rv_sb(R, T3, b, T2);
+            }
+        }
+        if (bus->ram_last) {
+            if (size == 4) {
+                rv_sw(R, A2, 0, S11);
+            } else {
+                rv_andi(R, T3, T1, lane);
+                rv_xori(R, T3, T3, lane);
+                rv_add(R, T3, T3, S11);
+                if (size == 1) {
+                    rv_sb(R, A2, 0, T3);
+                } else {
+                    rv_sh(R, A2, 0, T3);
+                }
+            }
+        }
+        rv_jalr(R, X0, RA, 8);
+        rv_place(R, slow);
+        emit_slow(shelper[k], true, exc_rec, j->exit);
     }
     if (R->full || !rv_link(R)) {
         return false;

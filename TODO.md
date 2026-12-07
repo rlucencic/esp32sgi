@@ -514,9 +514,14 @@ Left in phase 6 (graphics):
   - [x] Loads inline (2026-12-07): LB/LBU/LH/LHU/LW through routines (the
     TLB's recent lookups and the D-cache's tag inline); exact in lockstep;
     calls into C 0.30 -> 0.14 a MIPS instruction; the Tab5 not measured yet.
-  - [ ] Its next steps (the design doc's list): stores inline (a bus
-    callback for RAM's host memory), smaller blocks and a higher heat
-    threshold, CP0's moves.
+  - [x] Stores inline (2026-12-07): SB/SH/SW through routines into the
+    bus's RAM (`mips_bus_t.ram`), the D-cache written through inline; exact
+    in lockstep; calls into C 0.139 -> 0.028 a MIPS instruction; the
+    translator's prologue keeps s8 now (the loads' version didn't); the Tab5
+    not measured yet.
+  - [ ] Its next steps (the design doc's list): smaller blocks and a
+    higher heat threshold, CP0's moves; first the Tab5's profile of
+    today's four steps.
 
 ---
 

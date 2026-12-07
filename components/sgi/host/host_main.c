@@ -42,7 +42,7 @@
  *   SGI_NOJIT=1        no translating core (it runs with SGI_FAST only: the
  *                      hook needs the interpreter); SGI_JITARENA=<KB> its
  *                      code's room (default 2048); SGI_JITNOINLINE loads
- *                      through the C helpers (to compare)
+ *                      and stores through the C helpers (to compare)
  *   SGI_FETCHHIT=1     cached fetches cost a hit's clock even when they miss
  *                      (the translator's rule; with SGI_JITMAX=1 a translated
  *                      run then matches the interpreter's clock for clock)

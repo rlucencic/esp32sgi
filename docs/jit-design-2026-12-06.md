@@ -385,3 +385,53 @@ clocks pending, the instructions before) and the value back in a0.
   (232 -> 168 with smaller load sites), so the skip lands elsewhere;
   exact mode shows the instructions themselves the same.
 - The Tab5: not measured yet.
+
+## Stores inline (2026-12-07)
+
+SB, SH and SW go through routines at the arena's start as the loads do
+(SWL/SWR still call the helpers): the site loads the address into a1 and
+the value into a2 and calls its routine, the record after the call as a
+load's.
+
+- **The bus's RAM** (`mips_bus_t.ram`, optional): RAM's host bytes
+  (big-endian) by units of `1 << ram_shift` bytes, NULL where it isn't RAM,
+  and the promise that a store there is the bytes and nothing else: no
+  wait states (the R3000's write buffer) and no side effect but `ram_last`,
+  a word the store's bytes are merged into (the IP12's memory bus keeps
+  its last word for an empty bank's reads). The IP12 gives its 64 units of
+  4 MB (`m->unit`, which `map_memory()` changes in place) and `floating`.
+- **The fast path**: alignment; the address as a load's (kseg0 by
+  arithmetic in kernel mode, kuseg and kseg2 through the TLB's recent
+  lookups: valid, cached, and dirty for a store); a unit of the bus's RAM;
+  not a page translated code came from (`code_bits`: the helper's store()
+  drops its blocks); then what mips.c's store() does: the D-cache written
+  through (a word always, a byte or halfword merged on a hit; its data is
+  host-order words, so byte k's lane is at offset k ^ 3), RAM's bytes, the
+  last word. Anything else calls the helper, as the loads' slow path does
+  (shared now: `emit_slow()`, and `emit_translate()` for the address).
+- **Per chain in callee-saved registers**, besides the loads': s9 the
+  RAM's units, s10 `code_bits`, s11 the last word. The prologue keeps
+  s0-s11 now: the loads' version set s8 without saving it (rvsim shares
+  no registers with C, so only the board could see it; in 2e0840d's build
+  `mips_jit_run()` reloaded s8 before using it, by its disassembly).
+- **On the host** the units are 64-bit pointers: the routine reads the low
+  word of each (rvsim's addresses), indexing by `sizeof(void *)`.
+- **jit_test**: the test bus's RAM as 4 KB units (one data page not RAM in
+  a quarter of the cases: the helper), its last word compared; RAM stores
+  take no wait states there now (the bus's promise). The TLB page's base
+  moved from 0x00400F00 to 0x00400F80: with offsets of +-256 no store had
+  reached the read-only page after it. 3000 of 3000 (two seeds). Ten planted
+  bugs caught: no D check (only after the base moved), no code-page check,
+  the D-cache's byte lane, RAM's byte order, the last word not kept, its
+  lane, SW's tag not written, a partial store written on a miss, no
+  alignment check, a NULL unit used (a crash).
+- **IRIX in lockstep**: 6.25 billion instructions, the pictures from 20 to
+  180 s and the final state the interpreter's. The normal run to 260 s:
+  867 M instructions, the same desktop (the pictures to 120 s the same as
+  the loads' build's, later ones parting by timing as before).
+- **The cost, by rvsim's counts** (the host's run to 260 s): calls into C
+  0.139 -> 0.028 a MIPS instruction, RISC-V instructions run in the arena
+  13.82 -> 20.01. A fast store is ~55 RISC-V instructions (the address ~20,
+  the unit and code checks ~15, the cache, RAM's four bytes, the last
+  word); the code-page check could go into the unit table later.
+- The Tab5: not measured yet.

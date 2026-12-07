@@ -43,7 +43,7 @@ struct mips_jit {
     uint8_t hot;                        /* runs before translating (JIT_HOT; tests: 0, at once) */
     uint8_t max_insns;                  /* a block's instructions at most (JIT_MAX_INSNS; fewer to debug) */
     bool no_branch;                     /* branches left to the interpreter (to debug) */
-    bool no_inline;                     /* loads through the helpers, as before their routines (to compare) */
+    bool no_inline;                     /* loads and stores through the helpers, as before their routines (to compare) */
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
                                            slice's end, an interrupt due (mips_jit_stop() after each
                                            instruction) */

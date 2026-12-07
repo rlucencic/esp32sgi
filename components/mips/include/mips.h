@@ -110,6 +110,18 @@ typedef struct {
        without side effects or wait states; nonzero for anything else (a
        device's register). The wait-loop skip needs it */
     int (*peek)(void *ctx, uint32_t pa, uint32_t *word);
+    /* Optional (the translator's stores, MIPS_JIT builds): plain RAM as
+       big-endian bytes in units of 1 << ram_shift bytes from physical 0,
+       ram[pa >> ram_shift] (ram_units of them; NULL: not RAM) plus pa's
+       offset in its unit. A store there must be just that: no wait states
+       (the R3000's write buffer) and no side effect but, if ram_last is set,
+       the store's bytes merged into *ram_last as into a word at pa (the
+       IP12's memory bus keeps the last word written). The machine may change
+       the entries, not where the table is */
+    uint8_t *const *ram;
+    uint32_t ram_units;
+    uint32_t ram_shift;
+    uint32_t *ram_last;
 } mips_bus_t;
 
 /* The wait-loop skip (mips_wait.c): a loop of up to MIPS_WAIT_MAX
