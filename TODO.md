@@ -527,13 +527,23 @@ Left in phase 6 (graphics):
     interrupts; the console's `D` measures it): IRIX's idle with hdsp.lod
     93-102% of real time, `sfplay /usr/lib/tour/movies/newaudio.aifc`
     (5.5 s, 22.05 kHz stereo) with the machine at 73-80% while it plays.
-    Not heard yet (the board's speaker was muted): sound comes at the
-    machine's pace, so playback a fifth slow or broken, and the PROM's
-    chime (~5 M DSP instructions a second, the P4 ~1.5 M) slower still.
-    Next for it, if wanted: the remaining per-word cost (1,654 P4 clocks
-    an SSI word: the run's call per word, arbitration, the vectors'
-    bookkeeping), the ALU's own cost; a setup row to leave the DSP out
-    stays possible;
+    Playback in real time (the user's request, 2026-12-08; docs/hardware.md
+    "The DSP56001", "Playing sound in real time"): the DSP on core 0
+    (`ip12.h`'s `dsp_wake`), more of hdsp.lod's words by their own code,
+    the 8254's divisions in 32 bits, and the emulation 300 ms further ahead
+    of the speaker: a 16-file sfplay on the board played its last 90 s
+    without a gap (the console's status line: `sound gaps`), the first
+    after a boot ~0.6 s of short gaps in 85 s. Open:
+    - sfplay's start: ~10 s at 40-45% of real time (the MIPS's: translated
+      code, the interpreter, the TLB; ~60% of core 1), silence meanwhile;
+    - sound comes ~1/3 s after the machine makes it, the keyboard's clicks
+      too (the lead): a smaller lead, or the beeper mixed at the speaker,
+      if that's in the way;
+    - the PROM's chime (~5 M DSP instructions a second) still slower than
+      real time; not heard yet (the board's speaker is muted);
+    - ~3% of core 1's samples during playback in the ROM at 0x4FC012C6,
+      which the profiler names `ets_ds_enable` (ESP-IDF's ROM table puts
+      that elsewhere): not found what runs there;
   - recording (the SSI receives silence; register 9's rate not followed),
     the AES input and output, the chip's events (register 8, /IRQB);
   - the last 5-13 ms of a sound (sfplay's tail: see hardware.md);

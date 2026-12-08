@@ -540,6 +540,46 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     a 5.5 s 22.05 kHz sound playing 73-80%. Sound made in machine time plays as slowly as the machine
     runs: the chime needs ~5 M DSP instructions a second (its oscillators),
     still several times what the P4 manages, so it plays slow on the board.
+  - Playing sound in real time (2026-12-08, the user's request; measured
+    by sfplay of newaudio.aifc 16 times over in one process, ~80 s, `set
+    f=...; sfplay $f $f ...`: the console's T keeps 256 characters):
+    - The core (esp32emu's dsp56k, its CLAUDE.md row): hdsp.lod's commonest
+      words by their own code (X:/Y: moves by register indirect, absolute
+      and short absolute, MOVEP with the SSI's registers, JSET/JCLR,
+      JMP/JSR/Jcc, MOVEC with M0-M7), a decoded word a P: address
+      (`dsp_ops`), the run's fields where one load reaches them, and its
+      modulo addressing without the ROM's `__clzsi2`: `D` 1,654 -> 1,284
+      clocks an SSI word, 191 -> 166 RISC-V instructions a DSP
+      instruction. With the 8254's 64-bit divisions done in 32 bits
+      (pit8254.c's `div_small()`: libgcc's took ~2% of core 1), playback
+      ~82% -> ~90%, core 1 still full: ~65% DSP, ~20% MIPS.
+    - The DSP on core 0 (`ip12.h`'s `dsp_wake`, main.c's `dsp56k` task,
+      ip12.c's "The DSP on another core"): core 0 was 96% idle while IRIX
+      played. The CPU's periodic sync (every emulated ms) posts the DSP's
+      run up to the CPU's clock and goes on; a CPU access to the DSP's
+      registers or SRAM (~100 a second while playing: the hdsp driver's
+      interrupt) waits for that run and has the rest run there too (the DSP
+      ran at 0.68 instructions a clock on core 0, 0.51 on core 1). What the
+      DSP's side does to the CPU's (its interrupt, translated code a DMA to
+      memory overwrote) waits for the CPU's next look: up to a quantum
+      later than in step. sgi_host's `SGI_DSPTHREAD=1` runs it the same way
+      on a thread: sfplay's samples bit for bit as in step; with three
+      plays the same samples but for the files' joins (the first file
+      played 5 ms more of its tail before the next started). The task spins
+      150 us for the next post before it blocks: notifying it each time
+      cost ~10 us on each side and the cores took turns (frames 12-16.7 ms
+      instead of under 12; esp32emu's lessons).
+    - The emulation 300 ms further ahead of the speaker (main.c's
+      `AUDIO_LEAD`, the ring 683 ms): the time between IRIX's bursts (frames
+      of 50-300 ms: sfplay's start, paging in the Tab5's 16 MB, translating
+      code, disk reads) banked for them. The speaker's gaps (the console's
+      status line, `sound gaps`, ms since power-on) in 48 s of steady
+      playback: none ahead 4.3 s, 200 ms 0.2 s, 300 ms 22-44 ms; the final
+      build: a 16-file sfplay's last 90 s no gap, the first after a boot
+      0.6 s of short ones in 85 s. sfplay's start runs at 40-45% for ~10 s
+      (the MIPS: translated code, the interpreter, TLB refills), silence
+      meanwhile. Sounds come ~1/3 s after the machine makes them, the
+      keyboard's clicks too.
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

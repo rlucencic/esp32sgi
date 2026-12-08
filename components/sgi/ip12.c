@@ -177,6 +177,7 @@ static inline uint64_t now_us(const ip12_t *m)
 
 static void scc_after(ip12_t *m);
 static void dsp_sync(ip12_t *m);
+static void dsp_post(ip12_t *m);
 
 static void plan_events(ip12_t *m)
 {
@@ -244,7 +245,11 @@ static void events(ip12_t *m)
         update_irq(m);
     }
     if (m->cfg.dsp && m->cpu.clk >= m->hd.next_sync) {
-        dsp_sync(m);
+        if (m->cfg.dsp_wake) {
+            dsp_post(m);                                /* (the other core runs it meanwhile) */
+        } else {
+            dsp_sync(m);
+        }
     }
     plan_events(m);
 }
@@ -607,7 +612,16 @@ void ip12_mouse(ip12_t *m, int dx, int dy, uint8_t buttons)
 /* Bytes between memory and the channel; an address with no memory drops
  * writes and reads all ones (ours: the PIC's DMA errors aren't modelled)
  */
+static void dma_copy_x(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_memory, bool defer);
+
 static void dma_copy(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_memory)
+{
+    dma_copy_x(m, pa, buf, n, to_memory, false);
+}
+
+/* (defer: the DSP's DMA on the other core: the translated code it overwrote
+   dropped by the CPU's thread, at the next ip12_dsp_quiesce()) */
+static void dma_copy_x(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_memory, bool defer)
 {
     while (n) {
         uint32_t off = pa & 0x3FFFFF, k = 0x400000 - off;
@@ -616,7 +630,16 @@ static void dma_copy(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to_m
         if (p) {
             if (to_memory) {
                 memcpy(p + off, buf, k);
-                mips_jit_invalidate(&m->cpu, pa, k);    /* (translated code there goes) */
+                if (!defer) {
+                    mips_jit_invalidate(&m->cpu, pa, k);    /* (translated code there goes) */
+                } else {
+                    if (!m->hd.w_inval_hi || pa < m->hd.w_inval_lo) {
+                        m->hd.w_inval_lo = pa;
+                    }
+                    if (pa + k > m->hd.w_inval_hi) {
+                        m->hd.w_inval_hi = pa + k;
+                    }
+                }
             } else {
                 memcpy(buf, p + off, k);
             }
@@ -1090,6 +1113,17 @@ static void hd_cpu_irq(ip12_t *m)
     }
 }
 
+/* cintstat changed by the DSP's side: the CPU's interrupt now, or (the DSP on
+ * the other core) at the CPU's next look */
+static void hd_dsp_irq(ip12_t *m)
+{
+    if (m->hd.w_running) {
+        m->hd.w_irq = true;
+    } else {
+        hd_cpu_irq(m);
+    }
+}
+
 static void hd_irqa(ip12_t *m)
 {
     dsp56k_set_irqa(m->cfg.dsp, (m->hd.intstat & m->hd.intmask) != 0);
@@ -1169,9 +1203,9 @@ static void hd_dma_finish(ip12_t *m)
                 uint32_t v = sram[(w + i) & (IP12_SRAM_WORDS - 1)];
                 be_put(buf + 4 * i, 4, sign && (v & 0x800000) ? v | 0xFF000000u : v);
             }
-            dma_copy(m, pa, buf, 4 * k, true);
+            dma_copy_x(m, pa, buf, 4 * k, true, m->hd.w_running);
         } else {
-            dma_copy(m, pa, buf, 4 * k, false);
+            dma_copy_x(m, pa, buf, 4 * k, false, m->hd.w_running);
             for (uint32_t i = 0; i < k; i++) {
                 sram[(w + i) & (IP12_SRAM_WORDS - 1)] = be_get(buf + 4 * i, 4) & 0xFFFFFFu;
             }
@@ -1185,7 +1219,7 @@ static void hd_dma_finish(ip12_t *m)
     m->hd.intstat |= 1;
     m->hd.cintstat |= 1;
     hd_irqa(m);
-    hd_cpu_irq(m);
+    hd_dsp_irq(m);
 }
 
 /* IRIX's hdsp.lod waits for its next round (1 ms) polling the COUNTER until
@@ -1246,7 +1280,7 @@ static uint32_t hd_dsp_read(ip12_t *m, unsigned i)
     switch (i) {
     case HD_HANDRX:
         m->hd.cintstat |= 4;
-        hd_cpu_irq(m);
+        hd_dsp_irq(m);
         return m->hd.reg[i];
     case HD_INTSTAT: return m->hd.intstat;
     case HD_INTMASK: return m->hd.intmask;
@@ -1277,7 +1311,7 @@ static void hd_dsp_write(ip12_t *m, unsigned i, uint32_t v)
         m->hd.reg[i] = v;
         m->hd.handtx++;
         m->hd.cintstat |= 2;
-        hd_cpu_irq(m);
+        hd_dsp_irq(m);
         return;
     case HD_INTSTAT: m->hd.intstat &= (uint16_t)v; break;
     case HD_INTMASK: m->hd.intmask = (uint16_t)v; break;
@@ -1335,6 +1369,7 @@ static void hd_bus_write(void *ctx, int space, uint16_t a, uint32_t v)
     note(m, DEV_DSP_IO, a, true);
 }
 
+
 /* A word to the converters: a stereo frame every second one */
 static void hd_ssi_slot(ip12_t *m)
 {
@@ -1348,18 +1383,25 @@ static void hd_ssi_slot(ip12_t *m)
         if (!(m->hd.words++ & 1)) {
             m->hd.left = s;
         } else if (m->cfg.audio_buf) {
-            if (m->hd.audio_in - m->hd.audio_out >= IP12_AUDIO_FRAMES) {
+            uint32_t in = m->hd.audio_in;
+            if (in - __atomic_load_n(&m->hd.audio_out, __ATOMIC_ACQUIRE) >= IP12_AUDIO_FRAMES) {
+                if (m->hd.w_running) {
+                    goto full;                          /* (the reader's index is the CPU's: the newest goes) */
+                }
                 m->hd.audio_out++;                      /* (nobody takes them: the oldest goes) */
             }
-            int16_t *p = m->cfg.audio_buf + 2 * (m->hd.audio_in++ & (IP12_AUDIO_FRAMES - 1));
+            int16_t *p = m->cfg.audio_buf + 2 * (in & (IP12_AUDIO_FRAMES - 1));
             p[0] = (int16_t)((m->hd.left * m->mdac[1]) >> 8);
             p[1] = (int16_t)((s * m->mdac[0]) >> 8);
+            __atomic_store_n(&m->hd.audio_in, in + 1, __ATOMIC_RELEASE);   /* (read on the CPU's thread) */
+        full:;
         }
     }
     uint64_t step = m->hd.slot_step + m->hd.slot_frac;
     m->hd.slot_frac = (uint32_t)step;
     m->hd.next_slot += step >> 32;
 }
+
 
 /* The DSP's instructions one at a time, logged (ip12_t.dsp_trace) or
  * counted by address (ip12_t.dsp_prof) */
@@ -1424,8 +1466,26 @@ static void dsp_run_to(ip12_t *m, uint64_t target)
     }
 }
 
-/* The DSP run up to the CPU's present */
-static void dsp_sync(ip12_t *m)
+
+/* ---- The DSP on another core (cfg.dsp_wake): the CPU's periodic sync
+ * posts the run up to its clock (dsp_post()) and goes on while the other
+ * core runs it (ip12_dsp_work()); every other sync (a CPU access to the
+ * DSP's registers or SRAM, a reset) first waits for that run (dsp_join()),
+ * then has the other core run the rest while it waits. One side owns the
+ * DSP at a time (w_state, released and acquired), and while the other core
+ * does, what its side does to the CPU's (the interrupt, translated code a
+ * DMA overwrote) waits for the CPU's next join: up to one quantum later
+ * than in step. The sound's ring is the one thing both touch at once
+ * (audio_in, audio_out). IRIX playing sound (sgi_host, 2026-12-08): 93% of
+ * the DSP's time went by the periodic sync, 7% by the CPU's reads of
+ * HANDTX and CINTSTAT (~105 a second). The DSP's code on the other core ran
+ * at 0.68 instructions a clock against 0.51 on the CPU's (its caches its
+ * own) ---- */
+
+enum { W_CPU, W_POSTED, W_DONE };
+
+/* The CPU's clock in DSP clocks (hd.target), the next periodic sync planned */
+static uint64_t dsp_target(ip12_t *m)
 {
     uint64_t dc = m->cpu.clk - m->hd.cpu_seen;
     m->hd.cpu_seen = m->cpu.clk;
@@ -1437,7 +1497,76 @@ static void dsp_sync(ip12_t *m)
         m->hd.target += p >> 32;
         dc -= c;
     }
-    dsp_run_to(m, m->hd.target);
+    return m->hd.target;
+}
+
+/* The DSP the CPU's again: the posted run waited for, what it left done */
+static void dsp_join(ip12_t *m)
+{
+    uint32_t st = __atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE);
+    if (st == W_CPU) {
+        return;
+    }
+    if (st == W_POSTED) {
+        while (__atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE) == W_POSTED) {
+        }
+    }
+    m->hd.w_state = W_CPU;
+    if (m->hd.w_irq) {
+        m->hd.w_irq = false;
+        hd_cpu_irq(m);
+    }
+    if (m->hd.w_inval_hi) {
+        mips_jit_invalidate(&m->cpu, m->hd.w_inval_lo, m->hd.w_inval_hi - m->hd.w_inval_lo);
+        m->hd.w_inval_lo = m->hd.w_inval_hi = 0;
+    }
+}
+
+/* The DSP run up to the CPU's present */
+static void dsp_sync(ip12_t *m)
+{
+    dsp_join(m);
+    uint64_t target = dsp_target(m);
+    if (m->cfg.dsp_wake && m->cfg.dsp->clk < target) {
+        m->hd.w_target = target;                        /* (the other core runs it: faster there) */
+            __atomic_store_n(&m->hd.w_state, W_POSTED, __ATOMIC_RELEASE);
+        m->cfg.dsp_wake(m->cfg.ctx);
+        dsp_join(m);
+    } else {
+        dsp_run_to(m, target);
+    }
+}
+
+/* The periodic sync with cfg.dsp_wake: the run up to the CPU's present
+ * posted to the other core */
+static void dsp_post(ip12_t *m)
+{
+    dsp_join(m);
+    m->hd.w_target = dsp_target(m);
+    if (m->cfg.dsp->clk >= m->hd.w_target) {
+        return;                                         /* (nothing to run) */
+    }
+    __atomic_store_n(&m->hd.w_state, W_POSTED, __ATOMIC_RELEASE);
+    m->cfg.dsp_wake(m->cfg.ctx);
+}
+
+bool ip12_dsp_work(ip12_t *m)
+{
+    if (__atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE) != W_POSTED) {
+        return false;
+    }
+    m->hd.w_running = true;
+    dsp_run_to(m, m->hd.w_target);
+    m->hd.w_running = false;
+    __atomic_store_n(&m->hd.w_state, W_DONE, __ATOMIC_RELEASE);
+    return true;
+}
+
+void ip12_dsp_quiesce(ip12_t *m)
+{
+    if (m->cfg.dsp) {
+        dsp_join(m);
+    }
 }
 
 static void dsp_init(ip12_t *m)
@@ -1446,6 +1575,7 @@ static void dsp_init(ip12_t *m)
     const dsp56k_bus_t bus = { .read = hd_bus_read, .write = hd_bus_write, .port_out = hd_port_out,
                                .port_in = hd_port_in, .ctx = m };
     dsp56k_init(d, &bus);
+    dsp56k_set_ops(d, m->cfg.dsp_ops);
     uint32_t *sram = m->cfg.sram;
     for (uint32_t a = 0; a < 0x10000; a += 0x4000) {
         dsp56k_map(d, DSP56K_X, a, 0x4000, sram + ((a ^ 0x4000) & 0x7FFF));
@@ -1550,7 +1680,8 @@ int ip12_audio_read(ip12_t *m, int16_t *dst, int max)
     if (!m->cfg.audio_buf) {
         return 0;
     }
-    while (n < max && m->hd.audio_out != m->hd.audio_in) {
+    uint32_t in = __atomic_load_n(&m->hd.audio_in, __ATOMIC_ACQUIRE);  /* (the DSP may run on another core) */
+    while (n < max && m->hd.audio_out != in) {
         const int16_t *p = m->cfg.audio_buf + 2 * (m->hd.audio_out++ & (IP12_AUDIO_FRAMES - 1));
         dst[2 * n] = p[0];
         dst[2 * n + 1] = p[1];
@@ -1566,10 +1697,11 @@ unsigned ip12_audio_rate(const ip12_t *m)
 
 void ip12_audio_render(ip12_t *m, int16_t *dst, int n)
 {
-    uint32_t have = m->hd.audio_in - m->hd.audio_out;
+    uint32_t in = __atomic_load_n(&m->hd.audio_in, __ATOMIC_ACQUIRE);  /* (the DSP may run on another core) */
+    uint32_t have = in - m->hd.audio_out;
     if (!m->cfg.audio_buf || !have || n <= 0) {
         memset(dst, 0, (size_t)n * 4);
-        m->hd.audio_out = m->hd.audio_in;
+        __atomic_store_n(&m->hd.audio_out, in, __ATOMIC_RELEASE);
         return;
     }
     const int16_t *buf = m->cfg.audio_buf;
@@ -1580,7 +1712,7 @@ void ip12_audio_render(ip12_t *m, int16_t *dst, int n)
         dst[2 * i] = p[0];
         dst[2 * i + 1] = p[1];
     }
-    m->hd.audio_out = m->hd.audio_in;
+    __atomic_store_n(&m->hd.audio_out, in, __ATOMIC_RELEASE);
 }
 
 static int hpc_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
@@ -2030,6 +2162,9 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
 
 void ip12_reset(ip12_t *m, ip12_reset_t kind)
 {
+    if (m->cfg.dsp) {
+        dsp_join(m);                                    /* (the DSP's posted run done first) */
+    }
     if (kind != IP12_RESET_POWER) {
         uint64_t n = m->resets;
         if (n <= 8 || !(n & (n - 1))) {                 /* (the first eight, then powers of two) */

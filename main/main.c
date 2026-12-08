@@ -34,6 +34,7 @@
 #include "nvs.h"
 #include "emu/console.h"
 #include "emu/emu.h"
+#include "emu/speaker.h"
 #include "dsp56k_bench.h"
 #include "ip12.h"
 #include "settings.h"
@@ -61,6 +62,7 @@ static uint32_t s_jit_arena_bytes;
 static uint32_t *s_sram;
 static dsp56k_t *s_dsp;                 /* the DSP56001 (internal RAM if it fits) and its sound */
 static int16_t *s_dsp_audio;
+static uint32_t *s_dsp_ops;                     /* its decoded instructions (256 KB, PSRAM) */
 static bool s_running;
 static volatile bool s_hold;            /* the console's H: the emulation held between frames */
 static uint32_t s_frame_rem;
@@ -84,6 +86,54 @@ static void *internal_first(size_t bytes, bool *internal)
     return p ? p : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
 }
 
+/* The DSP56001 on core 0 (ip12.h's dsp_wake): its runs posted by the CPU,
+ * which goes on on core 1 meanwhile. Above the presenter, below the
+ * speaker. After a run it spins up to DSP_SPIN_US for the next before
+ * blocking, and the CPU's dsp_wake() notifies only a blocked task
+ * (s_dsp_sleeping; both sides sequentially consistent, so no post goes
+ * unseen): a notification and the wake took ~10 us on each side, ~1,000
+ * times a second while IRIX plays sound (2026-12-08: most frames then took
+ * 12-16.7 ms of the 16.7, after it under 12). A tick's sleep at least every
+ * half second all the same: core 0's idle task has a watchdog */
+#define DSP_SPIN_US     150                     /* (the next post came ~80 us after a run) */
+
+static TaskHandle_t s_dsp_task;
+static volatile uint32_t s_dsp_sleeping;
+
+static void dsp_task(void *arg)
+{
+    (void)arg;
+    int64_t slept = esp_timer_get_time();
+    for (;;) {
+        int64_t until = esp_timer_get_time() + DSP_SPIN_US;
+        if (until - slept > 500000) {
+            vTaskDelay(1);
+            slept = until = esp_timer_get_time();
+        }
+        while (!(s_mach && ip12_dsp_pending(s_mach)) && esp_timer_get_time() < until) {
+        }
+        if (!(s_mach && ip12_dsp_pending(s_mach))) {
+            __atomic_store_n(&s_dsp_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (!(s_mach && ip12_dsp_pending(s_mach))) {
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            }
+            __atomic_store_n(&s_dsp_sleeping, 0, __ATOMIC_SEQ_CST);
+            slept = esp_timer_get_time();
+        }
+        while (s_mach && ip12_dsp_work(s_mach)) {
+        }
+    }
+}
+
+static void dsp_wake(void *ctx)
+{
+    (void)ctx;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);            /* (the post's store before the look) */
+    if (__atomic_load_n(&s_dsp_sleeping, __ATOMIC_SEQ_CST)) {
+        xTaskNotifyGive(s_dsp_task);
+    }
+}
+
 static void reserve_memory(void)
 {
     settings_load();
@@ -98,6 +148,7 @@ static void reserve_memory(void)
     bool dsp_int;
     s_dsp = internal_first(sizeof(*s_dsp), &dsp_int);  /* (its RAMs and page tables: every instruction's) */
     s_dsp_audio = heap_caps_malloc(IP12_AUDIO_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_dsp_ops = heap_caps_malloc(DSP56K_OPS_FULL * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
@@ -107,6 +158,10 @@ static void reserve_memory(void)
     for (uint32_t n = 2u << 20; n >= (1u << 20) && !s_jit_arena; n >>= 1) {
         s_jit_arena = heap_caps_aligned_alloc(128, n, MALLOC_CAP_SPIRAM);
         s_jit_arena_bytes = s_jit_arena ? n : 0;
+    }
+    if (xTaskCreatePinnedToCore(dsp_task, "dsp56k", 6144, NULL, 7, &s_dsp_task, 0) != pdPASS) {
+        s_dsp_task = NULL;
+        ESP_LOGW(TAG, "no DSP task: the DSP56001 runs with the CPU on core 1");
     }
     ESP_LOGI(TAG, "the translating core: %u KB of code, %s", (unsigned)(s_jit_arena_bytes >> 10),
              s_jit_state ? "its state ok" : "no state (the interpreter alone)");
@@ -434,6 +489,10 @@ static void machine_log(void *ctx, const char *text)
 
 static bool start(void)
 {
+    if (s_running) {
+        ip12_dsp_quiesce(s_mach);                       /* (a run of the DSP on core 0 ended first) */
+        s_running = false;
+    }
     const sgi_model_info_t *m = sgi_model_info(settings.model);
     if (!s_mach || !s_icache || !s_dcache || !s_sram || !s_bank[0] || !s_bank[1] || !s_gfx || !s_gfx_mem) {
         emu_set_message("Not enough memory for the workstation: see the log.");
@@ -446,7 +505,8 @@ static bool start(void)
     }
     ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_icache, .dcache_mem = s_dcache, .sram = s_sram, .nvram = s_nvram,
                           .log = machine_log, .serial_tx = serial_tx, .time_now = host_time,
-                          .dsp = s_dsp, .audio_buf = s_dsp_audio };
+                          .dsp = s_dsp, .audio_buf = s_dsp_audio, .dsp_ops = s_dsp_ops,
+                          .dsp_wake = s_dsp_task ? dsp_wake : NULL };
     sgi_storage_bus(cfg.scsi);
     if (!ip12_memory_banks(settings.ram_mb, cfg.bank_mb) || cfg.bank_mb[2] || cfg.bank_mb[0] > 8 ||
         cfg.bank_mb[1] > 8) {
@@ -495,7 +555,15 @@ static void reset(void)
  * the frame's buffers in PSRAM ---- */
 
 #define SGI_AUDIO_HZ    48000
-#define AUDIO_RING      16384           /* stereo frames (a power of two: a third of a second) */
+#define AUDIO_RING      32768           /* stereo frames (a power of two: 683 ms) */
+/* The emulation runs up to this much further ahead of the speaker than the
+ * runtime's 40 ms (sgi_audio_pending()): IRIX playing sound has bursts of
+ * 50-300 ms frames (sfplay's start, paging in 16 MB, translating code),
+ * which the time banked between them takes up (2026-12-08, sfplay of 16
+ * files on the Tab5, 48 s: the speaker made up 4.3 s with none, 0.2 s with
+ * 200 ms, 22-44 ms with 300). The cost: sounds come ~1/3 s later, the
+ * keyboard's clicks too */
+#define AUDIO_LEAD      (300 * (SGI_AUDIO_HZ / 1000))
 #define FRAME_MAX       1024
 
 static int16_t *s_ring;
@@ -554,7 +622,8 @@ static int sgi_audio_render(int16_t *dst, int frames)
 
 static int sgi_audio_pending(void)
 {
-    return (int)(s_ring_head - s_ring_tail);
+    int p = (int)(s_ring_head - s_ring_tail) - AUDIO_LEAD;
+    return p > 0 ? p : 0;
 }
 
 
@@ -841,9 +910,11 @@ static void status(emu_json_t *j, int section)
 
 static void console_info(char *buf, size_t len)
 {
-    snprintf(buf, len, "PC %08X insns %llu MIPS %u.%02u resets %llu", s_running ? (unsigned)s_mach->cpu.pc : 0,
-             s_running ? (unsigned long long)s_mach->cpu.insns : 0ull, (unsigned)(s_mips_x100 / 100),
-             (unsigned)(s_mips_x100 % 100), s_running ? (unsigned long long)s_mach->resets : 0ull);
+    snprintf(buf, len, "PC %08X insns %llu MIPS %u.%02u resets %llu sound gaps %u ms",
+             s_running ? (unsigned)s_mach->cpu.pc : 0, s_running ? (unsigned long long)s_mach->cpu.insns : 0ull,
+             (unsigned)(s_mips_x100 / 100), (unsigned)(s_mips_x100 % 100),
+             s_running ? (unsigned long long)s_mach->resets : 0ull,
+             (unsigned)(speaker_missing_frames() / (SGI_AUDIO_HZ / 1000)));
 }
 
 /* The DSP's benchmark (esp32emu's dsp56k_bench.h) on core 1, before Start: the

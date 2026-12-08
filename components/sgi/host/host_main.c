@@ -80,6 +80,8 @@
  *                      the 40 commonest at the end, disassembled
  *   SGI_WAV=<file>     the DSP's sound (ip12_audio_read()) as a 16-bit stereo
  *                      WAV file, at the converters' rate when it starts
+ *   SGI_DSPTHREAD=1    the DSP on a thread of its own (ip12.h's dsp_wake, as
+ *                      the Tab5 runs it on its other core)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
@@ -87,6 +89,8 @@
 #define _FILE_OFFSET_BITS 64
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -841,6 +845,25 @@ static void ring(void)
     }
 }
 
+/* SGI_DSPTHREAD: the DSP's runs on a thread (ip12_dsp_work()) */
+static sem_t s_dsp_sem;
+
+static void dsp_wake(void *ctx)
+{
+    (void)ctx;
+    sem_post(&s_dsp_sem);
+}
+
+static void *dsp_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sem_wait(&s_dsp_sem);
+        ip12_dsp_work(&s_m);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -919,6 +942,13 @@ int main(int argc, char **argv)
     if (!((e = getenv("SGI_DSP")) && !strcmp(e, "0"))) {
         cfg.dsp = &s_dsp;
         cfg.audio_buf = s_audio;
+        cfg.dsp_ops = malloc(DSP56K_OPS_FULL * sizeof(uint32_t));
+        if ((e = getenv("SGI_DSPTHREAD")) && *e && strcmp(e, "0")) {
+            static pthread_t worker;
+            sem_init(&s_dsp_sem, 0, 0);
+            pthread_create(&worker, NULL, dsp_worker, NULL);
+            cfg.dsp_wake = dsp_wake;
+        }
     }
     double dsplog_ms = (e = getenv("SGI_DSPLOG")) ? atof(e) : 0, next_dsplog = dsplog_ms;
     double dspprof_ms = (e = getenv("SGI_DSPPROF")) ? atof(e) : -1;

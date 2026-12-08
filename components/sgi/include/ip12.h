@@ -99,9 +99,16 @@ typedef struct {
     uint8_t *net_buf;
     /* The DSP56001 (the host's memory, dsp56k_init()'d by the machine): NULL
        none. audio_buf: IP12_AUDIO_FRAMES x 2 samples for its sound (NULL:
-       its sound goes nowhere) */
+       its sound goes nowhere). dsp_ops: DSP56K_OPS_FULL words for its decoded
+       instructions (dsp56k_set_ops(): 256 KB, PSRAM will do; NULL: the
+       core's own 512, which IRIX's hdsp.lod outgrows playing sound).
+       dsp_wake (NULL: the DSP runs in step with the CPU, on its thread): the
+       DSP runs on another core, the machine's task calling ip12_dsp_work()
+       when woken by this (called on the CPU's thread when a run is posted) */
     dsp56k_t *dsp;
     int16_t *audio_buf;
+    uint32_t *dsp_ops;
+    void (*dsp_wake)(void *ctx);
     void *ctx;
 } ip12_config_t;
 
@@ -170,6 +177,14 @@ typedef struct ip12 {
         uint8_t chip[32];           /* the audio chip's registers as written */
         uint32_t handtx;            /* HANDTX writes (statistics) */
         uint32_t dmas;              /* DMAs (statistics) */
+        /* cfg.dsp_wake's runs (ip12.c, "The DSP on another core"): the
+           DSP's owner (one side at a time), the run posted, what the DSP's
+           side left for the CPU's to do */
+        uint32_t w_state;           /* W_CPU, W_POSTED (the other core's), W_DONE (atomic) */
+        uint64_t w_target;          /* the posted run's end (DSP clocks) */
+        bool w_running;             /* the DSP runs on the other core (its side's code asks) */
+        bool w_irq;                 /* cintstat changed: the CPU's interrupt to work out */
+        uint32_t w_inval_lo, w_inval_hi;   /* DMA to memory: translated code there to drop (hi 0: none) */
     } hd;
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F; the DSP's Y:$FFFC-$FFFF) */
     uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */
@@ -235,6 +250,19 @@ int ip12_net_receive(ip12_t *m, const uint8_t *frame, int len);
  * frames (a host's share of an emulated frame; nothing made: silence).
  * Between ip12_run()s, on the machine's thread */
 int ip12_audio_read(ip12_t *m, int16_t *dst, int max);
+
+/* With cfg.dsp_wake: the DSP's posted run, on the other core (false: none
+ * was posted). ip12_dsp_quiesce(): on the CPU's thread, the posted run
+ * waited for and its effects taken (before the machine is set up or reset
+ * from outside, or its state read) */
+bool ip12_dsp_work(ip12_t *m);
+void ip12_dsp_quiesce(ip12_t *m);
+
+/* A run posted and not yet taken (the other core's look, without taking it) */
+static inline bool ip12_dsp_pending(ip12_t *m)
+{
+    return __atomic_load_n(&m->hd.w_state, __ATOMIC_SEQ_CST) == 1;     /* (ip12.c's W_POSTED) */
+}
 unsigned ip12_audio_rate(const ip12_t *m);
 void ip12_audio_render(ip12_t *m, int16_t *dst, int n);
 

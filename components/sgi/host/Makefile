@@ -18,7 +18,7 @@ HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(MIPS)/mips_in
 
 $(BUILD)/sgi_host: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -I$(MIPS) -frounding-math $(SRCS) -no-pie -lm -o $@
+	$(CC) $(CFLAGS) -I$(MIPS) -frounding-math $(SRCS) -no-pie -lm -pthread -o $@
 
 clean:
 	rm -rf $(BUILD)
