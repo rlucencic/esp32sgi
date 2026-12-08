@@ -201,6 +201,38 @@ static bool same_code(const mips_t *m, const mips_wait_t *W)
     return 1;
 }
 
+/* A check found no wait (no loop, a pass that isn't one, a loop that
+ * counts): none in that 128-byte stretch of code for a while, twice as long
+ * each time one finds none there again, until one skips. Code that runs in
+ * short chains (the PROM's uncached loops: 64 clocks are ~5 instructions)
+ * was otherwise checked after nearly every chain, for nothing: half the
+ * Tab5's time in the PROM (2026-12-08). A wait loop there passes at most
+ * that long without its skip; one elsewhere is found as before. */
+static inline uint32_t stretch(uint32_t pc)
+{
+    return (pc >> 7) + 1;
+}
+
+static inline unsigned slot(uint32_t tag)
+{
+    return (tag ^ (tag >> 5) ^ (tag >> 10)) % MIPS_WAIT_QUIETS;
+}
+
+static int quiet(mips_t *m, mips_wait_t *W, int why)
+{
+    W->no[why]++;
+    uint32_t tag = stretch(m->pc);
+    __typeof__(W->quiet[0]) *q = &W->quiet[slot(tag)];
+    if (q->tag != tag || !q->len) {
+        q->tag = tag;
+        q->len = MIPS_WAIT_QUIET_MIN;
+    } else if (q->len < MIPS_WAIT_QUIET_MAX) {
+        q->len *= 2;
+    }
+    q->until = m->clk + q->len;
+    return 0;
+}
+
 int mips_wait_check(mips_t *m)
 {
     mips_wait_t *W = &m->wait;
@@ -208,6 +240,11 @@ int mips_wait_check(mips_t *m)
     W->near = pc;
     if (pc - near + 4u * MIPS_WAIT_MAX > 8u * MIPS_WAIT_MAX) {
         W->no[MIPS_WAIT_NO_MOVED]++;
+        return 0;
+    }
+    uint32_t tag = stretch(pc);
+    if (W->quiet[slot(tag)].tag == tag && m->clk < W->quiet[slot(tag)].until) {
+        W->no[MIPS_WAIT_NO_QUIET]++;
         return 0;
     }
     if (m->delay || m->ld_reg) {
@@ -225,13 +262,11 @@ int mips_wait_check(mips_t *m)
     }
     if (!W->end || pc < W->start || pc >= W->end || (!W->dead && !same_code(m, W))) {
         if (!find(m, W, pc)) {
-            W->no[MIPS_WAIT_NO_FIND]++;
-            return 0;
+            return quiet(m, W, MIPS_WAIT_NO_FIND);
         }
     }
     if (W->dead) {
-        W->no[MIPS_WAIT_NO_COUNTS]++;
-        return 0;
+        return quiet(m, W, MIPS_WAIT_NO_COUNTS);
     }
     wregs_t s1, s2, s3;
     memcpy(s1.r, m->r, sizeof(s1.r));
@@ -241,19 +276,16 @@ int mips_wait_check(mips_t *m)
     s2 = s1;
     if ((pc != W->start && pass(m, W, &s1, pc, &n1) != PASS_OK) ||
         ((s2 = s1), pass(m, W, &s2, W->start, &n2) != PASS_OK)) {
-        W->no[MIPS_WAIT_NO_PASS]++;
-        return 0;
+        return quiet(m, W, MIPS_WAIT_NO_PASS);
     }
     if (memcmp(&s1, &s2, sizeof(s1))) {
         s3 = s2;
         if (pass(m, W, &s3, W->start, &n3) != PASS_OK) {
-            W->no[MIPS_WAIT_NO_PASS]++;
-            return 0;
+            return quiet(m, W, MIPS_WAIT_NO_PASS);
         }
         if (memcmp(&s2, &s3, sizeof(s2))) {
             W->dead = true;                             /* (it counts: a delay loop, not a wait) */
-            W->no[MIPS_WAIT_NO_COUNTS]++;
-            return 0;
+            return quiet(m, W, MIPS_WAIT_NO_COUNTS);
         }
         s1 = s2;                                        /* (the fixed point a pass later) */
         n1 += n2;
@@ -271,5 +303,6 @@ int mips_wait_check(mips_t *m)
         m->clk = m->until;
     }
     W->skips++;
+    W->quiet[slot(tag)].len = 0;
     return 1;
 }

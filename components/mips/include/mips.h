@@ -140,14 +140,22 @@ enum {
     MIPS_WAIT_NO_FIND,                  /* no branch back to the PC */
     MIPS_WAIT_NO_PASS,                  /* a pass leaves the loop, stores, faults, misses the D-cache... */
     MIPS_WAIT_NO_COUNTS,                /* no fixed point: the loop counts */
+    MIPS_WAIT_NO_QUIET,                 /* near where the last checks found no wait, not long after */
     MIPS_WAIT_NO_N
 };
+#define MIPS_WAIT_QUIET_MIN 256         /* clocks without checks in a 128-byte stretch whose check found no */
+#define MIPS_WAIT_QUIET_MAX 32768       /* wait, doubling (up to ~1 ms) while the checks there find none */
+#define MIPS_WAIT_QUIETS    32          /* stretches remembered (by PC >> 7) */
 typedef struct {
     uint32_t start, end;                /* the loop found last: [start, end) (VAs; end 0: none) */
     uint32_t pa;                        /* start's physical address then */
     bool dead;                          /* it isn't a wait loop (its code does more) */
     uint32_t near;                      /* the PC the last check saw (checks only while the CPU stays near) */
     uint32_t words[MIPS_WAIT_MAX];      /* its instructions */
+    struct {
+        uint64_t until;                 /* no checks in the stretch before this clock (its last found no wait) */
+        uint32_t tag, len;              /* PC >> 7 + 1 (0: none); the next quiet's length */
+    } quiet[MIPS_WAIT_QUIETS];
     uint64_t skips, clocks;             /* slices' ends reached so, the clocks they passed */
     uint64_t no[MIPS_WAIT_NO_N];        /* checks that didn't skip, by why (MIPS_WAIT_NO_*) */
 } mips_wait_t;

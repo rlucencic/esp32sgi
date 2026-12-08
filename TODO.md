@@ -564,9 +564,19 @@ Left in phase 6 (graphics):
     in lockstep; calls into C 0.139 -> 0.028 a MIPS instruction; the
     translator's prologue keeps s8 now (the loads' version didn't); the Tab5
     not measured yet.
+  - [x] The wait-loop check backs off (2026-12-08): a check that finds no
+    wait (no loop, a pass that isn't one, a counting loop) leaves that
+    128-byte stretch of code alone for 256 clocks, doubling to ~1 ms while
+    the checks there keep finding none (32 stretches remembered). The
+    PROM's uncached code ran ~5 instructions a chain, a check after nearly
+    every chain: its halt loop on the Tab5 36-37% of real time -> 57%
+    (the interpreter alone 53-54%); the host's PROM 7.2 M checks -> 1.1 M,
+    IRIX's 200 s boot and idle the same skips (86.8% of the time),
+    instructions +0.3%.
   - [ ] Its next steps (the design doc's list): smaller blocks and a
-    higher heat threshold, CP0's moves; first the Tab5's profile of
-    today's four steps.
+    higher heat threshold, CP0's moves. The Tab5 (2026-12-08, today's
+    four steps and the DSP): IRIX 5.3 from Start to xdm's login in ~5 min
+    (the 2026-12-06 build: 20 min), fsck included once.
 
 ---
 

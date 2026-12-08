@@ -824,10 +824,10 @@ static void state(double secs)
 #endif
     printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time)\n", (unsigned long long)c->wait.skips,
            (double)c->wait.clocks / s_m.clk_us / 1000.0, c->clk ? 100.0 * (double)c->wait.clocks / (double)c->clk : 0.0);
-    printf("wait loops: checks without a skip: moved %llu, state %llu, no loop %llu, pass %llu, counts %llu; the loop "
-           "%08X-%08X\n", (unsigned long long)c->wait.no[0], (unsigned long long)c->wait.no[1],
+    printf("wait loops: checks without a skip: moved %llu, state %llu, no loop %llu, pass %llu, counts %llu, quiet %llu; "
+           "the loop %08X-%08X\n", (unsigned long long)c->wait.no[0], (unsigned long long)c->wait.no[1],
            (unsigned long long)c->wait.no[2], (unsigned long long)c->wait.no[3], (unsigned long long)c->wait.no[4],
-           (unsigned)c->wait.start, (unsigned)c->wait.end);
+           (unsigned long long)c->wait.no[5], (unsigned)c->wait.start, (unsigned)c->wait.end);
 }
 
 static void ring(void)
