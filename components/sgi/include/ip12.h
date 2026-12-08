@@ -194,6 +194,7 @@ typedef struct ip12 {
     uint32_t io_trace_lo, io_trace_hi;      /* physical accesses logged between these (0: none) */
     bool scsi_trace;                /* each CDB and the WD33C93A's interrupts logged */
     uint32_t dsp_trace;             /* the DSP's next n instructions logged (disassembled, with SP, LA, LC) */
+    uint32_t *dsp_prof;             /* NULL, or 65536 counts: the DSP's instructions by P address (run one at a time) */
     uint64_t resets;
 } ip12_t;
 

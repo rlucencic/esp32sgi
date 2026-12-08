@@ -475,7 +475,8 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     known, and hdsp.lod measures it against its own clock for its 1 ms
     rounds, so any rate works). A poll (the same instruction reading it
     again with no other I/O between) waits for the next tick: the main
-    loop's wait comes to ~40 turns a round instead of ~1000.
+    loop's wait comes to ~40 turns a round instead of ~1000 (and, since
+    2026-12-08, none: below).
   - The DMA: DMAWDCNT words between the physical byte address GIOADDM:L
     (big-endian 32-bit words) and SRAM word PBUSADD; to memory sign-extended
     when MISCSR bit 6 is set (hdsp.lod's $48 for the audio rings: their
@@ -503,11 +504,34 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     ten times as many and cost the CPU 15% more instructions.
   - Cost (sgi_host on the Linux PC, IRIX 5.3 booted and idle, 150 s of
     machine time): 51.7 s on the host against 42.1 s without the DSP. With
-    hdsp.lod loaded the DSP runs ~1.5 M instructions a second of machine
+    hdsp.lod loaded the DSP ran ~1.4 M instructions a second of machine
     time: two SSI interrupts for each of 96,000 words a second, the SCI
-    timer's at 19.5 kHz, the main loop's COUNTER poll at least once a word
-    (it can't sleep past the next word: the SSI's interrupts must be taken
-    on time); gprof: 27% of the host's time in the DSP.
+    timer's at 19.5 kHz, and above all (62%) the main loop's COUNTER poll,
+    a turn of 6 instructions after every word's interrupts; gprof: 27% of
+    the host's time in the DSP. On the Tab5 (2026-12-08) that was the
+    whole of core 1 and IRIX's idle at 48-50% of real time instead of
+    100%.
+  - The main loop's wait (2026-12-08): ip12.c matches the loop's 8 words
+    around the COUNTER read (CLR B / MOVE Y:$FFE5,B1 / SUB A,B / MOVE B1,B
+    / TST B / JLT back: it leaves once COUNTER - A1 - (A0 != 0), 24 bits,
+    is positive), works out the tick that ends it and has the core wait at
+    the loop's start until then (esp32emu's `dsp56k_idle_until()`):
+    interrupts taken as usual come back to the waiting, a change to A or a
+    reset ends it. Other code runs as it is. The DSP's instructions at
+    IRIX's idle: 0.47 M a second (the SSI's interrupts and the rounds'
+    work); during sfplay 0.75 M; the PROM's chime 3.2 M (its oscillators:
+    real work). sfplay's samples and the chime the same bit for bit; the
+    host's 200 s boot and idle 48 s instead of 53.
+  - On the Tab5 (2026-12-08, with the wait, the arbitration kept per IPR
+    and a fast interrupt's two words in one step): IRIX idle with hdsp.lod
+    at 73-82% of real time (100% without it), core 1 ~85% in the DSP: ~830
+    P4 clocks a DSP instruction, mostly per step and per SSI word (96,000
+    a second), not in any one place. The DSP's hot functions in internal
+    RAM (~19 KB) made no difference (73-80% either way) and cost the
+    presenter 20 KB of DMA RAM: left in flash. Sound made in machine time
+    plays as slowly as the machine runs: the PROM's chime (the machine at
+    15-17% meanwhile) and playback (est. ~50%) aren't heard in time on the
+    board; that needs a several times faster DSP interpreter.
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

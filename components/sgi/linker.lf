@@ -7,3 +7,20 @@ archive: libsgi.a
 entries:
     ip12 (noflash)
     pit8254 (noflash)
+    # what runs once, rarely or off the emulation task back in flash:
+    # internal code shares sram_low (~179 KB) with the small data, and room
+    # there is room for hot code (2026-12-08)
+    ip12:ip12_init (default)
+    ip12:ip12_reset (default)
+    ip12:ip12_nvram_new (default)
+    ip12:ip12_nvram_checksum (default)
+    ip12:ip12_nvram_changed (default)
+    ip12:ip12_memory_banks (default)
+    ip12:ip12_icache_bytes (default)
+    ip12:ip12_dcache_bytes (default)
+    ip12:ip12_audio_render (default)
+    ip12:scsi_trace_cdb (default)
+    ip12:scsi_trace_int (default)
+    ip12:write_error (default)
+    ip12:note (default)
+    pit8254:pit8254_init (default)

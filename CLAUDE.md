@@ -72,7 +72,8 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   SGI_JITNOINLINE (loads and stores through the C helpers, to compare);
   SGI_DSP=0 (no DSP56001), SGI_WAV=<file> (its sound as a WAV file, at
   the converters' rate), SGI_DSPLOG=<ms> (its state that often),
-  SGI_DSPTRACE=<n> (its first n instructions); to
+  SGI_DSPTRACE=<n> (its first n instructions), SGI_DSPPROF=<ms> (from then
+  on its instructions counted by address: the 40 commonest at the end); to
   debug it SGI_FETCHHIT (cached fetches all hits, its rule), SGI_JITMAX=<n>,
   SGI_JITNOBRANCH, SGI_JITHOT=<n>, SGI_JITEXACT (blocks leave where the
   interpreter would stop: with SGI_FETCHHIT and SGI_NOWAIT the interpreter's
@@ -248,6 +249,26 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   failed) runs MAKEDEV's hdsp target when `hinv -c audio` shows one and
   /dev/hdsp/hdsp0control is missing; the next boot's dsploader then loaded
   the DSP. Read the init scripts before planning to patch a disk image.
+
+- **A wait that interrupts come back to must be skipped across them**
+  (2026-12-08): hdsp.lod's main loop polls HPC1.5's COUNTER until its
+  next 1 ms round; ip12.c already let a poll stall to the next tick, but
+  every SSI word (96,000 a second) ends the DSP's run and its interrupts
+  return to the loop, which ran a whole turn each time: 62% of the DSP's
+  instructions, half the Tab5's speed at IRIX's idle. Matching the loop's
+  words and letting the core wait at its start until the tick that ends
+  it, interrupts and all (`dsp56k_idle_until()`), took that away
+  (48-50% -> 70-77%). A DSP profile by address (sgi_host's SGI_DSPPROF)
+  found it in one run.
+- **Measure a code placement before paying internal RAM for it**
+  (2026-12-08): the DSP's hot functions in internal RAM (19 KB, room made
+  by sending ip12's cold functions to flash) changed nothing on the Tab5
+  (IRIX idle 73-80% either way) and took 20 KB from the presenter's DMA
+  RAM. esp32sun's 2% -> 18% was a working set the emulated RAM's traffic
+  kept evicting; the DSP's idle round is small and its cost per step.
+  Likewise the PROM's uncached code: interpreting it (the translator's
+  "slow" case) won before the wait check backed off, lost after (57%
+  translated against 46-53%). Profile again after each change.
 
 ## Working with the user
 

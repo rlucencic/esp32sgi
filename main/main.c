@@ -793,9 +793,11 @@ static void status(emu_json_t *j, int section)
     }
     const sgi_model_info_t *m = sgi_model_info(settings.model);
     char text[320];
-    snprintf(text, sizeof(text), "%s (%s): %s, %u MB, %s; boot PROM %s <span class=\"dim\">(no network or sound "
-             "yet: TODO.md)</span>", m->name, m->board, m->cpu, (unsigned)settings.ram_mb,
-             settings.gfx ? "LG1 graphics" : "no graphics",
+    snprintf(text, sizeof(text), "%s (%s): %s, %u MB, %s, audio: the DSP56001 %s at %u Hz; boot PROM %s "
+             "<span class=\"dim\">(no network yet: TODO.md)</span>", m->name, m->board, m->cpu,
+             (unsigned)settings.ram_mb, settings.gfx ? "LG1 graphics" : "no graphics",
+             !s_running || !s_dsp ? "stopped" : s_dsp->in_reset ? "held in reset" : "running",
+             s_running ? ip12_audio_rate(s_mach) : 0,
              !s_prom_ok ? "none" : s_prom_known ? s_prom_known->banner : "not known");
     emu_json_row(j, "System", text);
     if (s_running && settings.gfx) {

@@ -514,13 +514,21 @@ Left in phase 6 (graphics):
   plays its chime, IRIX 5.3 loads hdsp.lod at boot and sfplay's samples
   come out bit for bit (sgi_host's SGI_WAV), sdlsgi plays them (48 kHz
   stereo, the beeper added). Open:
-  - the Tab5: built, not run (the DSP's code in flash: with esp32emu's
-    dsp56k in internal RAM the link was 1513 bytes short); flash, listen,
-    and profile what the DSP costs the MIPS (its idle round: the 1 ms main
-    loop, the SCI timer at 19.5 kHz, the SSI's two interrupts a word; on
-    the PC 22% of the host's time with IRIX idle), then decide its code's
-    place (a noflash fragment here) and whether the setup screen needs a
-    row to leave it out;
+  - the Tab5 (2026-12-08, flashed and profiled; docs/hardware.md "The
+    DSP56001"): the PROM finds it (hinv), IRIX's chkdev made /dev/hdsp
+    there too and hdsp.lod loads at boot (dsploader by hand: status 0).
+    It cost half the machine at IRIX's idle (48-50% of real time instead
+    of 100%), hdsp.lod's COUNTER wait turning after every SSI word; with
+    that wait skipped (`dsp56k_idle_until()`), the arbitration kept per
+    IPR and a fast interrupt in one step: 73-82%. Its code stays in flash
+    (internal RAM: no difference, 20 KB less DMA RAM). Not heard yet (the
+    board's speaker was muted): sound comes at the machine's pace, so the
+    PROM's chime (the machine at 15-17% while it plays) and IRIX's
+    playback (est. ~50%) will be slow and broken until the DSP's
+    interpreter is several times faster (~830 P4 clocks a DSP instruction
+    now, spread over each step and SSI word: a decode cache and a leaner
+    run loop), or a setup row leaves the DSP out (100% at idle, no sound
+    from IRIX: undecided, the user's call);
   - recording (the SSI receives silence; register 9's rate not followed),
     the AES input and output, the chip's events (register 8, /IRQB);
   - the last 5-13 ms of a sound (sfplay's tail: see hardware.md);

@@ -1188,6 +1188,38 @@ static void hd_dma_finish(ip12_t *m)
     hd_cpu_irq(m);
 }
 
+/* IRIX's hdsp.lod waits for its next round (1 ms) polling the COUNTER until
+ * it passes A (P:$E164 in IRIX 5.3's):
+ *     CLR B / MOVE Y:$FFE5,B1 / SUB A,B / MOVE B1,B / TST B / JLT (back)
+ * B1 is COUNTER - A1 - (A0 != 0) as 24 bits, the loop leaves once that is
+ * positive. With the SSI's two interrupts a word coming back to it, a turn
+ * ran every word: most of what the DSP ran while IRIX idled (2026-12-08:
+ * half the Tab5's speed). Its words matched around the read (the PC is
+ * past the MOVE's two), the core waits at its start until the tick that
+ * ends it (dsp56k_idle_until()); any other code runs as it is.
+ */
+static const uint32_t hd_wait_words[7] = { 0x20001B, 0x5DF000, 0x00FFE5, 0x20001C, 0x21AF00, 0x20000B, 0x0AF0A9 };
+
+static void hd_counter_wait(dsp56k_t *d, uint32_t v, uint64_t now)
+{
+    uint16_t head = (uint16_t)(d->pc - 3);
+    for (unsigned i = 0; i < 7; i++) {
+        if (dsp56k_peek(d, DSP56K_P, (uint16_t)(head + i)) != hd_wait_words[i]) {
+            return;
+        }
+    }
+    if (dsp56k_peek(d, DSP56K_P, (uint16_t)(head + 7)) != head) {
+        return;
+    }
+    int64_t a = dsp56k_acc(d, 0);
+    uint32_t a0 = (uint32_t)a & 0xFFFFFFu, a1 = (uint32_t)(a >> 24) & 0xFFFFFFu;
+    uint32_t b1 = (v - a1 - (a0 != 0)) & 0xFFFFFFu;
+    if (b1 & 0x800000u) {                               /* (else it leaves this turn) */
+        uint64_t tick = (now >> DSP_COUNTER_SHIFT) + (0x1000000u - b1);
+        dsp56k_idle_until(d, head, tick << DSP_COUNTER_SHIFT);
+    }
+}
+
 /* A register from the DSP's side (Y:$FFE0 + i) */
 static uint32_t hd_dsp_read(ip12_t *m, unsigned i)
 {
@@ -1206,7 +1238,9 @@ static uint32_t hd_dsp_read(ip12_t *m, unsigned i)
         }
         m->hd.counter_pc = d->pc;
         m->hd.counter_seq = m->hd.io_seq;
-        return hd_counter(now);
+        uint32_t v = hd_counter(now);
+        hd_counter_wait(d, v, now);
+        return v;
     }
     m->hd.io_seq++;
     switch (i) {
@@ -1327,10 +1361,15 @@ static void hd_ssi_slot(ip12_t *m)
     m->hd.next_slot += step >> 32;
 }
 
-/* The DSP's instructions one at a time, logged (ip12_t.dsp_trace) */
+/* The DSP's instructions one at a time, logged (ip12_t.dsp_trace) or
+ * counted by address (ip12_t.dsp_prof) */
 static void dsp_trace(ip12_t *m, uint64_t stop)
 {
     dsp56k_t *d = m->cfg.dsp;
+    while (m->dsp_prof && !m->dsp_trace && d->clk < d->until) {
+        m->dsp_prof[d->pc & 0xFFFF]++;
+        dsp56k_step(d);
+    }
     while (d->clk < d->until && m->dsp_trace) {
         char dis[64], text[160];
         dsp56k_disassemble(d, d->pc, dis, sizeof(dis));
@@ -1370,7 +1409,7 @@ static void dsp_run_to(ip12_t *m, uint64_t target)
         }
         if (d->clk < stop) {
             d->until = stop;
-            if (m->dsp_trace) {
+            if (m->dsp_trace || m->dsp_prof) {
                 dsp_trace(m, stop);
             } else {
                 dsp56k_run(d);

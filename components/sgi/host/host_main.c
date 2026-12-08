@@ -76,6 +76,8 @@
  *                      for the PROM to find)
  *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
  *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
+ *   SGI_DSPPROF=<ms>   from then on the DSP's instructions counted by address:
+ *                      the 40 commonest at the end, disassembled
  *   SGI_WAV=<file>     the DSP's sound (ip12_audio_read()) as a 16-bit stereo
  *                      WAV file, at the converters' rate when it starts
  *
@@ -919,6 +921,8 @@ int main(int argc, char **argv)
         cfg.audio_buf = s_audio;
     }
     double dsplog_ms = (e = getenv("SGI_DSPLOG")) ? atof(e) : 0, next_dsplog = dsplog_ms;
+    double dspprof_ms = (e = getenv("SGI_DSPPROF")) ? atof(e) : -1;
+    static uint32_t s_dspprof[65536];
     if ((e = getenv("SGI_WAV")) && *e) {
         if (!(s_wav = fopen(e, "wb"))) {
             perror(e);
@@ -1101,6 +1105,14 @@ int main(int argc, char **argv)
             uint64_t slice = s_m.cpu.clk + 40ull * 1000 * s_m.clk_us;
             to = slice < to ? slice : to;
         }
+        if (dspprof_ms >= 0 && !s_m.dsp_prof) {
+            uint64_t at = (uint64_t)(dspprof_ms * 1000.0 * s_m.clk_us);
+            if (s_m.cpu.clk >= at) {
+                s_m.dsp_prof = s_dspprof;
+            } else if (at < to) {
+                to = at;
+            }
+        }
         ip12_run(&s_m, to);
         if (s_wav) {
             wav_drain();
@@ -1126,6 +1138,26 @@ int main(int argc, char **argv)
                " MDACs %u/%u\n", s_dsp.in_reset ? "held in reset" : "running", (unsigned)s_dsp.pc, (unsigned)s_dsp.insns,
                (unsigned long long)s_dsp.clk, (unsigned)s_m.hd.handtx, (unsigned)s_m.hd.dmas, (unsigned)s_m.hd.reg[12],
                s_m.hd.chip[9], s_m.hd.chip[10], s_m.mdac[1], s_m.mdac[0]);
+    }
+    if (s_m.dsp_prof) {                                 /* SGI_DSPPROF: the commonest addresses */
+        uint64_t total = 0;
+        for (int i = 0; i < 65536; i++) {
+            total += s_dspprof[i];
+        }
+        printf("DSP profile: %llu instructions from %.0f ms\n", (unsigned long long)total, dspprof_ms);
+        for (int n = 0; n < 40 && total; n++) {
+            int best = 0;
+            for (int i = 1; i < 65536; i++) {
+                best = s_dspprof[i] > s_dspprof[best] ? i : best;
+            }
+            if (!s_dspprof[best]) {
+                break;
+            }
+            char dis[64];
+            dsp56k_disassemble(&s_dsp, (uint16_t)best, dis, sizeof(dis));
+            printf("  %5.2f%%  P:%04X  %s\n", 100.0 * s_dspprof[best] / (double)total, best, dis);
+            s_dspprof[best] = 0;
+        }
     }
     printf("\n");
     ring();
