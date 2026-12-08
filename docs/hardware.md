@@ -578,8 +578,18 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
       build: a 16-file sfplay's last 90 s no gap, the first after a boot
       0.6 s of short ones in 85 s. sfplay's start runs at 40-45% for ~10 s
       (the MIPS: translated code, the interpreter, TLB refills), silence
-      meanwhile. Sounds come ~1/3 s after the machine makes them, the
-      keyboard's clicks too.
+      meanwhile. Sounds come ~1/3 s after the machine makes them; the
+      keyboard's beeps and clicks (a chip of the keyboard's own) are
+      added as the speaker's task takes the sound, at its present, not
+      the ring's (sgikbd.h's `sgikbd_beep_left()`, `sgikbd_voice()`).
+    - Where the time goes in steady playback (2026-12-08, the profiler
+      with the Tab5's ROM named right): core 0 ~75% in the DSP, ~12%
+      idle; core 1 ~65% waiting for it (`dsp_join()`), the MIPS's
+      translated code and interpreter, the 8254 ~3%. The ROM's
+      `ets_delay_us` (3% at times) is ESP-IDF's SD driver polling the
+      card after a write. Three 64-bit divisions (libgcc's, ~1% of core
+      1) gone: `ip12_audio_render()`'s per output frame, the TLB's Random
+      register at each TLBWR, the keyboard's time at each event.
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

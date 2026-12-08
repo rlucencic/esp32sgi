@@ -77,7 +77,10 @@ void mips_set_reg(mips_t *m, int r, uint32_t v)
 uint32_t mips_random(const mips_t *m)
 {
     const uint32_t span = MIPS_TLB_ENTRIES - MIPS_TLB_WIRED;
-    return (MIPS_TLB_ENTRIES - 1) - (uint32_t)((m->clk - m->random_epoch) % span);
+    uint64_t d = m->clk - m->random_epoch;              /* d % span by 32-bit steps (a 64-bit one is a
+                                                           libgcc call on the board, every TLBWR's) */
+    uint32_t r = ((uint32_t)(d >> 32) % span * (uint32_t)((1ull << 32) % span) + (uint32_t)d % span) % span;
+    return (MIPS_TLB_ENTRIES - 1) - r;
 }
 
 static void update_caches(mips_t *m)

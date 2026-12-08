@@ -230,7 +230,10 @@ static void events(ip12_t *m)
             escc_sync(&m->scc[i], m->cpu.clk);
         }
     }
-    sgikbd_sync(&m->kbd, now_us(m));
+    if (m->kbd.repeat_key >= 0) {                       /* (a key repeating: the time only then, its
+                                                           division a libgcc call on the board) */
+        sgikbd_sync(&m->kbd, now_us(m));
+    }
     scc_after(m);
     if (m->cfg.gfx && m->cpu.clk >= m->next_vblank) {  /* LG1's vertical retrace, 60 a second (ours: the
                                                            VC1's timing isn't read) */
@@ -1706,11 +1709,20 @@ void ip12_audio_render(ip12_t *m, int16_t *dst, int n)
     }
     const int16_t *buf = m->cfg.audio_buf;
     uint32_t base = m->hd.audio_out;
-    for (int i = 0; i < n; i++) {                       /* (nearest: each output frame's source frame) */
-        uint32_t k = (uint32_t)(((uint64_t)i * have) / (uint32_t)n);
+    /* (nearest: output frame i takes source frame i * have / n, stepped by
+       the quotient and the remainder's carry: a 64-bit division a frame was
+       1% of the Tab5's core 1) */
+    uint32_t q = have / (uint32_t)n, rem = have % (uint32_t)n, k = 0, r = 0;
+    for (int i = 0; i < n; i++) {
         const int16_t *p = buf + 2 * ((base + k) & (IP12_AUDIO_FRAMES - 1));
         dst[2 * i] = p[0];
         dst[2 * i + 1] = p[1];
+        k += q;
+        r += rem;
+        if (r >= (uint32_t)n) {
+            r -= (uint32_t)n;
+            k++;
+        }
     }
     __atomic_store_n(&m->hd.audio_out, in, __ATOMIC_RELEASE);
 }

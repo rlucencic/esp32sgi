@@ -536,14 +536,27 @@ Left in phase 6 (graphics):
     after a boot ~0.6 s of short gaps in 85 s. Open:
     - sfplay's start: ~10 s at 40-45% of real time (the MIPS's: translated
       code, the interpreter, the TLB; ~60% of core 1), silence meanwhile;
-    - sound comes ~1/3 s after the machine makes it, the keyboard's clicks
-      too (the lead): a smaller lead, or the beeper mixed at the speaker,
-      if that's in the way;
-    - the PROM's chime (~5 M DSP instructions a second) still slower than
-      real time; not heard yet (the board's speaker is muted);
-    - ~3% of core 1's samples during playback in the ROM at 0x4FC012C6,
-      which the profiler names `ets_ds_enable` (ESP-IDF's ROM table puts
-      that elsewhere): not found what runs there;
+    - sound comes ~1/3 s after the machine makes it (the lead); the
+      keyboard's beeps and clicks no longer (2026-12-08: sounded as the
+      speaker's task takes the sound, main.c's `sgi_audio_render()`; not
+      heard, the speaker muted);
+    - during playback core 0 is ~75% in the DSP, ~12% idle, and core 1
+      waits for it in `dsp_join()` ~65% of the time: the DSP's speed is
+      the margin (the lead covers the bursts);
+    - the PROM's chime: ~5.1 M DSP instructions a second of machine time
+      for its 1.8 s (sgi_host's SGI_DSPLOG), ~3.4 times what core 0 runs,
+      and the MIPS meanwhile in the PROM's uncached code at ~60% (a third
+      of its instructions a countdown loop, `bgtz a0,self; addiu
+      a0,a0,-1`, that the wait-loop skip can't pass): on the board 62% of
+      60 Hz, the speaker making up ~3 s in 10. Real time would need a
+      DSP translator and that loop passed; not heard yet (muted);
+    - the ROM's ~3% of core 1 (2026-12-08): `ets_delay_us`, ESP-IDF's SD
+      driver polling the card after a write (the emulation waiting for
+      its disk, IRIX paging), misnamed `ets_ds_enable` by the profiler
+      (esp32emu's tools/rom_map.py: the Tab5's ROM isn't the one ESP-IDF
+      ships); 64-bit divisions left on core 1 gone (the TLB's Random
+      register, the keyboard's sync, `ip12_audio_render()`'s per frame:
+      ~1%);
   - recording (the SSI receives silence; register 9's rate not followed),
     the AES input and output, the chip's events (register 8, /IRQB);
   - the last 5-13 ms of a sound (sfplay's tail: see hardware.md);

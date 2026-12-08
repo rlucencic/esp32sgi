@@ -549,10 +549,11 @@ static void reset(void)
 }
 
 /* ---- Sound: the DSP56001's (ip12_audio_render(): IRIX's audio, the PROM's
- * chime) with the keyboard's beeper (sgikbd_sound(): its beeps and clicks)
- * added, 48000 stereo frames a second, a frame's share at a time into the
- * ring the speaker's task reads (one producer, one consumer). The ring and
- * the frame's buffers in PSRAM ---- */
+ * chime), 48000 stereo frames a second, a frame's share at a time into the
+ * ring the speaker's task reads (one producer, one consumer), with the
+ * keyboard's beeper (its beeps and clicks) added as the speaker's task
+ * takes them: a chip of its own in the keyboard, it doesn't wait the
+ * DSP's lead (below). The ring and the frame's buffer in PSRAM ---- */
 
 #define SGI_AUDIO_HZ    48000
 #define AUDIO_RING      32768           /* stereo frames (a power of two: 683 ms) */
@@ -561,22 +562,25 @@ static void reset(void)
  * 50-300 ms frames (sfplay's start, paging in 16 MB, translating code),
  * which the time banked between them takes up (2026-12-08, sfplay of 16
  * files on the Tab5, 48 s: the speaker made up 4.3 s with none, 0.2 s with
- * 200 ms, 22-44 ms with 300). The cost: sounds come ~1/3 s later, the
- * keyboard's clicks too */
+ * 200 ms, 22-44 ms with 300). The cost: sounds come ~1/3 s later (the
+ * keyboard's beeper doesn't: sgi_audio_render() adds it) */
 #define AUDIO_LEAD      (300 * (SGI_AUDIO_HZ / 1000))
 #define FRAME_MAX       1024
 
 static int16_t *s_ring;
-static int16_t *s_frame_buf;            /* FRAME_MAX stereo frames, then FRAME_MAX of the beeper's */
+static int16_t *s_frame_buf;            /* FRAME_MAX stereo frames */
 static volatile uint32_t s_ring_head, s_ring_tail;
 static unsigned s_audio_rem;
-static sgikbd_voice_t s_kbd_voice;
+/* The beeper: the speaker's frames asked for (its clock), the one a beep
+ * ends at and the keyboard's clicks, as the last emulated frame left them */
+static volatile uint32_t s_spk_pos, s_beep_end, s_beep_clicks;
+static sgikbd_voice_t s_kbd_voice;      /* (the speaker's task's) */
 
 static void audio_frame(uint64_t t0_us)
 {
     if (!s_ring) {
         s_ring = heap_caps_calloc(AUDIO_RING * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
-        s_frame_buf = heap_caps_calloc(FRAME_MAX * 3, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        s_frame_buf = heap_caps_calloc(FRAME_MAX * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
         if (!s_ring || !s_frame_buf) {
             return;
         }
@@ -584,18 +588,22 @@ static void audio_frame(uint64_t t0_us)
     s_audio_rem += SGI_AUDIO_HZ;
     int n = (int)(s_audio_rem / 60);
     s_audio_rem %= 60;
-    int16_t *buf = s_frame_buf, *beep = s_frame_buf + 2 * FRAME_MAX;
+    int16_t *buf = s_frame_buf;
     ip12_audio_render(s_mach, buf, n);
-    memset(beep, 0, (size_t)n * sizeof(int16_t));
-    sgikbd_sound(&s_mach->kbd, &s_kbd_voice, beep, n, SGI_AUDIO_HZ, t0_us);
     uint32_t head = s_ring_head;
     for (int i = 0; i < n && head - s_ring_tail < AUDIO_RING; i++) {
         int16_t *p = s_ring + 2 * (head++ % AUDIO_RING);
-        int l = buf[2 * i] + beep[i], r = buf[2 * i + 1] + beep[i];
-        p[0] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
-        p[1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+        p[0] = buf[2 * i];
+        p[1] = buf[2 * i + 1];
     }
     s_ring_head = head;
+    /* The beeper from the frame's start on, at the speaker's present (a
+     * beep's rest up to a second ahead; one that ended stays in the past) */
+    int left = sgikbd_beep_left(&s_mach->kbd, t0_us, SGI_AUDIO_HZ, SGI_AUDIO_HZ);
+    if (left) {
+        s_beep_end = s_spk_pos + (uint32_t)left;
+    }
+    s_beep_clicks = s_mach->kbd.clicks;
 }
 
 static void sgi_audio_enable(bool on)
@@ -606,6 +614,8 @@ static void sgi_audio_enable(bool on)
 
 static int sgi_audio_render(int16_t *dst, int frames)
 {
+    uint32_t pos = s_spk_pos;
+    s_spk_pos = pos + (uint32_t)frames;
     if (!s_ring) {
         return 0;
     }
@@ -617,6 +627,8 @@ static int sgi_audio_render(int16_t *dst, int frames)
         dst[2 * i + 1] = p[1];
     }
     s_ring_tail = tail + n;
+    int32_t beep = (int32_t)(s_beep_end - pos);
+    sgikbd_voice(&s_kbd_voice, s_beep_clicks, beep < 0 ? 0 : beep, dst, (int)n, 2, SGI_AUDIO_HZ);
     return (int)n;
 }
 

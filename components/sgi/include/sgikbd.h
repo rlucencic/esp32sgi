@@ -60,6 +60,13 @@ typedef struct {
 #define SGIKBD_BEEP_HZ      2000
 #define SGIKBD_BEEP_LEVEL   6000    /* the square wave's amplitude (of 32767) */
 void sgikbd_sound(const sgikbd_t *k, sgikbd_voice_t *v, int16_t *buf, int n, int rate, uint64_t t0);
+/* The same in two steps, for a host that sounds the beeper apart from the
+ * machine's time (the Tab5's speaker, its sound 300 ms behind):
+ * sgikbd_beep_left() how many of n samples from t0 the beep still sounds,
+ * sgikbd_voice() adds them, and a click when `clicks` (the keyboard's count)
+ * moved, into n frames of `channels` interleaved samples */
+int sgikbd_beep_left(const sgikbd_t *k, uint64_t t0, int n, int rate);
+void sgikbd_voice(sgikbd_voice_t *v, uint32_t clicks, int beep, int16_t *buf, int n, int channels, int rate);
 
 void sgikbd_init(sgikbd_t *k, uint8_t dip);
 /* A byte from the host */

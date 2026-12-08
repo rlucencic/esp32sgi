@@ -221,21 +221,41 @@ bool sgims_block(sgims_t *m, uint8_t out[5])
     return true;
 }
 
-void sgikbd_sound(const sgikbd_t *k, sgikbd_voice_t *v, int16_t *buf, int n, int rate, uint64_t t0)
+void sgikbd_voice(sgikbd_voice_t *v, uint32_t clicks, int beep, int16_t *buf, int n, int channels, int rate)
 {
-    if (k->clicks != v->clicks) {
+    if (clicks != v->clicks) {
         v->click_left = rate / 500;                     /* (2 ms; clicks closer together run as one) */
-        v->clicks = k->clicks;
+        v->clicks = clicks;
     }
     uint32_t step = (uint32_t)(((uint64_t)SGIKBD_BEEP_HZ << 16) / (uint32_t)rate);
     for (int i = 0; i < n; i++) {
-        bool beeping = t0 + (uint64_t)i * 1000000u / (uint32_t)rate < k->beep_until;
-        if (!beeping && v->click_left <= 0) {
+        if (i >= beep && v->click_left <= 0) {
             break;                                      /* (the beep over, no click left: nothing more) */
         }
-        int s = buf[i] + ((v->phase & 0x8000) ? -SGIKBD_BEEP_LEVEL : SGIKBD_BEEP_LEVEL);
-        buf[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        int d = (v->phase & 0x8000) ? -SGIKBD_BEEP_LEVEL : SGIKBD_BEEP_LEVEL;
+        for (int c = 0; c < channels; c++) {
+            int s = buf[i * channels + c] + d;
+            buf[i * channels + c] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        }
         v->phase += step;
         v->click_left--;
     }
+}
+
+int sgikbd_beep_left(const sgikbd_t *k, uint64_t t0, int n, int rate)
+{
+    if (k->beep_until <= t0) {
+        return 0;
+    }
+    uint64_t d = k->beep_until - t0;                    /* (samples i with t0 + i * 10^6 / rate < beep_until) */
+    if (d > (uint64_t)(n + 1) * 1000000u / (uint32_t)rate + 1) {
+        return n;
+    }
+    uint64_t left = (d * (uint32_t)rate + 999999u) / 1000000u;
+    return left < (uint64_t)n ? (int)left : n;
+}
+
+void sgikbd_sound(const sgikbd_t *k, sgikbd_voice_t *v, int16_t *buf, int n, int rate, uint64_t t0)
+{
+    sgikbd_voice(v, k->clicks, sgikbd_beep_left(k, t0, n, rate), buf, n, 1, rate);
 }
