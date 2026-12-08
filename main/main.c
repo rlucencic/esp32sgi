@@ -27,10 +27,14 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_random.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "emu/console.h"
 #include "emu/emu.h"
+#include "dsp56k_bench.h"
 #include "ip12.h"
 #include "settings.h"
 #include "sgi.h"
@@ -842,6 +846,58 @@ static void console_info(char *buf, size_t len)
              (unsigned)(s_mips_x100 % 100), s_running ? (unsigned long long)s_mach->resets : 0ull);
 }
 
+/* The DSP's benchmark (esp32emu's dsp56k_bench.h) on core 1, before Start: the
+ * machine's own DSP state and SRAM (where reserve_memory() put them; start()
+ * sets them up again). In the background (the console's p can profile it):
+ * "DSPBENCH ..." lines when done */
+static struct {
+    uint32_t ms;
+    int which;                                          /* 0 idle, 1 synth, 2 both */
+    volatile bool busy;
+} s_bench;
+
+static void bench_task(void *arg)
+{
+    static const char *const names[] = { "idle (hdsp.lod's SSI handlers)", "synth (like the chime)" };
+    for (int which = 0; which < 2; which++) {
+        if (s_bench.which != 2 && s_bench.which != which) {
+            continue;
+        }
+        uint32_t insns, words, r0, r1;
+        int64_t t0 = esp_timer_get_time();
+        __asm__ volatile("csrr %0, minstret" : "=r"(r0));   /* (the core's instructions retired) */
+        dsp56k_bench(s_dsp, s_sram, which, s_bench.ms, &insns, &words);
+        __asm__ volatile("csrr %0, minstret" : "=r"(r1));
+        uint64_t us = (uint64_t)(esp_timer_get_time() - t0), c = us * esp_rom_get_cpu_ticks_per_us();
+        insns = insns ? insns : 1;
+        emu_console_printf("DSPBENCH %s: %u ms: %u instructions, %u words; %u P4 clocks (%u RISC-V instructions) an "
+                           "instruction, %u clocks a word, %u.%u%% of real time\n", names[which], (unsigned)s_bench.ms,
+                           (unsigned)insns, (unsigned)words, (unsigned)(c / insns), (unsigned)((r1 - r0) / insns),
+                           (unsigned)(c / (words ? words : 1)), (unsigned)(us / (s_bench.ms * 10)),
+                           (unsigned)(us / s_bench.ms % 10));
+    }
+    emu_console_printf("DSPBENCH END\n");
+    s_bench.busy = false;
+    vTaskDelete(NULL);
+}
+
+static void dsp_bench(const char *args)
+{
+    unsigned ms = 1000, which = 2;
+    sscanf(args, "%u %u", &ms, &which);
+    if (s_running || !s_dsp || !s_sram || s_bench.busy) {
+        emu_console_printf("D: before Start only (the machine's DSP and SRAM), one at a time\n");
+        return;
+    }
+    s_bench.ms = ms ? ms : 1000;
+    s_bench.which = which > 2 ? 2 : (int)which;
+    s_bench.busy = true;
+    if (xTaskCreatePinnedToCore(bench_task, "dspbench", 4096, NULL, 5, NULL, 1) != pdPASS) {
+        s_bench.busy = false;
+        emu_console_printf("D: no task\n");
+    }
+}
+
 /*   T <text>   typed into what's shown (\n Return): serial port 1, or the
  *              Indigo's keyboard with LG1's picture shown
  *   Y          what serial port 1 printed last (up to 4 KB)
@@ -849,6 +905,8 @@ static void console_info(char *buf, size_t len)
  *   K <code> 0|1   a key on the Indigo's keyboard (its code) up or down
  *   M <dx> <dy> <buttons>   the mouse (1 left, 2 right, 4 middle)
  *   J [0|1]    the translating core off or on; its counts
+ *   D [ms [0|1|2]]  before Start: the DSP's benchmark (dsp56k_bench.h: idle,
+ *              synth, both) on core 1, in the background: "DSPBENCH" lines
  */
 static bool console_command(const char *line)
 {
@@ -917,6 +975,10 @@ static bool console_command(const char *line)
         char text[320];
         mips_jit_report(&s_mach->cpu, text, sizeof(text));
         emu_console_printf("translator: %s\n", text);
+        return true;
+    }
+    if (line[0] == 'D' && (line[1] == 0 || line[1] == ' ')) {
+        dsp_bench(line + 1);
         return true;
     }
     if (!strcmp(line, "Y")) {

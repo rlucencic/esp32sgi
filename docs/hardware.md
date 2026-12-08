@@ -528,10 +528,18 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     P4 clocks a DSP instruction, mostly per step and per SSI word (96,000
     a second), not in any one place. The DSP's hot functions in internal
     RAM (~19 KB) made no difference (73-80% either way) and cost the
-    presenter 20 KB of DMA RAM: left in flash. Sound made in machine time
-    plays as slowly as the machine runs: the PROM's chime (the machine at
-    15-17% meanwhile) and playback (est. ~50%) aren't heard in time on the
-    board; that needs a several times faster DSP interpreter.
+    presenter 20 KB of DMA RAM: left in flash.
+  - Its faster interpreter (2026-12-08, the same day, esp32emu's dsp56k:
+    the run's short way, decoded forms, a short path for interrupts and the
+    idle wait; its CLAUDE.md row): the console's `D` (dsp56k_bench.h, the
+    loads of IRIX's idle and of a chime-like synthesizer) 2,260 -> 1,654 P4
+    clocks an SSI word and 484 -> 245 clocks a DSP instruction; sgi_host's
+    DSP time 40% less (the PROM's first 12 s 686 -> 414 M host clocks, IRIX
+    to 200 s 11,988 -> 7,043 M); sfplay's samples and the chime the same bit
+    for bit. On the board IRIX's idle with hdsp.lod 93-102% of real time,
+    a 5.5 s 22.05 kHz sound playing 73-80%. Sound made in machine time plays as slowly as the machine
+    runs: the chime needs ~5 M DSP instructions a second (its oscillators),
+    still several times what the P4 manages, so it plays slow on the board.
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

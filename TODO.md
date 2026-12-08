@@ -521,14 +521,19 @@ Left in phase 6 (graphics):
     of 100%), hdsp.lod's COUNTER wait turning after every SSI word; with
     that wait skipped (`dsp56k_idle_until()`), the arbitration kept per
     IPR and a fast interrupt in one step: 73-82%. Its code stays in flash
-    (internal RAM: no difference, 20 KB less DMA RAM). Not heard yet (the
-    board's speaker was muted): sound comes at the machine's pace, so the
-    PROM's chime (the machine at 15-17% while it plays) and IRIX's
-    playback (est. ~50%) will be slow and broken until the DSP's
-    interpreter is several times faster (~830 P4 clocks a DSP instruction
-    now, spread over each step and SSI word: a decode cache and a leaner
-    run loop), or a setup row leaves the DSP out (100% at idle, no sound
-    from IRIX: undecided, the user's call);
+    (internal RAM: no difference, 20 KB less DMA RAM). Its faster
+    interpreter (the same day, the user's choice over a setup row; esp32emu's
+    dsp56k: decoded forms, the run's short way, a short path for
+    interrupts; the console's `D` measures it): IRIX's idle with hdsp.lod
+    93-102% of real time, `sfplay /usr/lib/tour/movies/newaudio.aifc`
+    (5.5 s, 22.05 kHz stereo) with the machine at 73-80% while it plays.
+    Not heard yet (the board's speaker was muted): sound comes at the
+    machine's pace, so playback a fifth slow or broken, and the PROM's
+    chime (~5 M DSP instructions a second, the P4 ~1.5 M) slower still.
+    Next for it, if wanted: the remaining per-word cost (1,654 P4 clocks
+    an SSI word: the run's call per word, arbitration, the vectors'
+    bookkeeping), the ALU's own cost; a setup row to leave the DSP out
+    stays possible;
   - recording (the SSI receives silence; register 9's rate not followed),
     the AES input and output, the chip's events (register 8, /IRQB);
   - the last 5-13 ms of a sound (sfplay's tail: see hardware.md);
