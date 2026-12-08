@@ -37,6 +37,40 @@ static uint16_t to_bcd(uint32_t v)
     return (uint16_t)((v / 1000 % 10) << 12 | (v / 100 % 10) << 8 | (v / 10 % 10) << 4 | (v % 10));
 }
 
+/* a / b and a % b for b <= 65536 (the counts, the clock's period) by 32-bit
+ * divisions: RV32 has no 64-bit one, and libgcc's took ~2% of the Tab5's
+ * emulation with IRIX playing sound */
+static inline uint64_t div_small(uint64_t a, uint32_t b, uint32_t *rem)
+{
+    uint32_t hi = (uint32_t)(a >> 32), lo = (uint32_t)a;
+    if (!hi) {
+        *rem = lo % b;
+        return lo / b;
+    }
+    uint32_t qh = hi / b, r = hi % b;
+    uint32_t m = r << 16 | lo >> 16, qm = m / b;    /* (r < b <= 2^16: no bits lost; qm, ql < 2^16) */
+    r = m % b;
+    uint32_t l = r << 16 | (lo & 0xFFFF), ql = l / b;
+    *rem = l % b;
+    return (uint64_t)qh << 32 | qm << 16 | ql;
+}
+
+static inline uint64_t udiv(uint64_t a, uint64_t b)
+{
+    uint32_t r;
+    return b <= 65536 ? div_small(a, (uint32_t)b, &r) : a / b;
+}
+
+static inline uint64_t umod(uint64_t a, uint64_t b)
+{
+    uint32_t r;
+    if (b <= 65536) {
+        div_small(a, (uint32_t)b, &r);
+        return r;
+    }
+    return a % b;
+}
+
 /* ---- A stretch: k = pulse - begin + k0 ---- */
 
 static inline uint64_t seg_k(const pit8254_seg_t *s, uint64_t pulse)
@@ -54,16 +88,16 @@ static uint32_t seg_ce(const pit8254_seg_t *s, uint64_t k, uint32_t max)
     uint32_t n = s->n, v;
     switch (s->mode) {
     case 2:
-        v = n - (uint32_t)(k % n);
+        v = n - (uint32_t)umod(k, n);
         break;
     case 3: {
-        uint32_t kk = (uint32_t)(k % n), hi = half(n);
+        uint32_t kk = (uint32_t)umod(k, n), hi = half(n);
         uint32_t from = (n & 1) ? n - 1 : n;    /* odd counts load N - 1 */
         v = kk < hi ? from - 2 * kk : from - 2 * (kk - hi);
         break;
     }
     default:                                    /* 0, 4: down from N, wrapping */
-        v = (uint32_t)((n + max - (uint32_t)(k % max)) % max);
+        v = (uint32_t)((n + max - (uint32_t)umod(k, max)) % max);
         break;
     }
     return v % max;
@@ -74,8 +108,8 @@ static bool seg_out(const pit8254_seg_t *s, uint64_t k)
     uint32_t n = s->n;
     switch (s->mode) {
     case 0: return k >= n;
-    case 2: return n >= 2 && k % n != n - 1;    /* (a count of 1 is illegal: OUT stays low) */
-    case 3: return n < 2 || k % n < half(n);
+    case 2: return n >= 2 && umod(k, n) != n - 1;    /* (a count of 1 is illegal: OUT stays low) */
+    case 3: return n < 2 || umod(k, n) < half(n);
     case 4: return k != n;
     default: return true;
     }
@@ -89,12 +123,12 @@ static uint64_t seg_edges(const pit8254_seg_t *s, uint64_t k, bool rise)
     case 0:
         return rise && k >= n;
     case 2:
-        return n < 2 ? 0 : rise ? k / n : (k + 1) / n;
+        return n < 2 ? 0 : rise ? udiv(k, n) : udiv(k + 1, n);
     case 3:
         if (n < 2) {
             return 0;
         }
-        return rise ? k / n : k >= half(s->n) ? (k - half(s->n)) / n + 1 : 0;
+        return rise ? udiv(k, n) : k >= half(s->n) ? udiv(k - half(s->n), n) + 1 : 0;
     case 4:
         return rise ? k >= n + 1 : k >= n;
     default:
@@ -214,7 +248,7 @@ static uint64_t pulses(const pit8254_t *p, int i, uint64_t t)
 {
     const pit8254_clock_t *k = &p->clock[i];
     if (k->src < 0) {
-        return k->period ? t / k->period : 0;
+        return k->period ? udiv(t, k->period) : 0;
     }
     return edges_at(&p->c[k->src], pulses(p, k->src, t), false);
 }
@@ -325,11 +359,11 @@ static void count_written(pit8254_counter_t *c, uint64_t pulse)
             c->seg.n = n;
         } else if (c->run) {                    /* counting: from the end of the (half-)cycle */
             const pit8254_seg_t *s = &c->seg;
-            uint64_t k = seg_k(s, pulse), cyc = k - k % s->n, at;
+            uint64_t k = seg_k(s, pulse), cyc = k - umod(k, s->n), at;
             uint32_t k0 = 0;
             if (mode == 2) {
                 at = cyc + s->n;
-            } else if (k % s->n < half(s->n)) {
+            } else if (umod(k, s->n) < half(s->n)) {
                 at = cyc + half(s->n);          /* the low half next: the new count's low half */
                 k0 = half(n);
             } else {
