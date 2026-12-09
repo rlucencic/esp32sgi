@@ -190,15 +190,15 @@ Networking should not be required for the initial firmware boot milestone.
 
 Prioritize original SGI operating systems.
 
-- [ ] Boot SGI PROM.
-- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5)
+- [x] Boot SGI PROM. (the Indigo's 4.0.1 PROMs to their command monitor, diagnostics and chime: phase 4; the Indy's comes with its machine)
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in 215 s from Start, 2026-12-09)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
-- [ ] Test IRIX 5.x. (5.3 boots, logs in, reads a floppy, plays sound with sfplay; the window system and network: phase 6 and 7)
+- [ ] Test IRIX 5.x. (5.3 boots, logs in, runs its X desktop and the demos, reads a floppy, plays sound with sfplay, and on the host talks TCP/IP; not yet: apanel, recording, the network on the Tab5, a wider run of its tools)
 - [ ] Test IRIX 6.x.
-- [ ] Test X Window System.
-- [ ] Test desktop environment and standard utilities.
-- [ ] Test networking.
-- [ ] Test audio and multimedia applications.
+- [x] Test X Window System. (IRIX 5.3's X server on LG1: xdm's login, 4Dwm, GL's demos (buttonfly, electropaint): docs/hardware.md; the host and the Tab5)
+- [ ] Test desktop environment and standard utilities. (the Toolchest, the Icon Catalog and the Console used on the Tab5; the standard tools not tried one by one)
+- [x] Test networking. (IRIX 5.3 on the host's usernet, 2026-12-07: ping, DNS, HTTP, telnet both ways; not on the Tab5 yet: usernet over lwIP)
+- [ ] Test audio and multimedia applications. (sfplay in real time on the Tab5 and the host, the PROM's chime; apanel, recording, the movie players not tried)
 
 Investigate compatibility between specific IRIX releases and Indy hardware.
 
@@ -535,14 +535,28 @@ Left in phase 6 (graphics):
     without a gap (the console's status line: `sound gaps`), the first
     after a boot ~0.6 s of short gaps in 85 s. Open:
     - sfplay's start: ~10 s at 40-45% of real time (the MIPS's: translated
-      code, the interpreter, the TLB; ~60% of core 1), silence meanwhile;
+      code, the interpreter, the TLB; ~60% of core 1), silence meanwhile.
+      2026-12-09: a single play's start is ~1 s of IRIX starting it (the
+      kernel 78%, ~1.5-1.9 M MIPS instructions), the DSP not involved
+      (core 0 idle 11-18% then); its translator had flushed everything about
+      once a play (IRIX's working set over its 8,192 blocks) and left the
+      interrupt levels and the UTLB refill to the interpreter (COP0): room
+      for 16,384 blocks of ~150 bytes, COP0 translated in kernel code
+      (docs/jit-design-2026-12-06.md "Room for IRIX's working set"): the
+      four plays' gaps 289/156/111/121 ms -> 156/22/22/32 ms, the login
+      261 -> 215 s after Start. Left: the dispatcher's turns (JR and
+      exceptions 51%, fixed exits not linkable 25%, the chain's 64 clocks
+      11%);
     - sound comes ~1/3 s after the machine makes it (the lead); the
       keyboard's beeps and clicks no longer (2026-12-08: sounded as the
       speaker's task takes the sound, main.c's `sgi_audio_render()`; not
       heard, the speaker muted);
-    - during playback core 0 is ~75% in the DSP, ~12% idle, and core 1
-      waits for it in `dsp_join()` ~65% of the time: the DSP's speed is
-      the margin (the lead covers the bursts);
+    - during playback core 0 is mostly the DSP: ~12% idle on 2026-12-08,
+      19% since its translator takes hdsp.lod's code and its DMA handler
+      (2026-12-09, a 16-file sfplay, five profiles of core 0); core 1
+      waits for it in `dsp_join()` a good part of the time (~65% then):
+      the DSP's speed is the margin (the lead covers the bursts; the DSP
+      translator's next steps: the hdsp.lod item below);
     - the PROM's chime: ~5.1 M DSP instructions a second of machine time
       for its 1.8 s (sgi_host's SGI_DSPLOG), ~3.4 times what core 0 ran,
       the MIPS meanwhile in the PROM's uncached code at ~60%, a third of
@@ -581,9 +595,10 @@ Left in phase 6 (graphics):
       core 1.44 M -> 0.60 M in sgi_host's three plays; the Tab5's `jit_one`
       7.3% -> 3.4% of core 0). Next: HPC1.5's registers (Y:$FFE0-$FFEC,
       every word still handed over: a call to the bus from the block
-      instead of the core's whole word), longer blocks or a cheaper
-      dispatch (the dispatcher 6.6% of core 0), the SSI's fast interrupts
-      (two words, 96,000 a second, not in blocks);
+      instead of the core's whole word), blocks across hdsp.lod's
+      JSR/RTS/JSET (its blocks ~6 instructions: the dispatcher 6.6% of
+      core 0), the SSI's fast interrupts (two words, 96,000 a second, not
+      in blocks);
     - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
       of the boot at ~10% of real time (silent; before today too).
       2026-12-09: it clears memory, 0-3.5 MB and 4-16 MB through kseg1
@@ -655,10 +670,29 @@ Left in phase 6 (graphics):
     (the interpreter alone 53-54%); the host's PROM 7.2 M checks -> 1.1 M,
     IRIX's 200 s boot and idle the same skips (86.8% of the time),
     instructions +0.3%.
-  - [ ] Its next steps (the design doc's list): smaller blocks and a
-    higher heat threshold, CP0's moves. The Tab5 (2026-12-08, today's
-    four steps and the DSP): IRIX 5.3 from Start to xdm's login in ~5 min
-    (the 2026-12-06 build: 20 min), fsck included once.
+  - [x] Uncached stores inline (2026-12-09): kseg1 and the TLB's uncached
+    pages through the stores' routines; the PROM's 16 MB clear after its
+    chime 2.4 s -> 0.3-0.6 s on the Tab5.
+  - [x] Room for IRIX's working set (2026-12-09): ~150 bytes a block
+    instead of ~200 (one shared routine for a block's end, shorter exits
+    and pre-headers, the shared routines in the arena's middle), 16,384
+    blocks: the host's boot to 72 s 732 k -> 459 k translations, 96 -> 40
+    flushes.
+  - [x] COP0 in kernel code (2026-12-09): MFC0, MTC0, the TLB's operations
+    and RFE in blocks (IRIX's UTLB refill, interrupt levels, exception
+    checks). With the step above, on the Tab5: xdm's login 261 -> 215 s
+    after Start, 89.6% -> 96.9% of the instructions in blocks, a
+    `sfplay`'s start's gaps 111-289 -> 22-156 ms. The Tab5 (2026-12-08):
+    IRIX 5.3 from Start to xdm's login in ~5 min (the 2026-12-06 build:
+    20 min).
+  - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
+    order): JR/JALR's targets from a table in the block (51% of the
+    dispatcher's turns), fixed exits not linked (25%: count the reasons
+    apart first), longer chains than 64 clocks (11%), the flushes while
+    booting (blocks kept by use, or more room once the Tab5's free PSRAM
+    is known), a load's or store's record in one word, the FPU through C,
+    MIPS registers kept in RISC-V's within a block, the caches' syncs
+    batched.
 
 ---
 
