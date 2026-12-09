@@ -563,11 +563,23 @@ Left in phase 6 (graphics):
       work and the chime's DSP share the time (core 1 waiting ~37%). Next:
       more of the DSP (flags only where read, registers kept in RISC-V's);
       not heard yet (muted);
-    - IRIX's own DSP code (hdsp.lod) runs mostly from external P: ($E000-),
-      which the translator doesn't take (only the internal P: RAM: ~20% of
-      its instructions while playing); its playback margin unchanged.
-      Next: blocks from external memory, checked against their words or
-      told of the CPU's and the DMA's writes;
+    - IRIX's own DSP code (hdsp.lod) runs mostly from external P: ($D000-
+      $EFFF). Since 2026-12-09 the translator takes it too (esp32emu's
+      `dsp56k_code_memory()`: ip12.c names the SRAM and reports the CPU's
+      and the DMA's writes; a word hdsp.lod keeps patching, the target of
+      its DMA handler's JMP, is left out of blocks; docs/hardware.md "The
+      DSP56001", "hdsp.lod's own code translated"): sgi_host 15% -> 70% of
+      its instructions in blocks while playing, the samples and both
+      processors the same with and without the translator; on the Tab5
+      during a 16-file sfplay core 0 idle only 9% -> 16% (the interpreter
+      33.7% -> 8.7% of it, but short blocks: the dispatcher 6.7%, words
+      handed to the core 7.3%), the playback ~100% with no gaps after its
+      start either way. Also: a DMA's start ends the DSP's run exactly at
+      the DMA's end now (`dsp56k_end_run_at()`). Next: the DMA interrupt
+      handler's register save and restore natively (MOVEC M to and from
+      memory, L:/X: accesses with the BCR's wait states: ~55% of the words
+      handed over), longer blocks or a cheaper dispatch, the SSI's fast
+      interrupts (two words, 96,000 a second, not in blocks);
     - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
       of the boot at ~10% of real time (silent; before today too).
       2026-12-09: it clears memory, 0-3.5 MB and 4-16 MB through kseg1

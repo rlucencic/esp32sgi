@@ -602,8 +602,9 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     the machine nearly stops with the DSP idle: the PROM draws its screen
     then and LG1's per-pixel path (`rex_go`, `pixel_put`, `colour_at`)
     takes core 1. IRIX's hdsp.lod runs mostly from external P: (not
-    translated): ~15 M of its instructions in blocks over a 100 s sfplay,
-    the speaker's gaps as before (~1 s, the first play after a boot).
+    translated then: ~15 M of its instructions in blocks over a 100 s
+    sfplay; since 2026-12-09 it is, below), the speaker's gaps as before
+    (~1 s, the first play after a boot).
     sgi_host's `SGI_DSPJIT=1`: the chime's samples and the DSP's clock the
     same as without; IRIX's sfplay the same samples with and without, in
     step and threaded.
@@ -632,6 +633,46 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     instructions over sgi_host's first 14 s the same throughout; IRIX's
     sfplay the same samples (threaded, translated); a 16-file sfplay on the
     board steady at ~100% as before.
+  - hdsp.lod's own code translated (2026-12-09, the user's go-ahead for
+    "blocks from external memory"): ip12.c names the SRAM as the DSP's code
+    memory (esp32emu's `dsp56k_code_memory()`) and reports every write into
+    it that doesn't come from the DSP: the CPU's through 0x1FBE0000, HPC1.5's
+    DMA (a chunk at a time), the DSP's bus page Y:$FF00-$FFBF, the power-on
+    clear (`dsp56k_wrote()`). The translator then makes blocks from P:$D000-
+    $EFFF as from the internal P: RAM (its pages taken by the fetch map;
+    the DSP's own data writes into a page it took go the slow way and drop
+    the blocks made from the word). hdsp.lod patches its own code: the
+    DMA-done handler ends in `JMP >$0` at P:$E56C, its target written by
+    `MOVEM A1,P:>$E56D` before each DMA step (four continuations, ~30,000
+    writes a play); each dropped and remade the block (44,128 blocks made,
+    43,068 dropped over three plays) until the translator learnt to leave a
+    word the program keeps writing out of its blocks (after 4 drops; the
+    machine's writes don't count). sgi_host, three plays of newaudio.aifc
+    typed at fixed machine times: 69.7% of the DSP's instructions in blocks
+    while it plays (the previous build 15.3%), 38.8% at idle; 219 blocks;
+    the samples and both processors' instruction counts the same with and
+    without the translator. Two bugs on the way, both found by comparing a
+    real run: the translator compared a block's last address with LA as an
+    `addi` immediate, fine below $0800, and at the PROM's $E033 the DO
+    loop never ended (the chime silent, IRIX waiting for the DSP); and a
+    DMA's start lowered the DSP's run end (`until`) without `attn`, so the
+    run ended at its next look, which the interpreter and the blocks take
+    in different places (6 clocks apart here): `dsp56k_end_run_at()` now,
+    the DMA's end exactly at the first instruction boundary past it in
+    both. The Tab5, a 16-file sfplay after a boot (status lines; core 0
+    profiled five times while it plays, 2 s, averaged), the previous build
+    against this one: core 0 idle 9.0% -> 16.0%, the DSP's interpreter
+    (`jit_words`) 33.7% -> 8.7%, but the dispatcher (`jit_run`) 1.0% ->
+    6.7%, words handed from blocks to the core (`jit_one`) 7.3%, the
+    translated code ~2% -> ~7%: the DSP's whole share down a few points
+    only. hdsp.lod's blocks are short (the dispatcher's entries ~6
+    instructions each; $E59F one, before the patched JMP) and its DMA
+    interrupt handler's register save and restore ($E545-$E568: MOVEC of
+    M0/M1 to and from memory, L:$B000 with X:'s 4 wait states) goes to the
+    core word by word (~55% of the words handed over). The playback at
+    ~100% of real time with no gaps after its start either way, its start
+    (~10 s at 40-45%: the MIPS) ~5 s of gaps either way. (A single 0.4 s
+    profile had shown 8% -> 33% idle: too short to go by.)
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and
