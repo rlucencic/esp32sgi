@@ -307,6 +307,17 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   profile that runs past the slow window shows what comes after it: 1.6 s
   from the command took in the catch-up, whose waits for the DSP read as
   the cause.
+- **A task started at power-on must not read memory nothing has
+  cleared** (2026-12-09): the DSP task looks for posted work in the
+  machine from the moment `reserve_memory()` makes it, but the machine
+  was only cleared at Start (`ip12_init()`). A reset keeps the internal
+  RAM and the allocation lands where it did, so a board flashed while
+  IRIX still ran (a scripted shutdown that hadn't reached the PROM) found
+  the old run's "posted" flag, ran the stale DSP forever on core 0: no
+  setup screen, no console (the panel black, the console's input
+  blocked), the watchdog naming `dsp56k`. Cleared at allocation now. A
+  scripted shutdown needs a shell in focus (typed at xdm it went into the
+  login box): check the PC reaches the PROM (BFC...) before flashing.
 - **Measure a code placement before paying internal RAM for it**
   (2026-12-08): the DSP's hot functions in internal RAM (19 KB, room made
   by sending ip12's cold functions to flash) changed nothing on the Tab5

@@ -144,6 +144,13 @@ static void reserve_memory(void)
     }
     bool mach_int, ic_int, dc_int;
     s_mach = internal_first(sizeof(*s_mach), &mach_int);
+    if (s_mach) {
+        /* (cleared now, not at Start's ip12_init(): the DSP task below looks
+           for posted work in it from the start, and a reset keeps the RAM:
+           a run posted when the board was reset read as posted again, the
+           task ran a stale DSP forever and starved core 0, the screen black) */
+        memset(s_mach, 0, sizeof(*s_mach));
+    }
     s_icache = internal_first(ip12_icache_bytes(), &ic_int);
     s_dcache = internal_first(ip12_dcache_bytes(), &dc_int);
     s_sram = heap_caps_malloc(IP12_SRAM_WORDS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
