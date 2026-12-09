@@ -673,6 +673,24 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     ~100% of real time with no gaps after its start either way, its start
     (~10 s at 40-45%: the MIPS) ~5 s of gaps either way. (A single 0.4 s
     profile had shown 8% -> 33% idle: too short to go by.)
+  - The DMA interrupt handler's save and restore translated (2026-12-09,
+    the user's request): $E545-$E558 saves R0, M0 (`MOVEC M0,Y:>$C149`),
+    N0, R1, M1, N1, A2, B2 to Y:$C148-$C14F (`MOVEC #>$FFFF,M0` first, so
+    its (R0)+ is linear), A10 and B10 to L:$B000/$B001 (X:'s half with the
+    BCR's 4 wait states), then `MOVEC M0,M1`; $E55A-$E569 restores them.
+    The translator now takes MOVEC to and from M0-M7 itself (immediates,
+    memory, another register), an address a word holds with its page's
+    wait states counted as it translates, and the M values the block's own
+    MOVECs set (whatever the interrupted code left in M0). sgi_host, three
+    plays (68 s): words handed from blocks to the core 1,436,742 ->
+    601,013, every one left an access to HPC1.5's registers through the bus
+    (Y:$FFE0-$FFEC: COUNTER at $FFE5, the DMA's at $FFE0-$FFE4 and $FFE8,
+    $FFEC); 75 s against the interpreter: the WAVs and both processors'
+    instruction counts the same. The Tab5, the same 16-file sfplay and
+    five profiles of core 0: `jit_one` 7.3% -> 3.4%, idle 16.0% -> 19.1%
+    (LG1's drawing, 3.1% before, didn't show this time: not all of that is
+    the DSP); the playback as before (~4.6 s of gaps in its first ~10 s at
+    ~40%, the MIPS; then ~100% with none).
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

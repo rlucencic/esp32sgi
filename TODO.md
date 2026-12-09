@@ -575,11 +575,15 @@ Left in phase 6 (graphics):
       33.7% -> 8.7% of it, but short blocks: the dispatcher 6.7%, words
       handed to the core 7.3%), the playback ~100% with no gaps after its
       start either way. Also: a DMA's start ends the DSP's run exactly at
-      the DMA's end now (`dsp56k_end_run_at()`). Next: the DMA interrupt
-      handler's register save and restore natively (MOVEC M to and from
-      memory, L:/X: accesses with the BCR's wait states: ~55% of the words
-      handed over), longer blocks or a cheaper dispatch, the SSI's fast
-      interrupts (two words, 96,000 a second, not in blocks);
+      the DMA's end now (`dsp56k_end_run_at()`). The DMA interrupt
+      handler's register save and restore translated too (MOVEC of M0-M7,
+      L:/X: at addresses with the BCR's wait states: words handed to the
+      core 1.44 M -> 0.60 M in sgi_host's three plays; the Tab5's `jit_one`
+      7.3% -> 3.4% of core 0). Next: HPC1.5's registers (Y:$FFE0-$FFEC,
+      every word still handed over: a call to the bus from the block
+      instead of the core's whole word), longer blocks or a cheaper
+      dispatch (the dispatcher 6.6% of core 0), the SSI's fast interrupts
+      (two words, 96,000 a second, not in blocks);
     - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
       of the boot at ~10% of real time (silent; before today too).
       2026-12-09: it clears memory, 0-3.5 MB and 4-16 MB through kseg1
