@@ -14,7 +14,9 @@ typedef struct mips_jit mips_jit_t;
 #define JIT_HASH        4096            /* the block cache's buckets (VA) and the pages' (PA) */
 #define JIT_HEAT        4096            /* the heat counters (VA) */
 #define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
+#ifndef JIT_BLOCKS
 #define JIT_BLOCKS      8192            /* blocks at most (then everything is dropped) */
+#endif
 #define JIT_PHYS_PAGES  (0x20000000u >> 12)     /* the pages translated code can come from */
 
 /* An exit's record, after its jal to the exit routine */

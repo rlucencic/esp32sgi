@@ -435,3 +435,73 @@ load's.
   the unit and code checks ~15, the cache, RAM's four bytes, the last
   word); the code-page check could go into the unit table later.
 - The Tab5: not measured yet.
+
+## Uncached stores inline (2026-12-09)
+
+After the chime the PROM clears memory through kseg1 (0-3.5 MB, then
+4-16 MB: `sw zero` four to a turn at 0x80380018, ~7 M instructions over
+~0.2 s of machine time from 2.1 s); on the Tab5 that stretch ran at ~10%
+of real time for ~3 s. Each of those stores went to `mips_jit_sw()`:
+`emit_translate()` sent kseg1 (and the TLB's uncached pages) to the slow
+path, as the loads need (an uncached read of RAM adds the IP12's wait
+states, which only the bus knows). A store to the bus's RAM is the same
+cached or not, but for the D-cache: the R3000 writes through and an
+uncached store leaves the cache alone, so mips.c's store() only skips it.
+
+- **The store routines** take an `uncached` label from
+  `emit_translate()`: kseg1 in kernel mode (its physical address by two
+  shifts) and the TLB's pages with N set go there with t1 the physical
+  address; `emit_store_ram()` is emitted twice, with and without the
+  D-cache's part (the unit, the code-page check, RAM's bytes, the last
+  word as before). Loads are as they were.
+- **The code-page check** reads `code_bits`' byte for the 32 KB first and
+  only a non-zero byte goes on to its page's bit (four instructions where
+  most stores land, eight before).
+- **The host's counts**: the clear (2.12-2.70 s of the PROM's run with the
+  LG1 disk) 4.26 M calls into C -> 0.16 M, RISC-V instructions 199 M ->
+  195 M; inside the loop ~25 RISC-V instructions a MIPS instruction (four
+  stores of ~40 in seven instructions). IRIX's boot to 150 s: the same
+  639,537,934 instructions, pictures (30, 60, 90, 120 s, the end) and LG1
+  memory as before; calls into C 19.1 M -> 13.8 M, RISC-V instructions
+  12.60 G -> 12.38 G.
+- **jit_test** (kseg1 data, a TLB page with N, device pages: all there
+  already) 3000 of 3000; planted: the D-cache written for an uncached
+  store, the TLB's N pages taken as cached, the code-page check dropped on
+  the uncached side, the last word not kept, kseg2 sent to the uncached
+  path, a halfword's bytes swapped, the 32 KB byte check skipped, the page
+  bit dropped, the wrong page's bit: all caught; kseg1's address with bit
+  29 kept only sends the stores to the helper (the same results).
+- The Tab5: not measured yet (the PC's port to it wasn't reachable).
+
+What the rest of IRIX's calls into C are (rvsim's `RVSIM_CALLS=1`, the
+boot to 150 s): LW 62% (of its 8.5 M: D-cache misses 2.6 M in kseg0 and
+1.2 M mapped, uncached RAM 1.8 M (the PROM's polling before the kernel),
+device registers 1.4 M, the TLB's recent lookups missing 1.1 M: mostly
+real TLB misses, the 805 k exceptions), LBU 11.5%, MFHI/MFLO's interlock
+9.7%, SW 6.4%.
+
+**The arena's size, measured** (the same boot to 150 s, sgi_host with
+`SGI_JITARENA` and `-DJIT_BLOCKS=`; the runs differ a little by timing):
+
+| arena, blocks at most | translations | flushes | interpreted | RISC-V | calls into C |
+|---|---|---|---|---|---|
+| 2 MB, 8192 (the Tab5's) | 704 k | 92 | 8.6% | 12.37 G | 13.8 M |
+| 4 MB, 16384 | 356 k | 28 | 5.9% | 12.89 G | 14.3 M |
+| 8 MB, 32768 | 195 k | 12 | 5.0% | 13.09 G | 14.5 M |
+| 2 MB, JIT_HOT 32 | 505 k | 68 | 10.1% | 12.19 G | 13.5 M |
+| 2 MB, JIT_HOT 8 | 924 k | 119 | 7.4% | 12.56 G | 14.0 M |
+| 2 MB, heat kept over a flush | 1,839 k | 231 | 4.9% | 12.96 G | 14.5 M |
+| 2 MB, heat halved at a flush | 914 k | 118 | 7.5% | 12.55 G | 14.0 M |
+
+IRIX's boot runs more code than 2 MB of blocks hold: the arena fills
+every ~1.6 s and everything goes. Of the interpreted instructions 90% are
+code not yet hot again (49.5 M of 55 M; the IsC cache flushes 0.9 M,
+untranslatable ones 1.6 M). A translation took ~1.7 us on the PC, as much
+as ~67 interpreted instructions, so on the P4 ~13,000 clocks by the
+interpreter's ~200 an instruction: at 4 MB about 4.6 G clocks of
+translating and 3.4 G of interpreting fewer over this boot (~18 s of the
+Tab5's core 1), for 2 MB more PSRAM and 230 KB more of block table. Kept
+or halved heat only translates the last phase's code again at once and
+fills the arena sooner. Not changed: the Tab5's free PSRAM after Start
+isn't known here (2026-12-06: ~5 MB, before the DSP's translator took
+~0.8 MB); `JIT_BLOCKS` may be set from the compiler's command line now.

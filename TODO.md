@@ -569,8 +569,14 @@ Left in phase 6 (graphics):
       Next: blocks from external memory, checked against their words or
       told of the CPU's and the DMA's writes;
     - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
-      of the boot at ~10% of real time (silent; before today too): not
-      looked at;
+      of the boot at ~10% of real time (silent; before today too).
+      2026-12-09: it clears memory, 0-3.5 MB and 4-16 MB through kseg1
+      (~7 M instructions, ~0.2 s of machine time from 2.1 s), and every
+      uncached store went to C (0.57 calls a MIPS instruction there); the
+      translator's stores take kseg1 and the TLB's uncached pages inline
+      now (docs/jit-design-2026-12-06.md, "Uncached stores inline"): the
+      clear's calls into C 4.26 M -> 0.16 M on the host, IRIX's boot the
+      same run. The Tab5 not measured yet (its port wasn't reachable);
     - the ROM's ~3% of core 1 (2026-12-08): `ets_delay_us`, ESP-IDF's SD
       driver polling the card after a write (the emulation waiting for
       its disk, IRIX paging), misnamed `ets_ds_enable` by the profiler

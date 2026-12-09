@@ -856,8 +856,10 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
    D-cache: kseg0 by arithmetic in kernel mode, kuseg and kseg2 through the
    TLB's recent lookups (s3), valid, cached and, for a store, dirty;
    anything else (kseg1, a miss, user mode outside kuseg) to slow. t0-t2
-   used */
-static void emit_translate(int slow, bool store, int32_t o_tlbc_lo)
+   used. A store's routine may take uncached addresses too (`uncached` a
+   label, else -1): kseg1 in kernel mode and the TLB's uncached pages go
+   there with t1 the physical address (t3 used) */
+static void emit_translate(int slow, bool store, int32_t o_tlbc_lo, int uncached)
 {
     int kseg = rv_new_label(R), tlb = rv_new_label(R), other = rv_new_label(R), done = rv_new_label(R);
     rv_bcc(R, RV_BLT, A1, X0, kseg);
@@ -880,17 +882,28 @@ static void emit_translate(int slow, bool store, int32_t o_tlbc_lo)
         rv_andi(R, T2, T1, (int32_t)MIPS_LO_D);
         rv_beqz(R, T2, slow);
     }
-    rv_slli(R, T2, T1, 20);                             /* (N, bit 11: uncached) */
-    rv_bcc(R, RV_BLT, T2, X0, slow);
+    rv_slli(R, uncached < 0 ? T2 : T3, T1, 20);         /* (N, bit 11: uncached) */
+    if (uncached < 0) {
+        rv_bcc(R, RV_BLT, T2, X0, slow);
+    }
     rv_srli(R, T1, T1, 12);
     rv_slli(R, T1, T1, 12);
     rv_slli(R, T2, A1, 20);
     rv_srli(R, T2, T2, 20);
     rv_or(R, T1, T1, T2);
+    if (uncached >= 0) {
+        rv_bcc(R, RV_BLT, T3, X0, uncached);
+    }
     rv_jl(R, done);
-    rv_place(R, other);                                 /* (kseg1: slow; kseg2: the lookups) */
+    rv_place(R, other);                                 /* (kseg1: slow or uncached; kseg2: the lookups) */
     rv_addi(R, T0, T0, -1);
-    rv_beqz(R, T0, slow);
+    if (uncached >= 0) {
+        rv_slli(R, T1, A1, 3);                          /* (kseg1's physical address; kseg2's from the lookups) */
+        rv_srli(R, T1, T1, 3);
+        rv_beqz(R, T0, uncached);
+    } else {
+        rv_beqz(R, T0, slow);
+    }
     rv_jl(R, tlb);
     rv_place(R, kseg);                                  /* (kernel mode only; kseg0 here) */
     rv_bnez(R, S7, slow);
@@ -950,6 +963,96 @@ static void emit_slow(const void *helper, bool store, uint32_t exc_rec, uint32_t
     rv_addi(R, SP, SP, 16);
     rv_li(R, A0, exc_rec);
     jal_abs(X0, exit);
+}
+
+/* (the stores' routines) t1's physical address in the bus's RAM, not on a
+   page translated code came from (else slow), as mips.c's store() does it:
+   the D-cache written through if `cached` (a word always, a byte or
+   halfword merged on a hit; its data host-order words, so the lane of byte
+   k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
+   word too); back to ra + 8. t0-t4 used */
+static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
+{
+    int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
+    rv_srli(R, T2, T1, (int)bus->ram_shift);           /* (t2 its unit's bytes) */
+    if (bus->ram_units < 2048) {
+        rv_sltiu(R, T3, T2, (int32_t)bus->ram_units);
+        rv_beqz(R, T3, slow);
+    } else {
+        rv_li(R, T3, bus->ram_units);
+        rv_bcc(R, RV_BGEU, T2, T3, slow);
+    }
+    rv_slli(R, T2, T2, sizeof(void *) == 8 ? 3 : 2);  /* (the host's pointers: their low word, rvsim's addresses) */
+    rv_add(R, T2, T2, S9);
+    rv_lw(R, T2, 0, T2);
+    rv_beqz(R, T2, slow);
+    /* a page with code: code_bits[pa >> 15] bit (pa >> 12) & 7 (the byte
+       first: none in its 32 KB, the common case, in four instructions) */
+    int code = rv_new_label(R), no_code = rv_new_label(R);
+    rv_srli(R, T3, T1, 15);
+    rv_add(R, T3, T3, S10);
+    rv_lbu(R, T3, 0, T3);
+    rv_bnez(R, T3, code);
+    rv_place(R, no_code);
+    if (cached) {
+        rv_and(R, T0, T1, S8);                          /* (the D-cache: t0 the tag) */
+        rv_add(R, T0, T0, S4);
+        if (size == 4) {
+            rv_ori(R, T3, T1, 1);
+            rv_sw(R, T3, 0, T0);
+            rv_add(R, T0, T0, S5);
+            rv_sw(R, A2, 0, T0);
+        } else {
+            int miss = rv_new_label(R);
+            rv_lw(R, T3, 0, T0);
+            rv_andi(R, T4, T1, -4);
+            rv_ori(R, T4, T4, 1);
+            rv_bcc(R, RV_BNE, T3, T4, miss);
+            rv_add(R, T0, T0, S5);
+            rv_andi(R, T3, T1, lane);
+            rv_xori(R, T3, T3, lane);
+            rv_add(R, T0, T0, T3);
+            if (size == 1) {
+                rv_sb(R, A2, 0, T0);
+            } else {
+                rv_sh(R, A2, 0, T0);
+            }
+            rv_place(R, miss);
+        }
+    }
+    rv_slli(R, T3, T1, sh);                             /* (RAM: the unit's bytes + pa's offset in it) */
+    rv_srli(R, T3, T3, sh);
+    rv_add(R, T2, T2, T3);
+    for (int b = size - 1; b >= 0; b--) {
+        if (b == size - 1) {
+            rv_sb(R, A2, b, T2);
+        } else {
+            rv_srli(R, T3, A2, 8 * (size - 1 - b));
+            rv_sb(R, T3, b, T2);
+        }
+    }
+    if (bus->ram_last) {
+        if (size == 4) {
+            rv_sw(R, A2, 0, S11);
+        } else {
+            rv_andi(R, T3, T1, lane);
+            rv_xori(R, T3, T3, lane);
+            rv_add(R, T3, T3, S11);
+            if (size == 1) {
+                rv_sb(R, A2, 0, T3);
+            } else {
+                rv_sh(R, A2, 0, T3);
+            }
+        }
+    }
+    rv_jalr(R, X0, RA, 8);
+    rv_place(R, code);                                  /* (code in the 32 KB: its page's bit) */
+    rv_srli(R, T4, T1, 12);
+    rv_andi(R, T4, T4, 7);
+    rv_srl(R, T3, T3, T4);
+    rv_andi(R, T3, T3, 1);
+    rv_bnez(R, T3, slow);
+    rv_jl(R, no_code);
 }
 
 bool jit_rv_routines(mips_t *m, mips_jit_t *j)
@@ -1046,7 +1149,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
             rv_andi(R, T0, A1, k == RL_LW ? 3 : 1);
             rv_bnez(R, T0, slow);
         }
-        emit_translate(slow, false, o_tlbc_lo);
+        emit_translate(slow, false, o_tlbc_lo, -1);
         if (!m->dc.tag) {                               /* (t1 the physical address) */
             rv_jl(R, slow);
         } else {
@@ -1082,95 +1185,26 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         emit_slow(lhelper[k], false, exc_rec, j->exit);
     }
     /* the stores (a1 the address, a2 the value, ra at the site's record as
-       a load's; back to ra + 8): cached RAM through emit_translate(), not on
-       a page translated code came from (the helper drops its blocks), as
-       mips.c's store() does it: the D-cache written through (a word always,
-       a byte or halfword merged on a hit; its data host-order words, so the
-       lane of byte k is at k ^ 3), RAM's big-endian bytes, the bus's last
-       word (a host-order word too); else the helper */
+       a load's; back to ra + 8): RAM through emit_translate() and
+       emit_store_ram(), cached or not (kseg1: the PROM clears memory so,
+       16 MB after its chime), not on a page translated code came from (the
+       helper drops its blocks); else the helper */
     static const void *const shelper[RS_N] = {
         (const void *)mips_jit_sb, (const void *)mips_jit_sh, (const void *)mips_jit_sw,
     };
     s_rstore[0] = 0;
     for (int k = 0; stores && k < RS_N; k++) {
-        int size = k == RS_SB ? 1 : k == RS_SH ? 2 : 4, lane = size == 1 ? 3 : 2;
-        int sh = 32 - (int)bus->ram_shift;
+        int size = k == RS_SB ? 1 : k == RS_SH ? 2 : 4;
         s_rstore[k] = addr32(R->p);
-        int slow = rv_new_label(R), miss = rv_new_label(R);
+        int slow = rv_new_label(R), uncached = rv_new_label(R);
         if (size > 1) {
             rv_andi(R, T0, A1, size - 1);
             rv_bnez(R, T0, slow);
         }
-        emit_translate(slow, true, o_tlbc_lo);
-        rv_srli(R, T2, T1, (int)bus->ram_shift);       /* (t1 the physical address; t2 its unit's bytes) */
-        if (bus->ram_units < 2048) {
-            rv_sltiu(R, T3, T2, (int32_t)bus->ram_units);
-            rv_beqz(R, T3, slow);
-        } else {
-            rv_li(R, T3, bus->ram_units);
-            rv_bcc(R, RV_BGEU, T2, T3, slow);
-        }
-        rv_slli(R, T2, T2, sizeof(void *) == 8 ? 3 : 2);  /* (the host's pointers: their low word, rvsim's addresses) */
-        rv_add(R, T2, T2, S9);
-        rv_lw(R, T2, 0, T2);
-        rv_beqz(R, T2, slow);
-        rv_srli(R, T3, T1, 15);                         /* (a page with code: code_bits[pa >> 15] bit (pa >> 12) & 7) */
-        rv_add(R, T3, T3, S10);
-        rv_lbu(R, T3, 0, T3);
-        rv_srli(R, T4, T1, 12);
-        rv_andi(R, T4, T4, 7);
-        rv_srl(R, T3, T3, T4);
-        rv_andi(R, T3, T3, 1);
-        rv_bnez(R, T3, slow);
-        rv_and(R, T0, T1, S8);                          /* (the D-cache: t0 the tag) */
-        rv_add(R, T0, T0, S4);
-        if (size == 4) {
-            rv_ori(R, T3, T1, 1);
-            rv_sw(R, T3, 0, T0);
-            rv_add(R, T0, T0, S5);
-            rv_sw(R, A2, 0, T0);
-        } else {
-            rv_lw(R, T3, 0, T0);
-            rv_andi(R, T4, T1, -4);
-            rv_ori(R, T4, T4, 1);
-            rv_bcc(R, RV_BNE, T3, T4, miss);
-            rv_add(R, T0, T0, S5);
-            rv_andi(R, T3, T1, lane);
-            rv_xori(R, T3, T3, lane);
-            rv_add(R, T0, T0, T3);
-            if (size == 1) {
-                rv_sb(R, A2, 0, T0);
-            } else {
-                rv_sh(R, A2, 0, T0);
-            }
-            rv_place(R, miss);
-        }
-        rv_slli(R, T3, T1, sh);                         /* (RAM: the unit's bytes + pa's offset in it) */
-        rv_srli(R, T3, T3, sh);
-        rv_add(R, T2, T2, T3);
-        for (int b = size - 1; b >= 0; b--) {
-            if (b == size - 1) {
-                rv_sb(R, A2, b, T2);
-            } else {
-                rv_srli(R, T3, A2, 8 * (size - 1 - b));
-                rv_sb(R, T3, b, T2);
-            }
-        }
-        if (bus->ram_last) {
-            if (size == 4) {
-                rv_sw(R, A2, 0, S11);
-            } else {
-                rv_andi(R, T3, T1, lane);
-                rv_xori(R, T3, T3, lane);
-                rv_add(R, T3, T3, S11);
-                if (size == 1) {
-                    rv_sb(R, A2, 0, T3);
-                } else {
-                    rv_sh(R, A2, 0, T3);
-                }
-            }
-        }
-        rv_jalr(R, X0, RA, 8);
+        emit_translate(slow, true, o_tlbc_lo, uncached);
+        emit_store_ram(bus, size, slow, true);
+        rv_place(R, uncached);                          /* (kseg1, the TLB's uncached pages: RAM alone) */
+        emit_store_ram(bus, size, slow, false);
         rv_place(R, slow);
         emit_slow(shelper[k], true, exc_rec, j->exit);
     }
