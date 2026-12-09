@@ -1132,7 +1132,10 @@ static void hd_irqa(ip12_t *m)
     dsp56k_set_irqa(m->cfg.dsp, (m->hd.intstat & m->hd.intmask) != 0);
 }
 
-/* The converters' rate from the audio chip's register 10 */
+static void hd_ssi_slot(void *ctx);
+
+/* The converters' rate from the audio chip's register 10: the SSI's words
+ * at twice it (the DSP core's frame clock) */
 static void hd_rate(ip12_t *m)
 {
     uint8_t c = m->hd.chip[10];
@@ -1141,9 +1144,14 @@ static void hd_rate(ip12_t *m)
         base = base * 2 / 3;
     }
     unsigned rate = base / (((c >> 4) & 7) + 1u);
-    if (rate != m->hd.rate) {
+    dsp56k_t *d = m->cfg.dsp;
+    if (rate != m->hd.rate || (d && d->frame != hd_ssi_slot)) {
         m->hd.rate = rate;
         m->hd.slot_step = ((uint64_t)IP12_DSP_HZ << 32) / (2u * rate);
+        if (d) {                                        /* (the next word where it was due, then the new rate) */
+            dsp56k_ssi_frames(d, hd_ssi_slot, d->frame ? d->frame_next : d->clk + (m->hd.slot_step >> 32),
+                              m->hd.slot_step);
+        }
     }
 }
 
@@ -1373,9 +1381,11 @@ static void hd_bus_write(void *ctx, int space, uint16_t a, uint32_t v)
 }
 
 
-/* A word to the converters: a stereo frame every second one */
-static void hd_ssi_slot(ip12_t *m)
+/* A word to the converters: a stereo frame every second one (the DSP core's
+ * frame clock, dsp56k_ssi_frames(): inside its runs) */
+static void hd_ssi_slot(void *ctx)
 {
+    ip12_t *m = ctx;
     dsp56k_t *d = m->cfg.dsp;
     unsigned f;
     uint32_t tx = dsp56k_ssi_slot(d, 0, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
@@ -1400,9 +1410,6 @@ static void hd_ssi_slot(ip12_t *m)
         full:;
         }
     }
-    uint64_t step = m->hd.slot_step + m->hd.slot_frac;
-    m->hd.slot_frac = (uint32_t)step;
-    m->hd.next_slot += step >> 32;
 }
 
 
@@ -1432,25 +1439,21 @@ static void dsp_trace(ip12_t *m, uint64_t stop)
     }
 }
 
-/* The DSP run up to `target` (its clocks): the DMA's end and the SSI's words
- * on time */
+/* The DSP run up to `target` (its clocks): the DMA's end on time, the SSI's
+ * words inside the core's runs (hd_ssi_slot()) */
 static void dsp_run_to(ip12_t *m, uint64_t target)
 {
     dsp56k_t *d = m->cfg.dsp;
     while (d->clk < target) {
         if (d->in_reset) {
             d->until = target;
-            dsp56k_run(d);
-            m->hd.next_slot = d->clk + (m->hd.slot_step >> 32);
+            dsp56k_run(d);                              /* (its words dropped meanwhile) */
             m->hd.words = 0;
             return;
         }
         uint64_t stop = target;
         if (m->hd.dma_busy && m->hd.dma_due < stop) {
             stop = m->hd.dma_due;
-        }
-        if (m->hd.next_slot < stop) {
-            stop = m->hd.next_slot;
         }
         if (d->clk < stop) {
             d->until = stop;
@@ -1463,9 +1466,9 @@ static void dsp_run_to(ip12_t *m, uint64_t target)
         if (m->hd.dma_busy && d->clk >= m->hd.dma_due) {
             hd_dma_finish(m);
         }
-        while (d->clk >= m->hd.next_slot) {
-            hd_ssi_slot(m);
-        }
+    }
+    if (d->clk >= d->frame_next) {
+        dsp56k_ssi_frames_due(d);                       /* (the last instruction's: before the CPU looks) */
     }
 }
 
@@ -1586,6 +1589,10 @@ static void dsp_init(ip12_t *m)
         dsp56k_map(d, DSP56K_Y, a, 0x4000, sram + (a & 0x7FFF));
     }
     dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);         /* (the SRAM's words below $FFC0 through the bus) */
+    if (m->cfg.dsp_jit && m->cfg.dsp_jit_code &&
+        !dsp56k_jit_init(d, m->cfg.dsp_jit, m->cfg.dsp_jit_code, m->cfg.dsp_jit_bytes)) {
+        logf_(m, "the DSP's translator didn't start (its interpreter alone)%.0u%.0u", 0, 0);
+    }
     m->hd.ratio = (uint32_t)(((uint64_t)IP12_DSP_HZ << 32) / m->info->cpu_hz);
 }
 

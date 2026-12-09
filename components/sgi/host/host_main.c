@@ -82,6 +82,8 @@
  *                      WAV file, at the converters' rate when it starts
  *   SGI_DSPTHREAD=1    the DSP on a thread of its own (ip12.h's dsp_wake, as
  *                      the Tab5 runs it on its other core)
+ *   SGI_DSPJIT=1       the DSP's translator (esp32emu's dsp56k_jit.c, as on the
+ *                      Tab5; its RISC-V through rvjit's simulator)
  *
  * Serial port 1's output (the PROM's console) goes to stdout as it's sent;
  * the other lines' to stderr, marked. The traces go to stdout too.
@@ -828,8 +830,10 @@ static void state(double secs)
                (unsigned long long)rvsim_calls, c->insns ? (double)rvsim_calls / (double)c->insns : 0.0);
     }
 #endif
-    printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time)\n", (unsigned long long)c->wait.skips,
-           (double)c->wait.clocks / s_m.clk_us / 1000.0, c->clk ? 100.0 * (double)c->wait.clocks / (double)c->clk : 0.0);
+    printf("wait loops: %llu skips, %.3f ms passed so (%.1f%% of the machine time); %llu countdowns passed, %llu "
+           "turns\n", (unsigned long long)c->wait.skips, (double)c->wait.clocks / s_m.clk_us / 1000.0,
+           c->clk ? 100.0 * (double)c->wait.clocks / (double)c->clk : 0.0, (unsigned long long)c->wait.countdowns,
+           (unsigned long long)c->wait.turns);
     printf("wait loops: checks without a skip: moved %llu, state %llu, no loop %llu, pass %llu, counts %llu, quiet %llu; "
            "the loop %08X-%08X\n", (unsigned long long)c->wait.no[0], (unsigned long long)c->wait.no[1],
            (unsigned long long)c->wait.no[2], (unsigned long long)c->wait.no[3], (unsigned long long)c->wait.no[4],
@@ -943,6 +947,11 @@ int main(int argc, char **argv)
         cfg.dsp = &s_dsp;
         cfg.audio_buf = s_audio;
         cfg.dsp_ops = malloc(DSP56K_OPS_FULL * sizeof(uint32_t));
+        if ((e = getenv("SGI_DSPJIT")) && atoi(e)) {    /* the DSP's translator (its code through rvsim) */
+            cfg.dsp_jit = malloc(dsp56k_jit_state_bytes());
+            cfg.dsp_jit_code = aligned_alloc(128, 1u << 20);
+            cfg.dsp_jit_bytes = 1u << 20;
+        }
         if ((e = getenv("SGI_DSPTHREAD")) && *e && strcmp(e, "0")) {
             static pthread_t worker;
             sem_init(&s_dsp_sem, 0, 0);

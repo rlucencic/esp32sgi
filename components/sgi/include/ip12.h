@@ -104,11 +104,15 @@ typedef struct {
        core's own 512, which IRIX's hdsp.lod outgrows playing sound).
        dsp_wake (NULL: the DSP runs in step with the CPU, on its thread): the
        DSP runs on another core, the machine's task calling ip12_dsp_work()
-       when woken by this (called on the CPU's thread when a run is posted) */
+       when woken by this (called on the CPU's thread when a run is posted).
+       dsp_jit, dsp_jit_code: the DSP's translator (esp32emu's
+       dsp56k_jit_init(): its state and code space; NULL: none) */
     dsp56k_t *dsp;
     int16_t *audio_buf;
     uint32_t *dsp_ops;
     void (*dsp_wake)(void *ctx);
+    void *dsp_jit, *dsp_jit_code;
+    uint32_t dsp_jit_bytes;
     void *ctx;
 } ip12_config_t;
 
@@ -164,8 +168,6 @@ typedef struct ip12 {
         uint64_t next_sync;         /* the CPU's clock at which the DSP is run up to it again */
         bool dma_busy;
         uint64_t dma_due;           /* (DSP clocks) */
-        uint64_t next_slot;         /* the SSI's next word (DSP clocks) */
-        uint32_t slot_frac;
         uint64_t slot_step;         /* DSP clocks a word (32.32) */
         unsigned rate;              /* the converters' frames a second (the audio chip's register 10) */
         unsigned words;             /* words sent since TE: even left, odd right */

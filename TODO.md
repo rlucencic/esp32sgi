@@ -544,12 +544,33 @@ Left in phase 6 (graphics):
       waits for it in `dsp_join()` ~65% of the time: the DSP's speed is
       the margin (the lead covers the bursts);
     - the PROM's chime: ~5.1 M DSP instructions a second of machine time
-      for its 1.8 s (sgi_host's SGI_DSPLOG), ~3.4 times what core 0 runs,
-      and the MIPS meanwhile in the PROM's uncached code at ~60% (a third
-      of its instructions a countdown loop, `bgtz a0,self; addiu
-      a0,a0,-1`, that the wait-loop skip can't pass): on the board 62% of
-      60 Hz, the speaker making up ~3 s in 10. Real time would need a
-      DSP translator and that loop passed; not heard yet (muted);
+      for its 1.8 s (sgi_host's SGI_DSPLOG), ~3.4 times what core 0 ran,
+      the MIPS meanwhile in the PROM's uncached code at ~60%, a third of
+      its instructions a countdown loop (`bgtz a0,self; addiu a0,a0,-1`):
+      62% of 60 Hz on the board. Since the DSP's translator (esp32emu's
+      dsp56k_jit.c, 2026-12-08, the user's request) and the countdown
+      skip (mips_wait.c) its main part runs at ~90% (the speaker filling
+      7-10%, the console's `i` polled every 0.45 s); its first ~0.9 s
+      still stutters: the PROM draws its screen meanwhile and LG1's
+      per-pixel path (`rex_go`, `pixel_put`, `colour_at`, the frames'
+      copies) takes core 1 whole while the DSP waits. 2026-12-09
+      (docs/hardware.md "The chime's start"): the pop-up planes' fills
+      fast, the SSI's words inside the DSP's runs, its blocks chained, the
+      DO loop's end in blocks, spans' lengths worked out, the pop-up planes
+      a word at a time, the frames' copies by plane: its main part plays
+      without a gap, the start's gaps 690-920 -> 240-390 ms, over at 2.4 s
+      instead of 2.7-3.0. Left: ~0.6 s after the reset where the PROM's
+      work and the chime's DSP share the time (core 1 waiting ~37%). Next:
+      more of the DSP (flags only where read, registers kept in RISC-V's);
+      not heard yet (muted);
+    - IRIX's own DSP code (hdsp.lod) runs mostly from external P: ($E000-),
+      which the translator doesn't take (only the internal P: RAM: ~20% of
+      its instructions while playing); its playback margin unchanged.
+      Next: blocks from external memory, checked against their words or
+      told of the CPU's and the DMA's writes;
+    - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
+      of the boot at ~10% of real time (silent; before today too): not
+      looked at;
     - the ROM's ~3% of core 1 (2026-12-08): `ets_delay_us`, ESP-IDF's SD
       driver polling the card after a write (the emulation waiting for
       its disk, IRIX paging), misnamed `ets_ds_enable` by the profiler

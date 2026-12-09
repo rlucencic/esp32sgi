@@ -590,6 +590,48 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
       card after a write. Three 64-bit divisions (libgcc's, ~1% of core
       1) gone: `ip12_audio_render()`'s per output frame, the TLB's Random
       register at each TLBWR, the keyboard's time at each event.
+  - The DSP's translator (2026-12-08, the user's request; esp32emu's
+    dsp56k_jit.c and its CLAUDE.md row): the internal P: RAM's straight
+    code into RISC-V on core 0 (main.c: 512 KB of PSRAM for its code; ip12.h's
+    `dsp_jit`), and the MIPS's countdown loops passed whole (mips_wait.c).
+    The console's `D` with the translator: the synthesizer 231 -> 61 P4
+    clocks a DSP instruction. The chime: its 8.7 M instructions run in
+    blocks (the voices, the SSISR polls, the TX writes), its main part at
+    ~90% of real time instead of 62% (the console's `i` polled every
+    0.45 s after a reset: the speaker filling 7-10%); its first ~0.9 s
+    the machine nearly stops with the DSP idle: the PROM draws its screen
+    then and LG1's per-pixel path (`rex_go`, `pixel_put`, `colour_at`)
+    takes core 1. IRIX's hdsp.lod runs mostly from external P: (not
+    translated): ~15 M of its instructions in blocks over a 100 s sfplay,
+    the speaker's gaps as before (~1 s, the first play after a boot).
+    sgi_host's `SGI_DSPJIT=1`: the chime's samples and the DSP's clock the
+    same as without; IRIX's sfplay the same samples with and without, in
+    step and threaded.
+  - The chime's start, and the DSP's plumbing (2026-12-09): measured on the
+    board by a reset (the console's `r`), then `i` every 0.1 s until the
+    PROM's loop after the chime (PC 8038xxxx): the real time to it and the
+    speaker's gaps meanwhile (four resets each):
+    - before: over at 2.7-3.0 s, gaps 690-920 ms;
+    - the SSI's words inside the DSP core's runs (esp32emu's
+      `dsp56k_ssi_frames()`: `hd_ssi_slot()` its frame callback, at the
+      first instruction boundary at or past each word's clock as before;
+      `dsp_run_to()` runs to the DMA's end and the target only), blocks
+      taking the frames themselves and going on into each other (the next
+      block, a JMP's target, the DO loop's start): `D`'s synthesizer 61 ->
+      42 P4 clocks a DSP instruction, the chime's runs through the
+      dispatcher a sixth: gaps 700-773 ms, unchanged. Every gap came in the
+      first ~1.5 s (the chime's main part already without any), the PC on
+      the PROM's REX GO of a full-screen fill (BFC1E758);
+    - LG1's fills (lg1.c, below): over at 2.4 s, gaps 240-390 ms. Core 1
+      over the first 1.2 s: `rex_go` 25.5% -> 1.7%, the frames' copies
+      (`memcpy`) 13.5% -> 7.1%.
+    What's left: from ~0.6 to 1.2 s after the reset the PROM's own work
+    (its diagnostics, graphics) and the chime's DSP share the time: core 1
+    waits for the DSP ~37% (`dsp_join()`), core 0 ~70% in it, the
+    presenter the rest. The chime's samples and the DSP's 49,270,650
+    instructions over sgi_host's first 14 s the same throughout; IRIX's
+    sfplay the same samples (threaded, translated); a 16-file sfplay on the
+    board steady at ~100% as before.
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

@@ -63,6 +63,8 @@ static uint32_t *s_sram;
 static dsp56k_t *s_dsp;                 /* the DSP56001 (internal RAM if it fits) and its sound */
 static int16_t *s_dsp_audio;
 static uint32_t *s_dsp_ops;                     /* its decoded instructions (256 KB, PSRAM) */
+static void *s_dsp_jit, *s_dsp_jit_code;        /* its translator's state and code (PSRAM) */
+#define DSP_JIT_CODE    (512u * 1024)
 static bool s_running;
 static volatile bool s_hold;            /* the console's H: the emulation held between frames */
 static uint32_t s_frame_rem;
@@ -158,6 +160,12 @@ static void reserve_memory(void)
     for (uint32_t n = 2u << 20; n >= (1u << 20) && !s_jit_arena; n >>= 1) {
         s_jit_arena = heap_caps_aligned_alloc(128, n, MALLOC_CAP_SPIRAM);
         s_jit_arena_bytes = s_jit_arena ? n : 0;
+    }
+    /* the DSP's translator (esp32emu's dsp56k_jit.c): after the MIPS's 2 MB */
+    s_dsp_jit = heap_caps_malloc(dsp56k_jit_state_bytes(), MALLOC_CAP_SPIRAM);
+    s_dsp_jit_code = heap_caps_aligned_alloc(128, DSP_JIT_CODE, MALLOC_CAP_SPIRAM);
+    if (!s_dsp_jit || !s_dsp_jit_code) {
+        ESP_LOGW(TAG, "no room for the DSP's translator (its interpreter alone)");
     }
     if (xTaskCreatePinnedToCore(dsp_task, "dsp56k", 6144, NULL, 7, &s_dsp_task, 0) != pdPASS) {
         s_dsp_task = NULL;
@@ -506,6 +514,8 @@ static bool start(void)
     ip12_config_t cfg = { .prom = s_prom, .cache_mem = s_icache, .dcache_mem = s_dcache, .sram = s_sram, .nvram = s_nvram,
                           .log = machine_log, .serial_tx = serial_tx, .time_now = host_time,
                           .dsp = s_dsp, .audio_buf = s_dsp_audio, .dsp_ops = s_dsp_ops,
+                          .dsp_jit = s_dsp_jit_code ? s_dsp_jit : NULL, .dsp_jit_code = s_dsp_jit_code,
+                          .dsp_jit_bytes = DSP_JIT_CODE,
                           .dsp_wake = s_dsp_task ? dsp_wake : NULL };
     sgi_storage_bus(cfg.scsi);
     if (!ip12_memory_banks(settings.ram_mb, cfg.bank_mb) || cfg.bank_mb[2] || cfg.bank_mb[0] > 8 ||
@@ -936,6 +946,7 @@ static void console_info(char *buf, size_t len)
 static struct {
     uint32_t ms;
     int which;                                          /* 0 idle, 1 synth, 2 both */
+    bool jit;                                           /* with the DSP's translator */
     volatile bool busy;
 } s_bench;
 
@@ -947,14 +958,16 @@ static void bench_task(void *arg)
             continue;
         }
         uint32_t insns, words, r0, r1;
+        dsp56k_bench_jit(s_bench.jit ? s_dsp_jit : NULL, s_dsp_jit_code, DSP_JIT_CODE);
         int64_t t0 = esp_timer_get_time();
         __asm__ volatile("csrr %0, minstret" : "=r"(r0));   /* (the core's instructions retired) */
         dsp56k_bench(s_dsp, s_sram, which, s_bench.ms, &insns, &words);
         __asm__ volatile("csrr %0, minstret" : "=r"(r1));
         uint64_t us = (uint64_t)(esp_timer_get_time() - t0), c = us * esp_rom_get_cpu_ticks_per_us();
         insns = insns ? insns : 1;
-        emu_console_printf("DSPBENCH %s: %u ms: %u instructions, %u words; %u P4 clocks (%u RISC-V instructions) an "
-                           "instruction, %u clocks a word, %u.%u%% of real time\n", names[which], (unsigned)s_bench.ms,
+        emu_console_printf("DSPBENCH %s%s: %u ms: %u instructions, %u words; %u P4 clocks (%u RISC-V instructions) an "
+                           "instruction, %u clocks a word, %u.%u%% of real time\n", names[which],
+                           s_bench.jit && s_dsp_jit ? ", translated" : "", (unsigned)s_bench.ms,
                            (unsigned)insns, (unsigned)words, (unsigned)(c / insns), (unsigned)((r1 - r0) / insns),
                            (unsigned)(c / (words ? words : 1)), (unsigned)(us / (s_bench.ms * 10)),
                            (unsigned)(us / s_bench.ms % 10));
@@ -966,14 +979,15 @@ static void bench_task(void *arg)
 
 static void dsp_bench(const char *args)
 {
-    unsigned ms = 1000, which = 2;
-    sscanf(args, "%u %u", &ms, &which);
+    unsigned ms = 1000, which = 2, jit = 0;
+    sscanf(args, "%u %u %u", &ms, &which, &jit);
     if (s_running || !s_dsp || !s_sram || s_bench.busy) {
         emu_console_printf("D: before Start only (the machine's DSP and SRAM), one at a time\n");
         return;
     }
     s_bench.ms = ms ? ms : 1000;
     s_bench.which = which > 2 ? 2 : (int)which;
+    s_bench.jit = jit != 0;
     s_bench.busy = true;
     if (xTaskCreatePinnedToCore(bench_task, "dspbench", 4096, NULL, 5, NULL, 1) != pdPASS) {
         s_bench.busy = false;
@@ -988,8 +1002,9 @@ static void dsp_bench(const char *args)
  *   K <code> 0|1   a key on the Indigo's keyboard (its code) up or down
  *   M <dx> <dy> <buttons>   the mouse (1 left, 2 right, 4 middle)
  *   J [0|1]    the translating core off or on; its counts
- *   D [ms [0|1|2]]  before Start: the DSP's benchmark (dsp56k_bench.h: idle,
- *              synth, both) on core 1, in the background: "DSPBENCH" lines
+ *   D [ms [0|1|2 [0|1]]]  before Start: the DSP's benchmark (dsp56k_bench.h:
+ *              idle, synth, both; 1: with its translator) on core 1, in the
+ *              background: "DSPBENCH" lines
  */
 static bool console_command(const char *line)
 {
@@ -1058,6 +1073,14 @@ static bool console_command(const char *line)
         char text[320];
         mips_jit_report(&s_mach->cpu, text, sizeof(text));
         emu_console_printf("translator: %s\n", text);
+        dsp56k_jit_stats_t st;
+        dsp56k_jit_stats(s_dsp, &st);
+        emu_console_printf("the DSP's translator: %u blocks made, %u flushes, %llu runs of them, %llu instructions (%llu "
+                           "by the core's code), %llu blocks gone on to from blocks, %llu SSI frames inside them; the "
+                           "countdowns passed: %llu, %llu turns\n", (unsigned)st.translations,
+                           (unsigned)st.flushes, (unsigned long long)st.runs, (unsigned long long)st.insns,
+                           (unsigned long long)st.helped, (unsigned long long)st.chained, (unsigned long long)st.frames,
+                           (unsigned long long)s_mach->cpu.wait.countdowns, (unsigned long long)s_mach->cpu.wait.turns);
         return true;
     }
     if (line[0] == 'D' && (line[1] == 0 || line[1] == ' ')) {
