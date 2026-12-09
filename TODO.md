@@ -700,9 +700,12 @@ Left in phase 6 (graphics):
     the same to the instruction (the interpreter's one skip later). `J`
     prints the wait check's counts.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order, by the Tab5's boot): the loads' and stores' routines (their
-    D-cache arrays in PSRAM: measure an access there against internal
-    RAM, then make them fit), the dispatcher (fixed exits not linked,
+    order, by the Tab5's boot): the loads' and stores' routines (measured
+    2026-12-09: SW waits on the emulated RAM's own PSRAM writes, one
+    store or four alike; LW is instructions and the call; the D-cache
+    model's arrays can't go to internal RAM, the runtime's reserve is
+    real: a D-cache miss's refill inside the routine instead of C, a
+    load's hit path inline), the dispatcher (fixed exits not linked,
     longer chains than 64 clocks), MIPS registers kept in RISC-V's within
     a block, the caches' syncs batched, the flushes while booting (blocks
     kept by use, or more room once the Tab5's free PSRAM is known), a

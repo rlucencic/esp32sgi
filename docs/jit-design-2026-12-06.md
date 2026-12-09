@@ -852,6 +852,61 @@ prints the wait check's counts (skips, countdowns, the checks without a
 skip by why): this boot from Start to the login 18,761 skips, 926 k
 scans that found no loop, 4.76 M checks quiet.
 
+## The loads' and stores' routines measured (2026-12-09)
+
+Two boots more, profiled as above, to tell the routines' memory from
+their instructions before changing them:
+
+- **SW's word in one store** (the value's bytes reversed in registers,
+  ten instructions without Zbb, then one `sw` instead of four `sb` into
+  the emulated RAM): the routine 10.2% -> 7.6% of core 1, its hottest
+  instruction (just after the RAM's stores) ~10,000 -> ~2,700 samples,
+  but the blocks' own code 13.9% -> 16.9% and the login as before
+  (201-206 s). The store buffer only moves the wait to the next access
+  that meets it: the emulated RAM's own writes into PSRAM cost the same
+  as one store or four. sgi_host the same run with 3% more RISC-V
+  instructions. Not kept.
+- **The D-cache model's arrays in internal RAM** (a measurement build:
+  64 KB past `internal_first()`'s reserve, the DSP first): 121 KB left
+  at power-on, 10 KB after Start, 1 KB of DMA-capable RAM; the PROM
+  never started IRIX (at BFC0B4A4 for 5 minutes: the SD card's
+  transfers need that RAM). The runtime's reserve is real, and the L2
+  cache (256 KB, `CONFIG_CACHE_L2_CACHE_256KB`) can't grow either.
+- **LW's samples by instruction** (the committed build's boot, 45,000 of
+  them): ~1.5% on each of its ~40 instructions (a user address's look
+  in the TLB's recent lookups ~20 of them), 19% on its first two (the
+  call from the block), 9.5% just after the D-cache tag's compare (the
+  tag's load from PSRAM): ~0.7% of core 1 waiting for the model's
+  arrays. Its time is instructions and the call.
+
+So what's left in the routines is SW's RAM (the machine's own memory in
+PSRAM: inherent), LW's instructions and the calls into them; and the C
+behind them (`refill`, `bus_read`, `load`, the TLB's C lookups: ~10% of
+the boot, some of it the interpreter's) where a load misses the D-cache.
+
+What else the same data and two host runs showed (sgi_host's IRIX to 72
+s with plays: 1.32 G instructions, 46.6 M chains):
+
+- **Translated code's calls into C** (rvsim's `RVSIM_CALLS`): 47.9 M, of
+  them `mips_jit_lw` 20.2 M (LW's slow way: a D-cache miss, a lookup the
+  TLB's recent ones don't have, uncached), `mips_cp0_write` 12.0 M,
+  `mips_jit_lbu` 4.3 M, `mips_jit_cop0` (the TLB's operations) 2.7 M,
+  `mips_jit_hilo_wait` 2.2 M, `mips_jit_sw` 1.5 M.
+- **MTC0** by register: Status 7.52 M (only IEc and IM changed 6.39 M,
+  an interrupt deliverable after only 2,404 of them; nothing changed
+  0.70 M), EntryHi 1.85 M, EntryLo 1.77 M, Index 1.16 M. A write to
+  Status or EntryHi ends its block, out to the dispatcher: ~20% of the
+  chains. Status's interrupt bits alone could go on inside the block (the
+  block's state from CP0 the same: KUc, the ASID, the caches), out only
+  when an interrupt becomes deliverable (the interpreter takes it before
+  the next instruction); EntryHi with the same ASID likewise.
+- **The dispatcher's own time** (core 1's samples in `mips_jit_run` by
+  source line): a third in `lookup()`'s walk of the hash bucket (`hash`
+  32 KB and the blocks' records 448 KB, both in PSRAM with the
+  translator's state; 8,192 buckets for up to 16,384 blocks): two or
+  three PSRAM reads a turn, ~3% of core 1. ~400 P4 clocks a turn in all
+  (~10% of core 1 at ~100 k turns a second while booting).
+
 ## Where it stands (2026-12-09)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -889,13 +944,18 @@ what the board waits on: the routines the blocks call and the code they
 run are.
 
 1. **The loads' and stores' routines** (SW 8.6-12.5% of the boot, LW
-   6-6.6%): they read and write the D-cache model's tags and words in
-   PSRAM (the I- and D-cache's 128 KB don't fit beside the runtime's 180
-   KB of internal RAM), and SW writes the emulated RAM a byte at a time.
-   Measure first what an access to the arrays costs there against
-   internal RAM (a routine timed on the board); then the arrays made to
-   fit (the tags in 16 bits, the D-cache's alone in internal RAM).
-2. **The dispatcher** (9-10% of the boot): fixed exits not linked (37.5%
+   6-6.6%; measured above): SW's time is the emulated RAM's writes into
+   PSRAM (one store or four the same), LW's its ~40 instructions and the
+   call into it; the D-cache model in PSRAM costs ~0.7% of core 1. What
+   could pay: a D-cache miss's refill from RAM inside the routine
+   instead of through C (`refill`, `bus_read`, `load`: ~8-10% of the
+   boot), and fewer instructions on a load's way (the hit path inline in
+   the block, a user page's lookup shorter).
+2. **The dispatcher** (9-10% of the boot, ~400 clocks a turn; measured
+   above): its lookup's PSRAM reads (a third of it: a small table of
+   the last blocks found in internal RAM, or the bucket's first block
+   kept in the table itself), MTC0 to Status or EntryHi that needn't end
+   a block (~20% of the turns), fixed exits not linked (37.5%
    of the host's 24.95 M turns: count the reasons apart first: another
    page of mapped code, a load in flight at the block's end, a
    block-ending COP0 in the slot; a user program's calls across pages
