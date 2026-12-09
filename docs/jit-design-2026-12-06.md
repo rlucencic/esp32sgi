@@ -266,7 +266,8 @@ of recent pages (the interpreter gains too); blocks jumping to each other
 (the dispatcher's share); loads and stores inline (that table and the
 D-cache's tag); smaller blocks (shared routines for the calls and exits) and
 a higher heat threshold against the arena's churn; CP0's moves and the TLB
-refill handler.
+refill handler. (All done by 2026-12-09 but the heat threshold, which
+measured no better: "Where it stands" at the end.)
 
 ## The TLB's recent lookups (2026-12-07)
 
@@ -510,3 +511,190 @@ or halved heat only translates the last phase's code again at once and
 fills the arena sooner. Not changed: the Tab5's free PSRAM after Start
 isn't known here (2026-12-06: ~5 MB, before the DSP's translator took
 ~0.8 MB); `JIT_BLOCKS` may be set from the compiler's command line now.
+
+## Room for IRIX's working set; COP0 translated (2026-12-09)
+
+Why: on the Tab5 each `sfplay` started with ~1 s of the machine at 5-8%
+of real time (0.3-1.4 s of the speaker's made-up sound a play; the
+console's `i` every 0.2 s put all of it between 0.6 and 1.3 s after the
+command). Core 1 over just that window (three plays, 16,000 samples
+each): translated code 31% (the shared routines 18%), the dispatcher 14%,
+the interpreter 8%, reading code to translate 7%, critical sections 4%
+(the caches' syncs after each translation and link), the TLB 3%, the
+cache model 3%, waiting for the DSP 1.8%: the MIPS, not the DSP. The
+translator's counts (`J`) over a play's first 1.5 s: 5,800-7,500
+translations and a flush of everything; 1.57 M translations and 198
+flushes in the board's 50 minutes since boot. The block table (8,192)
+ran out first, at ~200 bytes a block, 1.6 MB of the 2 MB arena.
+
+**How much room IRIX wants** (sgi_host with LG1 and a serial login,
+`audio start`, `sfplay` at 62 and 72 s; translations by 71.9 s, and in
+the second play's start to 73.5 s):
+
+| blocks, arena | translations | flushes | the 2nd play's start |
+|---|---|---|---|
+| 8,192, 2 MB (the Tab5's) | 732 k | 96 | 4,574 |
+| 12,288, 2.4 MB | 519 k | 49 | 1,561 |
+| 16,384, 3.2 MB | 388 k | 31 | 4,418 (a flush in it) |
+| 24,576, 4.8 MB | 274 k | 18 | 345 |
+| 65,536, 16 MB | 149 k | 9 | 125 |
+
+Booting and logging in run a lot of code once; the desktop's own hot set
+is ~6,000 blocks, so with 8,192 each flush threw it out and the next
+start translated it again. A full flush and a FIFO arena cost the same
+translations in the long run (the hot set's again once per wrap or
+flush): only room helps.
+
+**Where a block's bytes went** (that host run, 736,546 blocks of 5.33
+instructions, 199.6 bytes each): exits 65.5, the clock's update before
+them 28 (seven instructions inline), loads 35.5 (27 each), stores 21.1
+(25.8 each), the branch and its slot 17.1, ALU 16, the pre-header 16.
+Changed:
+
+- **A block's end through one shared routine**: the clocks pending in
+  t1, m->clk updated, t2 the clock less `m->chain_end` (the chain's
+  check), one call; a linkable exit is `bge t2` and its slot instead of
+  its own loads of the clock: 8 words instead of 11.
+- **The exit's slot found, not stored**: 16 bytes before its record when
+  the jal to the exit routine is one word (`JIT_SLOT_WORD` and a third
+  word when it's two).
+- **The pre-header without its nop**: `jit_rv_kill()` tells the one-word
+  jal from the lui/jalr pair.
+- **The shared routines in the arena's middle**: blocks below them first,
+  then above (`j->lim`), so a 2 MB arena's every call is one jal (from
+  its start half the blocks needed two).
+- **16,384 blocks** (`JIT_BLOCKS`; the arena's room runs out first),
+  8,192 hash buckets.
+- **A block's words read as far as it goes** (32 `bus.peek`s for every
+  translation and every failed one before).
+
+150 bytes a block; the host's run to 73.5 s: translations 732 k -> 459
+k, flushes 96 -> 40; RISC-V instructions a MIPS instruction 20.5 -> 21.5
+(the shared routine's call and return at each block's end, and more of
+the instructions in blocks).
+
+**COP0 in kernel code.** What the interpreter still ran (the host, by
+PC): IRIX's interrupt levels (0x800092D0: `mfc0 v0,Status`, two ALU
+instructions, `jr ra` with `mtc0 v1,Status` in its slot: 14% of the
+interpreted instructions; 0x8000936C `mtc0 a0,Status; jr ra; nop`: 8%),
+the UTLB refill at 0x80000000 (`mfc0` Context and EPC, `lw`, `mtc0`
+EntryLo, `tlbwr`, `jr k1` with `rfe`: 13%), the exception vector and its
+checks of Cause and Status. A block in kseg0 or kseg1 runs in kernel mode
+(a user-mode fetch there is an address error), where CP0 is always
+usable, so there:
+
+- **MFC0** a load's delayed write; Index, EntryLo, Context, BadVAddr,
+  EntryHi, Status and EPC read inline, Random and Cause through
+  `mips_cp0_read()` (the clock up to date: Random is the clock's, Cause
+  the lines').
+- **MTC0** through `mips_cp0_write()`; **the TLB's operations and RFE**
+  through `mips_jit_cop0()` (the clock up to date: TLBWR's Random).
+- **What ends a block**: MTC0 to Status or EntryHi, TLBR (EntryHi), RFE:
+  out to the dispatcher, which looks at the interrupts and IsC/SwC, and
+  the next entry takes the ASID and KUc again. In a branch's delay slot
+  (`jr ra; mtc0 v1,Status`, `jr k1; rfe`) the branch's exits aren't
+  linked.
+
+The host's run to 73.5 s: 97.7% of the instructions in blocks (93.9%),
+failed translations 236 k -> 11 k, the dispatcher's turns to the
+interpreter 6.2 M -> 2.4 M; calls into C 0.024 -> 0.035 a MIPS
+instruction (the CP0 helpers).
+
+**Tests.** jit_test: MFC0 of every register, MTC0 to EntryLo and
+Context, TLBP and TLBR at random; whole sequences (no branch lands
+inside, no store into the code overwrites them): Status written back,
+the caches isolated around a store and a load (IRIX's cache flushes), a
+scratch page's mapping written by TLBWR or TLBWI (entries 32-63); the
+test's own mappings moved to the wired entries 0-7 (a TLB holding two
+different mappings for a page shuts down, mips.c, and the programs
+stuck); user programs without CU0 half the time (CpU); CP0's registers
+and a hash of the TLB compared; `JIT_TEST_ARENA_KB=8192` (the blocks out
+of a jal's reach: the far forms). Eight bugs planted in the COP0
+translation, seven caught; RFE not ending its block was equivalent (an
+RFE is always in a JR's slot). Two planted in the far forms weren't
+caught, equivalent by accident (a link written a word late is never
+taken; t6 still held the routines' upper bits). IRIX in lockstep
+(`SGI_JITEXACT`, `SGI_FETCHHIT`, `SGI_NOWAIT`, LG1): the boot to 40 s,
+1,016,597,939 instructions and the same state as the interpreter.
+
+**On the Tab5** (each build flashed, started, xdm's login timed, root
+logged in, the Console clicked, a play to warm up, then four single
+`sfplay`s with the console's `i` every 0.2 s and `J` around each, then the
+busy window profiled; the previous build (the DSP's MOVEC work) against
+this one):
+
+| | before | after |
+|---|---|---|
+| Start to xdm's login | 261 s | 215 s |
+| Sound gaps in the four plays | 289, 156, 111, 121 ms | 156, 22, 22, 32 ms |
+| The busy part of a play's start | 1.0-1.2 s | 0.8-1.0 s (more instructions in it) |
+| Instructions in blocks (`J`) | 89.6% | 96.9% |
+| Flushes by the first play | 163 | 78 |
+| Failed translations a play | ~3,000 | ~35 |
+
+Core 1 from 0.4 to 1.2 s after the command (three plays, 16,000 samples
+each): the interpreter 14.2% -> 4.6%, the dispatcher 11.2% -> 7.2%, the
+caches' syncs 6.8% -> 4.2%, the cache model 6.0% -> 3.8%, reading code
+5.6% -> 3.2%, translating 3.5% -> 1.4%; idle 0.2% -> 11.5% (the busy part
+ends sooner; the window then holds the DSP's catch-up, `dsp_join` 27%).
+
+**What's left** (the host's run, the dispatcher's 37.2 M turns): JR, JALR
+and exceptions 51%, fixed exits not linkable 25% (another page of mapped
+code, a load in flight, a block-ending COP0 in the slot), the chain's 64
+clocks 11%, the interpreter 6.5%, not linked yet 2.7%.
+
+## Where it stands (2026-12-09)
+
+**Done**, each exact against the interpreter (jit_test; IRIX in lockstep
+with `SGI_JITEXACT`):
+
+| step | date | what it did |
+|---|---|---|
+| The wait-loop skip (`mips_wait.c`) | 12-06 | IRIX's idle loop passes a slice without the CPU: the boot to the desktop 7765 M -> 864 M instructions |
+| Stage 1: blocks into RISC-V | 12-06 | the integer instructions, loads and stores through C; no faster on the Tab5 alone |
+| The TLB's recent lookups | 12-07 | a direct-mapped table before the 64-entry scan (23% of the board's core 1 before) |
+| Blocks linked | 12-07 | 4.5 -> 17.9 instructions a dispatch |
+| Loads inline | 12-07 | the TLB's table and the D-cache's tag in shared routines: calls into C 0.30 -> 0.14 a MIPS instruction |
+| Stores inline | 12-07 | into the bus's RAM through the D-cache: 0.139 -> 0.028 |
+| The wait check backing off | 12-08 | the PROM's halt loop 36% -> 57% of real time on the Tab5 |
+| Uncached stores inline | 12-09 | the PROM's 16 MB clear after its chime 2.4 s -> 0.3-0.6 s on the Tab5 |
+| Room for IRIX's working set | 12-09 | ~150 bytes a block, 16,384 blocks: half the flushes |
+| COP0 in kernel code | 12-09 | the UTLB refill and the interrupt levels in blocks: 89.6% -> 96.9% of the instructions on the Tab5 |
+
+The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
+(12-06), ~5 min (12-08), 215 s now (261 s before today's two steps). A
+`sfplay`'s start ~1 s of the machine busy (IRIX starting it), its gaps
+~20-150 ms a play.
+
+**Left**, by what the host's run to 73.5 s measured (the dispatcher's
+37.2 M turns) and the board's busy window (core 1: the dispatcher 7%,
+the interpreter 5%, the shared routines 12%, the caches' syncs 4%, the
+cache model 4%):
+
+1. **JR and JALR's targets** (51% of the turns, with exceptions): mostly
+   kernel returns. A small table of recent targets read by the block
+   itself (kseg0 targets only, whose mapping can't change; cleared at a
+   flush; not after a block-ending COP0 in the slot, which must reach the
+   dispatcher), the chain's check as a link's.
+2. **Fixed exits not linked** (25%): count the reasons apart first
+   (another page of mapped code, a load in flight at the block's end, a
+   block-ending COP0 in the slot); a user program's calls across pages
+   could link with the target page's mapping checked when entered.
+3. **The chain's 64 clocks** (11%): longer chains, watching the wait-loop
+   check's instruction counts (the 2026-12-07 lesson: chains hid IRIX's
+   idle loop).
+4. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
+   host by 72 s): blocks kept by use (an eviction that keeps the hot ones;
+   links into a dropped block undone), or more room once the Tab5's free
+   PSRAM after Start is known (the state grew ~265 KB today).
+5. **A load's or store's record in one word** (two now, ~8 bytes a
+   block): the PC from the block's pre-header, the clocks and the index
+   in the other.
+6. **The FPU through C** (stage 3's last item: the R3010's instructions
+   end a block now).
+7. **MIPS registers kept in RISC-V registers** inside a block (each
+   instruction loads and stores mips_t's now): fewer instructions and
+   smaller blocks, written back before every call and exit.
+8. **The caches' syncs** (`esp_cache_msync()` twice for each translation
+   and each link: ~4% of the busy window): a translation and the links
+   made right after it synced once.

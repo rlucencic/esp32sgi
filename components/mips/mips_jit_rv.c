@@ -10,9 +10,13 @@
  * call into C). Loads and stores call mips.c's helpers (the interpreter's
  * load() and store(): the segments, the TLB, the D-cache, the bus), with
  * the clock brought up to date first; an exception they take leaves the
- * block at once. LB/LBU/LH/LHU/LW and SB/SH/SW go through routines at the
- * arena's start first (jit_rv_routines()): a D-cache hit, a store into the
- * bus's RAM, without C.
+ * block at once. LB/LBU/LH/LHU/LW and SB/SH/SW go through routines in the
+ * arena's middle first (jit_rv_routines(): every block within a jal's
+ * reach of them): a D-cache hit, a store into the bus's RAM, without C. In
+ * kernel code (kseg0, kseg1) also COP0's MFC0 (a load's delayed write),
+ * MTC0, the TLB's operations and RFE (cop0_kind()); one that changes what
+ * the block's entry took or the interrupts' mask ends the block
+ * (cop0_ends()).
  *
  * The load delay, as the interpreter has it: a load's value is written at
  * once unless the next instruction in the block reads its register; then it
@@ -24,17 +28,19 @@
  *
  * Time: each instruction one clock, plus an uncached fetch's wait (the bus
  * callback's, measured once); added to m->clk before each call into C and
- * at each exit. MULT/DIV set hilo_ready as the interpreter does; MFHI/MFLO
+ * at the block's end (tail(): one shared routine, which also leaves the
+ * chain's check in t2). MULT/DIV set hilo_ready as the interpreter does; MFHI/MFLO
  * wait through mips_jit_hilo_wait().
  *
  * An exit: a jump to the shared exit routine with a0 at the record after
  * it: the next PC (JIT_PC_SET: the code set m->pc) and the instructions
  * completed. An exit to a fixed PC may be linked (exit_static()): a slot the
- * dispatcher makes a jump to the target's block, taken while the clock is
- * before m->chain_end; s2 counts the linked blocks' instructions (the exit
- * routine leaves them in m->chain_insns). Each block has a pre-header before
- * its entry that leaves for the dispatcher at the block's PC: a dropped
- * block's entry jumps there.
+ * dispatcher makes a jump to the target's block (the slot the 12 bytes
+ * before the jal: found from the record), taken while the clock is before
+ * m->chain_end; s2 counts the linked blocks' instructions (the exit
+ * routine leaves them in m->chain_insns). Each block has a pre-header
+ * before its entry (the jal to the exit and its record) that leaves for the
+ * dispatcher at the block's PC: a dropped block's entry jumps there.
  */
 #ifdef MIPS_JIT
 #include <stddef.h>
@@ -59,12 +65,13 @@ static rv_t s_rv;
 /* mips_t's fields from s0 */
 static int32_t o_hi, o_lo, o_pc, o_npc, o_ld_reg, o_ld_val, o_clk, o_hilo, o_exc, o_chain_end, o_chain_insns;
 
-/* The loads' and stores' routines at the arena's start (jit_rv_routines()):
+/* The loads' and stores' routines in the arena's middle (jit_rv_routines()):
    LB, LBU, LH, LHU, LW; SB, SH, SW (those only with the bus's RAM and a
    D-cache: s_rstore[0] 0 otherwise) */
 enum { RL_LB, RL_LBU, RL_LH, RL_LHU, RL_LW, RL_N };
 enum { RS_SB, RS_SH, RS_SW, RS_N };
 static uint32_t s_rload[RL_N], s_rstore[RS_N];
+static uint32_t s_rtail;                                /* (the block's end: the clocks pending, the chain's check) */
 
 static inline uint32_t addr32(const void *p)
 {
@@ -78,7 +85,36 @@ static inline bool imm12(int32_t v)
 
 /* ---- What an instruction is ---- */
 
-enum { K_NO, K_ALU, K_LOAD, K_STORE, K_BRANCH };
+enum { K_NO, K_ALU, K_LOAD, K_STORE, K_BRANCH, K_COP0 };
+
+/* COP0's instructions translated (in kernel code only: jit_rv_block()):
+ * MFC0, MTC0, the TLB's operations and RFE (IRIX's UTLB refill, its
+ * interrupt levels, its exception handler's checks); the others (CFC0,
+ * CTC0, BC0F/T) the interpreter's */
+enum { C0_NONE, C0_MFC0, C0_MTC0, C0_OP };
+
+static int cop0_kind(uint32_t w)
+{
+    if (RS(w) == 0) {
+        return C0_MFC0;
+    }
+    if (RS(w) == 4) {
+        return C0_MTC0;
+    }
+    if ((RS(w) & 0x10) && (FN(w) == 0x01 || FN(w) == 0x02 || FN(w) == 0x06 || FN(w) == 0x08 || FN(w) == 0x10)) {
+        return C0_OP;
+    }
+    return C0_NONE;
+}
+
+/* What the block's entry took from CP0 (the ASID, KUc, the caches) or the
+ * interrupts' mask may change: the block ends after it, out to the
+ * dispatcher (MTC0 to Status or EntryHi, TLBR, RFE) */
+static bool cop0_ends(uint32_t w)
+{
+    int k = cop0_kind(w);
+    return (k == C0_MTC0 && (RD(w) == 12 || RD(w) == 10)) || (k == C0_OP && (FN(w) == 0x01 || FN(w) == 0x10));
+}
 
 static int classify(uint32_t w)
 {
@@ -103,8 +139,10 @@ static int classify(uint32_t w)
         return K_LOAD;
     case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2E:
         return K_STORE;
+    case 0x10:
+        return cop0_kind(w) != C0_NONE ? K_COP0 : K_NO;
     default:
-        return K_NO;                                    /* (the coprocessors, reserved) */
+        return K_NO;                                    /* (the other coprocessors, reserved) */
     }
 }
 
@@ -155,6 +193,9 @@ typedef struct {
     uint32_t va;
     int n;
     bool ends_branch;
+    bool ends_cop0;                                     /* (its last instruction one of cop0_ends()) */
+    bool no_link;                                       /* (... in a branch's delay slot: its exits not linked) */
+    bool kernel;                                        /* (kseg0 or kseg1: CP0 usable, cop0_kind()) */
     uint32_t w[JIT_MAX_INSNS];
     uint32_t cost;                                      /* clocks an instruction */
     uint32_t pend;                                      /* clocks not yet in m->clk */
@@ -213,32 +254,39 @@ static void exit_to(const tr_t *t, uint32_t pc, uint32_t done)
 }
 
 /* An exit to a fixed PC that may be linked (mips_jit.h's JIT_LINKABLE): when
- * the chain may go on (the clock before m->chain_end) through its slot, once
- * the dispatcher has made that a jump to the target's block; else, or until
- * then, to the dispatcher. Linked only where the target's block holds
- * whenever this one runs: an unmapped target, or one on this block's page
- * (the same mapping), and no load left in flight. The clock up to date */
-static void exit_static(tr_t *t, uint32_t pc, uint32_t done)
+ * the chain may go on (the clock before m->chain_end: t2 from tail(), >= 0
+ * when it may not) through its slot, once the dispatcher has made that a
+ * jump to the target's block; else, or until then, to the dispatcher.
+ * Linked only where the target's block holds whenever this one runs: an
+ * unmapped target, or one on this block's page (the same mapping), and no
+ * load left in flight */
+static bool linkable(const tr_t *t, uint32_t pc)
 {
     bool unmapped = pc >= 0x80000000u && pc < 0xC0000000u;
-    if (t->in_flight || (!unmapped && (pc >> 12) != (t->va >> 12))) {
+    return !t->in_flight && !t->no_link && (unmapped || (pc >> 12) == (t->va >> 12));
+}
+
+static void exit_static(tr_t *t, uint32_t pc, uint32_t done)
+{
+    if (!linkable(t, pc)) {
         exit_to(t, pc, done);
         return;
     }
     int out = rv_new_label(R);
-    rv_lw(R, T1, o_clk, S0);
-    rv_lw(R, T2, o_chain_end, S0);
-    rv_sub(R, T2, T1, T2);
     rv_bcc(R, RV_BGE, T2, X0, out);
     uint32_t slot = addr32(R->p);
     rv_jl(R, out);                                      /* (the slot: jit_rv_link() makes it the jump) */
     rv_word(R, RV_NOP);
     rv_word(R, RV_NOP);
     rv_place(R, out);
+    int32_t off = (int32_t)(t->j->exit - addr32(R->p));
+    bool near = off >= -(1 << 20) && off < (1 << 20);   /* (one jal: the slot is the record less 16) */
     jal_abs(A0, t->j->exit);
     rv_word(R, pc);
-    rv_word(R, done | JIT_LINKABLE);
-    rv_word(R, slot);
+    rv_word(R, done | JIT_LINKABLE | (near ? 0 : JIT_SLOT_WORD));
+    if (!near) {
+        rv_word(R, slot);
+    }
 }
 
 void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry)
@@ -257,7 +305,9 @@ void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry)
 
 void jit_rv_kill(uint32_t entry)
 {
-    *(uint32_t *)(uintptr_t)entry = rv_j(-16, X0);      /* (to the pre-header) */
+    uint32_t *e = (uint32_t *)(uintptr_t)entry;         /* (to the pre-header: a jal a0 then the record, or the
+                                                           far form, lui and jalr a0) */
+    *e = rv_j((e[-3] & 0xFFF) == (0x6Fu | (uint32_t)A0 << 7) ? -12 : -16, X0);
 }
 
 /* A MIPS register into x (r0: x0 itself) */
@@ -532,6 +582,8 @@ static void alu(tr_t *t, int i)
     }
 }
 
+static void load_result(tr_t *t, int i, unsigned rt);
+
 static void load(tr_t *t, int i)
 {
     uint32_t w = t->w[i];
@@ -570,6 +622,13 @@ static void load(tr_t *t, int i)
     call(fn);
     check_exc(t, i);
 placed:
+    load_result(t, i, rt);
+}
+
+/* A load's value (a0) into rt after the next instruction, as mips.c's
+ * delayed() (MFC0's too) */
+static void load_result(tr_t *t, int i, unsigned rt)
+{
     if (t->commit_rt) {                                 /* (a load before this one: its value goes in first) */
         rv_lw(R, T0, o_ld_val, S0);
         rv_sw(R, T0, 4 * (int32_t)t->commit_rt, S0);
@@ -633,6 +692,54 @@ static void store(tr_t *t, int i)
     check_exc(t, i);
 }
 
+/* MFC0 (into rt after the next instruction, as a load), MTC0, the TLB's
+   operations, RFE */
+static void cop0(tr_t *t, int i)
+{
+    uint32_t w = t->w[i];
+    switch (cop0_kind(w)) {
+    case C0_MFC0: {
+        int32_t off = -1;
+        switch (RD(w)) {
+        case 0: off = (int32_t)offsetof(mips_t, index); break;
+        case 2: off = (int32_t)offsetof(mips_t, entrylo); break;
+        case 4: off = (int32_t)offsetof(mips_t, context); break;
+        case 8: off = (int32_t)offsetof(mips_t, badvaddr); break;
+        case 10: off = (int32_t)offsetof(mips_t, entryhi); break;
+        case 12: off = (int32_t)offsetof(mips_t, status); break;
+        case 14: off = (int32_t)offsetof(mips_t, epc); break;
+        default: break;
+        }
+        if (off >= 0 && imm12(off)) {
+            rv_lw(R, A0, off, S0);
+        } else {                                        /* (Random: the clock's; Cause: the lines') */
+            sync(t);
+            rv_mv(R, A0, S0);
+            rv_li(R, A1, RD(w));
+            call((const void *)mips_cp0_read);
+        }
+        load_result(t, i, RT(w));
+        return;
+    }
+    case C0_MTC0: {
+        int a = get(A2, RT(w));
+        if (a != A2) {
+            rv_mv(R, A2, a);
+        }
+        rv_li(R, A1, RD(w));
+        rv_mv(R, A0, S0);
+        call((const void *)mips_cp0_write);
+        return;
+    }
+    default:
+        sync(t);                                        /* (TLBWR: Random from the clock) */
+        rv_mv(R, A0, S0);
+        rv_li(R, A1, FN(w));
+        call((const void *)mips_jit_cop0);
+        return;
+    }
+}
+
 /* A branch's outcome (1 taken) or a jump's target into s1, its link
    written */
 static void branch(tr_t *t, int i)
@@ -685,6 +792,23 @@ static void branch(tr_t *t, int i)
         rv_slt(R, S1, X0, a);
         return;
     }
+}
+
+/* The block's end before its exits: the clocks pending added to m->clk and
+ * the chain's check in t2 (exit_static()) by the shared routine, one call
+ * (a JR's exit needs no check: nothing if no clocks are pending) */
+static void tail(tr_t *t, bool check)
+{
+    if (!t->pend && !check) {
+        return;
+    }
+    if (imm12((int32_t)t->pend)) {
+        rv_addi(R, T1, X0, (int32_t)t->pend);
+    } else {
+        rv_li(R, T1, t->pend);
+    }
+    jal_abs(RA, s_rtail);
+    t->pend = 0;
 }
 
 static void branch_exits(tr_t *t)
@@ -750,26 +874,40 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     memset(t, 0, sizeof(*t));
     t->j = j;
     t->va = va;
-    int max = (int)((4096 - (pa & 0xFFFu)) / 4), avail = 0;
+    int max = (int)((4096 - (pa & 0xFFFu)) / 4);
     if (max > j->max_insns) {
         max = j->max_insns;
     }
+    /* its words read as far as it goes (a word the bus can't give ends it) */
+    t->kernel = va >= 0x80000000u && va < 0xC0000000u;
     for (int k = 0; k < max && !m->bus.peek(m->bus.ctx, pa + 4u * (uint32_t)k, &t->w[k]); k++) {
-        avail++;
-    }
-    for (int k = 0; k < avail; k++) {
         int c = classify(t->w[k]);
+        if (c == K_COP0 && !t->kernel) {
+            c = K_NO;
+        }
         if (c == K_NO || (c == K_BRANCH && j->no_branch)) {
             break;
         }
         if (c == K_BRANCH) {
-            if (k + 1 < avail && classify(t->w[k + 1]) != K_NO && classify(t->w[k + 1]) != K_BRANCH) {
+            int c2 = K_NO;
+            if (k + 1 < max && !m->bus.peek(m->bus.ctx, pa + 4u * (uint32_t)(k + 1), &t->w[k + 1])) {
+                c2 = classify(t->w[k + 1]);
+            }
+            if (c2 == K_COP0 && !t->kernel) {
+                c2 = K_NO;
+            }
+            if (c2 != K_NO && c2 != K_BRANCH) {
                 t->n = k + 2;
                 t->ends_branch = true;
+                t->no_link = c2 == K_COP0 && cop0_ends(t->w[k + 1]);
             }
             break;
         }
         t->n = k + 1;
+        if (c == K_COP0 && cop0_ends(t->w[k])) {
+            t->ends_cop0 = true;                        /* (out after it) */
+            break;
+        }
     }
     if (!t->n) {
         return 0;
@@ -785,18 +923,12 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
         m->clk = c0;
     }
     R->start = R->p = (uint32_t *)j->top;
-    R->end = (uint32_t *)j->end;
+    R->end = (uint32_t *)j->lim;
     R->full = false;
     R->nlabels = R->nfixups = 0;
     /* the pre-header: out to the dispatcher at va, what a dropped block's
        entry jumps to (jit_rv_kill()) */
-    int32_t off = (int32_t)(j->exit - (addr32(R->p) + 4));
-    if (off >= -(1 << 20) && off < (1 << 20)) {
-        rv_word(R, RV_NOP);
-        rv_word(R, rv_j(off, A0));
-    } else {
-        jal_abs(A0, j->exit);
-    }
+    jal_abs(A0, j->exit);                               /* (one word, or lui and jalr: jit_rv_kill() tells) */
     rv_word(R, va);
     rv_word(R, 0);
     uint32_t entry = addr32(R->p);
@@ -810,6 +942,12 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
             switch (classify(w)) {
             case K_LOAD:
                 load(t, i);
+                break;
+            case K_COP0:
+                cop0(t, i);
+                if (cop0_kind(w) != C0_MFC0) {
+                    commit_after(t, w);
+                }
                 break;
             case K_STORE:
                 store(t, i);
@@ -825,10 +963,15 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
             exact_stop(t, i);
         }
     }
-    sync(t);
     if (t->ends_branch) {
+        uint32_t w = t->w[t->n - 2];
+        tail(t, OP(w) != 0x00);                         /* (JR, JALR: no linked exit) */
         branch_exits(t);
+    } else if (t->ends_cop0) {
+        tail(t, false);
+        exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
     } else {
+        tail(t, linkable(t, va + 4u * (uint32_t)t->n));
         exit_static(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
     }
     for (int s = 0; s < t->nstub; s++) {
@@ -1134,6 +1277,23 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     uint32_t exc_rec = addr32(R->p);
     rv_word(R, JIT_PC_SET);
     rv_word(R, 0);
+    /* a block's end (t1 its clocks pending; back to ra): m->clk += t1, t2 the
+       clock less m->chain_end (>= 0: the chain's time is up). t0, t3 used */
+    s_rtail = addr32(R->p);
+    {
+        int nc = rv_new_label(R);
+        rv_lw(R, T0, o_clk, S0);
+        rv_add(R, T3, T0, T1);
+        rv_sw(R, T3, o_clk, S0);
+        rv_bcc(R, RV_BGEU, T3, T0, nc);
+        rv_lw(R, T0, o_clk + 4, S0);
+        rv_addi(R, T0, T0, 1);
+        rv_sw(R, T0, o_clk + 4, S0);
+        rv_place(R, nc);
+        rv_lw(R, T2, o_chain_end, S0);
+        rv_sub(R, T2, T3, T2);
+        rv_jalr(R, X0, RA, 0);
+    }
     /* the loads (a1 the address, ra at the site's record: the PC | delay
        slot, the clocks pending | the instructions before << 16; back to ra +
        8 with the value in a0): a D-cache hit through emit_translate(); else

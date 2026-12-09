@@ -40,6 +40,7 @@ test: all
 	$(PYTHON) -I roundtrip.py --llvm $(LLVM) --lib $(BUILD)/libmipsshim.so
 	$(PYTHON) -I diff.py --lib $(BUILD)/libmipsshim.so
 	$(BUILD)/jit_test 3000
+	JIT_TEST_ARENA_KB=8192 $(BUILD)/jit_test 1000
 	python3 -I rv_enc_check.py $(BUILD)/rv_enc_test $(RVAS)
 
 clean:

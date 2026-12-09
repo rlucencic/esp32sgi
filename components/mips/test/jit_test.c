@@ -6,7 +6,10 @@
  * registers, HI/LO, the PC, the clock, the instructions counted, CP0,
  * memory, the D-cache and the devices' accesses compared.
  *
- *   jit_test [cases] [seed]        JIT_TEST_SHOW=<case>: that case's program
+ *   jit_test [cases] [seed]        JIT_TEST_SHOW=<case>: that case's program;
+ *                                  JIT_TEST_ARENA_KB=<n> the code's room (1024:
+ *                                  every call near; 8192: the blocks past a
+ *                                  jal's reach from the routines, the far forms)
  *
  * A program: a body of random instructions (forward branches and jumps
  * only, delay slots of any kind, loads and stores through kseg0, kseg1, a
@@ -216,22 +219,32 @@ static uint32_t plain(int k)
         }
         return enc_r(src(), src(), dst(), 0, x ? 0x22 : 0x20);
     }
-    if (r < 92) {                                       /* left to the interpreter */
-        switch (below(6)) {
+    if (r < 92) {                                       /* left to the interpreter, and COP0 (translated in kernel code) */
+        static const uint8_t mfc0s[] = { 0, 1, 2, 4, 8, 10, 12, 13, 14, 15 };
+        static const uint8_t ops[] = { 0x01, 0x08 };   /* TLBR TLBP (TLBWR, TLBWI, Status: whole sequences) */
+        switch (below(10)) {
         case 0: return 0x0000000Cu;                     /* SYSCALL */
         case 1: return 0x0000000Du;                     /* BREAK */
         case 2: return 0x40006000u | dst() << 16;       /* MFC0 rt, Status */
         case 3: return 0x44000000u | dst() << 16;       /* MFC1: no CU1, CpU */
         case 4: return 0x40805000u | 28u << 16;         /* MTC0 gp, EntryHi: ASID 5 */
-        default: return 0x40805000u;                    /* MTC0 zero, EntryHi: ASID 0 */
+        case 5: return 0x40805000u;                     /* MTC0 zero, EntryHi: ASID 0 */
+        case 6: return 0x40000000u | dst() << 16 | (uint32_t)mfc0s[below(sizeof(mfc0s))] << 11;   /* MFC0 rt, any */
+        case 7: return 0x40800000u | src() << 16 | (below(2) ? 2u : 4u) << 11;    /* MTC0 rt, EntryLo / Context */
+        default: return 0x42000000u | ops[below(sizeof(ops))];
         }
     }
     return 0;                                           /* NOP */
 }
 
+static bool s_seq_inside[BODY + 16];                    /* (a sequence's words after its first) */
+static bool s_seq_word[BODY + 16];                      /* (... and its first: no store overwrites them) */
+
 static void make_program(void)
 {
     int n = 0;
+    memset(s_seq_inside, 0, sizeof(s_seq_inside));
+    memset(s_seq_word, 0, sizeof(s_seq_word));
     if (s_spin) {                                       /* addiu r25, r25, -1; bgtz r25, .-4; nop: a chain to itself */
         s_prog[n++] = enc_i(0x09, 25, 25, 0xFFFF);
         s_prog[n++] = enc_i(0x07, 25, 0, 0xFFFE);
@@ -259,8 +272,50 @@ static void make_program(void)
             }
             s_prog[n + 1] = plain(n + 1);
             n += 2;
+        } else if (r == 15 && left >= 9) {              /* COP0 sequences, whole (no branch lands inside:
+                                                           seq_inside, make_program's end) */
+            uint32_t x = dst(), y = 1 + (x % 15);
+            int k = n;
+            uint32_t pick = below(4);
+            if (pick == 0) {                            /* Status written back: the block's end */
+                s_prog[k++] = 0x40006000u | x << 16;    /* mfc0 x, Status; nop; mtc0 x, Status */
+                s_prog[k++] = 0;
+                s_prog[k++] = 0x40806000u | x << 16;
+            } else if (pick == 1) {                     /* the caches isolated around a store and a load (IRIX's
+                                                           cache flushes): the block must end at the MTC0 */
+                s_prog[k++] = 0x40006000u | x << 16;    /* mfc0 x, Status */
+                s_prog[k++] = enc_i(0x0F, 0, y, 0x0001);                        /* lui y, IsC */
+                s_prog[k++] = enc_r(y, x, y, 0, 0x25);                          /* or y, y, x */
+                s_prog[k++] = 0x40806000u | y << 16;                            /* mtc0 y, Status */
+                s_prog[k++] = enc_i(0x2B, 16, src(), mem_offset(4) & ~3u);      /* sw, lw at r16 */
+                s_prog[k++] = enc_i(0x23, 16, dst(), mem_offset(4) & ~3u);
+                s_prog[k++] = 0x40806000u | x << 16;                            /* mtc0 x, Status */
+            } else {                                    /* a scratch page's mapping, always the same (a TLB
+                                                           written twice with one mapping isn't shut down) */
+                s_prog[k++] = enc_i(0x0F, 0, x, 0x0060);                        /* lui x, 0x0060 */
+                s_prog[k++] = 0x40805000u | x << 16;                            /* mtc0 x, EntryHi */
+                s_prog[k++] = enc_i(0x0F, 0, y, (DATA_PA + 0x6000) >> 16);      /* lui y, hi */
+                s_prog[k++] = enc_i(0x0D, y, y, ((DATA_PA + 0x6000) & 0xF000) | MIPS_LO_V | MIPS_LO_G);
+                s_prog[k++] = 0x40801000u | y << 16;                            /* mtc0 y, EntryLo */
+                if (below(2)) {
+                    s_prog[k++] = 0x42000006u;                                  /* tlbwr */
+                } else {
+                    s_prog[k++] = enc_i(0x0D, 0, x, (32 + below(32)) << 8);     /* ori x, zero, entry << 8 */
+                    s_prog[k++] = 0x40800000u | x << 16;                        /* mtc0 x, Index; tlbwi */
+                    s_prog[k++] = 0x42000002u;
+                }
+            }
+            for (int q = n; q < k; q++) {
+                s_seq_inside[q] = q > n;
+                s_seq_word[q] = true;
+            }
+            n = k;
         } else if (r < 23 && s_noicache && n > 0) {     /* an instruction behind overwritten (r23's word) */
-            s_prog[n] = enc_i(0x2B, 22, 23, 4 * below((uint32_t)n));
+            uint32_t at = below((uint32_t)n);
+            while (at > 0 && s_seq_word[at]) {
+                at--;                                   /* (not a sequence's) */
+            }
+            s_prog[n] = s_seq_word[at] ? 0 : enc_i(0x2B, 22, 23, 4 * at);
             n++;
         } else if (r < 20 && left >= 2) {               /* a load, then an instruction reading it */
             uint32_t rt = dst();
@@ -285,6 +340,28 @@ static void make_program(void)
     s_prog[n++] = enc_i(0x2B, 21, 0, 0x100);            /* sw zero, 0x100(r21): the stop */
     s_prog[n++] = 0x0000000Cu;                          /* SYSCALL (never reached) */
     s_nprog = n;
+    /* a branch or jump into a sequence goes to its first word instead */
+    for (int b = 0; b < n; b++) {
+        uint32_t w = s_prog[b], op = w >> 26;
+        int t;
+        if (op == 0x01 || (op >= 0x04 && op <= 0x07)) {
+            t = b + 1 + (int16_t)(w & 0xFFFF);
+            if (t >= 0 && t < n && s_seq_inside[t]) {
+                while (s_seq_inside[t]) {
+                    t--;
+                }
+                s_prog[b] = (w & 0xFFFF0000u) | ((uint32_t)(t - b - 1) & 0xFFFF);
+            }
+        } else if (op == 0x02 || op == 0x03) {
+            t = (int)((((w & 0x03FFFFFFu) << 2) - (s_code_va & 0x0FFFFFFFu)) >> 2);
+            if (t >= 0 && t < n && s_seq_inside[t]) {
+                while (s_seq_inside[t]) {
+                    t--;
+                }
+                s_prog[b] = (w & 0xFC000000u) | (((s_code_va + 4u * (uint32_t)t) >> 2) & 0x03FFFFFFu);
+            }
+        }
+    }
 }
 
 static void put_word(uint32_t pa, uint32_t w)
@@ -311,7 +388,7 @@ static const uint32_t s_handler[] = {
 /* ---- One case ---- */
 
 typedef struct {
-    uint32_t r[32], hi, lo, pc, npc, ld_reg, ld_val, status, cause, epc, badvaddr, context, entryhi;
+    uint32_t r[32], hi, lo, pc, npc, ld_reg, ld_val, status, cause, epc, badvaddr, context, entryhi, index, entrylo, tlb_hash;
     uint64_t clk, hilo, insns, exceptions;
     bool delay;
     uint32_t dev_count, dev_hash, ram_hash, dtag_hash, last;
@@ -342,6 +419,9 @@ static void take(result_t *r)
     r->badvaddr = s.cpu.badvaddr;
     r->context = s.cpu.context;
     r->entryhi = s.cpu.entryhi;
+    r->index = s.cpu.index;
+    r->entrylo = s.cpu.entrylo;
+    r->tlb_hash = hash_bytes(s.cpu.tlb, sizeof(s.cpu.tlb));
     r->clk = s.cpu.clk;
     r->hilo = s.cpu.hilo_ready;
     r->insns = s.cpu.insns;
@@ -364,7 +444,7 @@ static int compare(const result_t *a, const result_t *b, int c)
         }
     }
     CMP(hi); CMP(lo); CMP(pc); CMP(npc); CMP(delay); CMP(ld_reg); CMP(ld_val); CMP(status); CMP(cause); CMP(epc);
-    CMP(badvaddr); CMP(context); CMP(entryhi); CMP(clk); CMP(hilo); CMP(insns); CMP(exceptions); CMP(dev_count);
+    CMP(badvaddr); CMP(context); CMP(entryhi); CMP(index); CMP(entrylo); CMP(tlb_hash); CMP(clk); CMP(hilo); CMP(insns); CMP(exceptions); CMP(dev_count);
     CMP(dev_hash); CMP(ram_hash); CMP(dtag_hash); CMP(last);
 #undef CMP
     return bad;
@@ -395,7 +475,11 @@ int main(int argc, char **argv)
     mips_init(&s.cpu, &model, &bus, cache_mem);
     static void *state;
     state = malloc(mips_jit_state_bytes());
-    uint32_t arena_bytes = 1u << 20;
+    uint32_t arena_bytes = 1u << 20;                    /* (JIT_TEST_ARENA_KB: 8 MB puts the blocks past a jal's
+                                                           reach from the routines in its middle: the far forms) */
+    if (getenv("JIT_TEST_ARENA_KB")) {
+        arena_bytes = (uint32_t)atoi(getenv("JIT_TEST_ARENA_KB")) << 10;
+    }
     void *arena = malloc(arena_bytes);
     if (!state || !arena || !mips_jit_init(&s.cpu, state, arena, arena_bytes)) {
         printf("no translator\n");
@@ -445,7 +529,8 @@ int main(int argc, char **argv)
         /* (J/JAL's targets take the segment's top bits from the PC: kseg0's
            or kseg1's as the code's) */
         mips_reset(&s.cpu);
-        s.cpu.status = MIPS_SR_CU0 | (s_user ? MIPS_SR_KUC : 0);    /* BEV off, interrupts off */
+        s.cpu.status = (s_user && below(2) ? 0 : MIPS_SR_CU0) | (s_user ? MIPS_SR_KUC : 0);   /* BEV off, interrupts
+                                                           off; user mode without CP0 half the time (CpU) */
         s.cpu.cause = 0;
         for (int i = 1; i < 32; i++) {
             uint32_t v = rnd();
@@ -482,22 +567,23 @@ int main(int argc, char **argv)
         /* the TLB: 0x00400000 valid and writable (ASID 0's only), 0x00401000
            read only, 0x00402000 invalid; 0xC0001000 kseg2; the user mode
            program's pages and the device's (uncached) */
-        s.cpu.tlb[8].hi = 0x00400000u;
-        s.cpu.tlb[8].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V;
-        s.cpu.tlb[11].hi = 0xC0001000u;
-        s.cpu.tlb[11].lo = (DATA_PA + 0x8000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        /* (in the wired entries 0-7: TLBWR never replaces them) */
+        s.cpu.tlb[0].hi = 0x00400000u;
+        s.cpu.tlb[0].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V;
+        s.cpu.tlb[3].hi = 0xC0001000u;
+        s.cpu.tlb[3].lo = (DATA_PA + 0x8000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
         for (int k = 0; k < 2; k++) {
-            s.cpu.tlb[12 + k].hi = s_user ? 0x00100000u + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
-            s.cpu.tlb[12 + k].lo = ((CODE_PA & ~0xFFFu) + 0x1000u * (uint32_t)k) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+            s.cpu.tlb[4 + k].hi = s_user ? 0x00100000u + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
+            s.cpu.tlb[4 + k].lo = ((CODE_PA & ~0xFFFu) + 0x1000u * (uint32_t)k) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
         }
-        s.cpu.tlb[15].hi = 0x00403000u;
-        s.cpu.tlb[15].lo = DATA_PA | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
-        s.cpu.tlb[14].hi = s_user ? 0x00200000u : 0x80002000u;
-        s.cpu.tlb[14].lo = DEV_BASE | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
-        s.cpu.tlb[9].hi = 0x00401000u;
-        s.cpu.tlb[9].lo = (DATA_PA + 0x5000) | MIPS_LO_V | MIPS_LO_G;
-        s.cpu.tlb[10].hi = 0x00402000u;
-        s.cpu.tlb[10].lo = DATA_PA | MIPS_LO_G;        /* (invalid, onto data the D-cache holds) */
+        s.cpu.tlb[7].hi = 0x00403000u;
+        s.cpu.tlb[7].lo = DATA_PA | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[6].hi = s_user ? 0x00200000u : 0x80002000u;
+        s.cpu.tlb[6].lo = DEV_BASE | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[1].hi = 0x00401000u;
+        s.cpu.tlb[1].lo = (DATA_PA + 0x5000) | MIPS_LO_V | MIPS_LO_G;
+        s.cpu.tlb[2].hi = 0x00402000u;
+        s.cpu.tlb[2].lo = DATA_PA | MIPS_LO_G;        /* (invalid, onto data the D-cache holds) */
         mips_tlb_changed(&s.cpu);
         /* the caches: the I-cache holds the program and the handler, the
            D-cache empty */

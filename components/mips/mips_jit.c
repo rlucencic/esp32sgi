@@ -36,12 +36,12 @@ static void sync_code(void *p, size_t n);
 
 static inline uint32_t hash_va(uint32_t va)
 {
-    return (va >> 2) * 2654435761u >> 20;               /* (12 bits) */
+    return (va >> 2) * 2654435761u >> 19;               /* (13 bits: JIT_HASH) */
 }
 
 static inline uint32_t hash_page(uint32_t pa)
 {
-    return (pa >> 12) * 2654435761u >> 20;
+    return (pa >> 12) * 2654435761u >> 19;
 }
 
 uint32_t mips_jit_state_bytes(void)
@@ -52,6 +52,7 @@ uint32_t mips_jit_state_bytes(void)
 static void flush_all(mips_jit_t *j)
 {
     j->top = j->code0;
+    j->lim = j->rt_lo;
     j->nblocks = 0;
     j->flush_pending = false;
     memset(j->hash, 0, sizeof(j->hash));
@@ -68,7 +69,8 @@ bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
     j->blocks = (jit_block_t *)(j + 1);
     j->arena = arena;
     j->end = j->arena + arena_bytes;
-    j->top = j->arena;
+    j->rt_lo = j->top = j->arena + ((arena_bytes / 2) & ~(uint32_t)127);   /* (the routines in the middle) */
+    j->lim = j->end;
 #ifndef ESP_PLATFORM
     rvsim_arena(arena, arena_bytes);
 #endif
@@ -76,8 +78,9 @@ bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
         m->jit = NULL;
         return false;
     }
-    j->code0 = j->top;
-    sync_code(j->arena, (size_t)(j->top - j->arena));
+    j->rt_hi = (uint8_t *)(((uintptr_t)j->top + 127) & ~(uintptr_t)127);
+    j->code0 = j->arena;
+    sync_code(j->rt_lo, (size_t)(j->top - j->rt_lo));
     j->hot = JIT_HOT;
     j->max_insns = JIT_MAX_INSNS;
     flush_all(j);
@@ -166,9 +169,19 @@ void mips_jit_flush(mips_t *m)
 
 #define JIT_BLOCK_ROOM  16384           /* the arena left before a translation (a block is ~4 KB at most) */
 
+/* The arena's bytes holding blocks */
+static uint32_t code_used(const mips_jit_t *j)
+{
+    return (uint32_t)(j->lim == j->end ? (j->rt_lo - j->code0) + (j->top - j->rt_hi) : j->top - j->code0);
+}
+
 static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached)
 {
-    if (j->nblocks >= JIT_BLOCKS || j->end - j->top < JIT_BLOCK_ROOM) {
+    if (j->lim - j->top < JIT_BLOCK_ROOM && j->lim == j->rt_lo) {
+        j->top = j->rt_hi;                              /* (below the routines full: on above them) */
+        j->lim = j->end;
+    }
+    if (j->nblocks >= JIT_BLOCKS || j->lim - j->top < JIT_BLOCK_ROOM) {
         flush_all(j);
     }
     uint8_t *at = j->top;
@@ -301,7 +314,7 @@ void mips_jit_run(mips_t *m)
         uint32_t done = (rec[1] & JIT_DONE) + m->chain_insns;
         bool looped = false;
         if (rec[1] & JIT_LINKABLE) {
-            pend_slot = rec[2];
+            pend_slot = rec[1] & JIT_SLOT_WORD ? rec[2] : (uint32_t)(uintptr_t)rec - 16;
             pend_target = rec[0];
             pend_done = rec[1] & JIT_DONE;
             looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */
@@ -347,7 +360,8 @@ void mips_jit_report(const mips_t *m, char *buf, int len)
              "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable, %u links; "
              "%llu chains run (%.1f instructions each), %.1f%% of instructions in blocks",
              m->jit_on ? "on" : "off", (unsigned)j->st.translations, (unsigned)j->nblocks,
-             (unsigned)((j->top - j->code0) >> 10), (unsigned)((j->end - j->code0) >> 10), (unsigned)j->st.flushes,
+             (unsigned)(code_used(j) >> 10),
+             (unsigned)(((j->rt_lo - j->code0) + (j->end - j->rt_hi)) >> 10), (unsigned)j->st.flushes,
              (unsigned)j->st.drops, (unsigned)j->st.untranslatable, (unsigned)j->st.links,
              (unsigned long long)j->st.blocks_run,
              j->st.blocks_run ? (double)j->st.block_insns / (double)j->st.blocks_run : 0.0,

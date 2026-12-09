@@ -1300,6 +1300,11 @@ bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
 {
     return peek_translate(m, va, pa, cached);
 }
+
+void mips_jit_cop0(mips_t *m, uint32_t fn)
+{
+    tlb_op(m, fn);
+}
 #endif
 
 uint64_t mips_run(mips_t *m, uint64_t until)

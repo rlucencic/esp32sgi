@@ -11,18 +11,20 @@
 typedef struct mips_jit mips_jit_t;
 
 #define JIT_MAX_INSNS   32              /* a block's instructions at most */
-#define JIT_HASH        4096            /* the block cache's buckets (VA) and the pages' (PA) */
+#define JIT_HASH        8192            /* the block cache's buckets (VA) and the pages' (PA) */
 #define JIT_HEAT        4096            /* the heat counters (VA) */
 #define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
 #ifndef JIT_BLOCKS
-#define JIT_BLOCKS      8192            /* blocks at most (then everything is dropped) */
+#define JIT_BLOCKS      16384           /* blocks at most (then everything is dropped; the arena's room
+                                           usually runs out first: 2 MB holds ~13,000) */
 #endif
 #define JIT_PHYS_PAGES  (0x20000000u >> 12)     /* the pages translated code can come from */
 
 /* An exit's record, after its jal to the exit routine */
 #define JIT_PC_SET      0xFFFFFFFFu     /* (its first word: the code set m->pc itself) */
 #define JIT_DELAY       0x80000000u     /* (its second word's flag: the PC a delay slot, m->npc set by the code) */
-#define JIT_LINKABLE    0x40000000u     /* (... the exit can be linked: two more words, its slot and its block's VA) */
+#define JIT_LINKABLE    0x40000000u     /* (... the exit can be linked: its slot the 3 words before its jal) */
+#define JIT_SLOT_WORD   0x20000000u     /* (... with a third word, its slot's address: a jal of two words) */
 #define JIT_DONE        0x0000FFFFu     /* (... the instructions completed) */
 #define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
 
@@ -37,7 +39,11 @@ typedef struct jit_block {
 
 struct mips_jit {
     uint8_t *arena, *end, *top;         /* the code memory, its end, the next block's place */
-    uint8_t *code0;                     /* after the shared routines */
+    uint8_t *code0;                     /* the first block's place (the arena's start) */
+    uint8_t *lim;                       /* the end of the room top is in: blocks below the shared
+                                           routines first, then above them */
+    uint8_t *rt_lo, *rt_hi;             /* the shared routines: the arena's middle, so a call from
+                                           any block reaches them in one jal */
     uint32_t enter, exit;               /* the routines: the prologue (a0 m, a1 the block), the exit */
     jit_block_t *blocks;
     int nblocks;
@@ -62,15 +68,15 @@ struct mips_jit {
 /* mips_jit.c: mips_run() with translated blocks (to m->until) */
 void mips_jit_run(mips_t *m);
 
-/* mips_jit_rv.c: the shared routines at the arena's start (false: they
- * don't fit, or mips_t's fields are out of a 12-bit offset's reach) */
+/* mips_jit_rv.c: the shared routines at j->top (false: they don't fit,
+ * or mips_t's fields are out of a 12-bit offset's reach) */
 bool jit_rv_routines(mips_t *m, mips_jit_t *j);
 /* A block from va (physical pa, cached or not) at j->top: its entry, 0 if
- * its first instruction can't be translated or the arena is full
- * (j->top unchanged then); the registers the first instruction reads in
- * *reads0 */
+ * its first instruction can't be translated or it doesn't fit below
+ * j->lim (j->top unchanged then); the registers the first instruction
+ * reads in *reads0 */
 uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, uint32_t *reads0);
-/* An exit's slot (its record's third word) made a jump to entry, its block's
+/* An exit's slot (before its jal; its record's third word with JIT_SLOT_WORD) made a jump to entry, its block's
  * instructions (done) counted on the way; a dropped block's entry made a
  * jump to its pre-header, which leaves for the dispatcher at its PC */
 void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry);
@@ -100,6 +106,9 @@ uint32_t mips_jit_hilo_wait(mips_t *m);
 uint32_t mips_jit_stop(mips_t *m);
 /* An exception (ADD's overflow) at the instruction */
 uint32_t mips_jit_raise(mips_t *m, uint32_t code, uint32_t pcd);
+/* A COP0 operation in kernel mode (fn: TLBR, TLBWI, TLBWR, TLBP, RFE), the
+ * clock up to date */
+void mips_jit_cop0(mips_t *m, uint32_t fn);
 /* A fetch's physical address without side effects (false: the interpreter
  * takes the exception) */
 bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached);
