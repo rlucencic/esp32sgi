@@ -576,7 +576,10 @@ Left in phase 6 (graphics):
       translator's stores take kseg1 and the TLB's uncached pages inline
       now (docs/jit-design-2026-12-06.md, "Uncached stores inline"): the
       clear's calls into C 4.26 M -> 0.16 M on the host, IRIX's boot the
-      same run. The Tab5 not measured yet (its port wasn't reachable);
+      same run. The Tab5 (three resets each, `i` every 0.1 s): the clear
+      2.4 s -> 0.3-0.6 s, over 2.7-2.9 s after the reset instead of 4.6 s,
+      the speaker's gaps meanwhile ~1,850 -> 74-241 ms; the chime's start
+      as before (413-425 ms of gaps by the clear);
     - the ROM's ~3% of core 1 (2026-12-08): `ets_delay_us`, ESP-IDF's SD
       driver polling the card after a write (the emulation waiting for
       its disk, IRIX paging), misnamed `ets_ds_enable` by the profiler

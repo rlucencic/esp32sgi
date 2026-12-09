@@ -278,7 +278,7 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   turn from 0xA0000000: the PROM clearing memory through kseg1, and the
   translator sent every uncached store to C. rvsim's `RVSIM_CALLS=1`
   (calls into C by function) and SGI_OPSTAT over the window found it in
-  three runs.
+  three runs; inline, the board's clear took 0.3-0.6 s instead of 2.4.
 - **Measure a code placement before paying internal RAM for it**
   (2026-12-08): the DSP's hot functions in internal RAM (19 KB, room made
   by sending ip12's cold functions to flash) changed nothing on the Tab5

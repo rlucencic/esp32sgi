@@ -471,7 +471,12 @@ uncached store leaves the cache alone, so mips.c's store() only skips it.
   path, a halfword's bytes swapped, the 32 KB byte check skipped, the page
   bit dropped, the wrong page's bit: all caught; kseg1's address with bit
   29 kept only sends the stores to the helper (the same results).
-- The Tab5: not measured yet (the PC's port to it wasn't reachable).
+- **The Tab5** (three resets each with the console's `r`, then `i` every
+  0.1 s: when the PC is in 0x8038xxxx, the speaker's gaps): before, the
+  clear from 2.2-2.5 s to 4.61 s after the reset (~2.4 s) and ~1,850 ms of
+  gaps added during it; now from 2.3-2.4 s to 2.7-2.9 s (0.3-0.6 s, the
+  polling's grain) and 74-241 ms. The chime's start unchanged (441-485 ->
+  413-425 ms of gaps by the clear).
 
 What the rest of IRIX's calls into C are (rvsim's `RVSIM_CALLS=1`, the
 boot to 150 s): LW 62% (of its 8.5 M: D-cache misses 2.6 M in kseg0 and
