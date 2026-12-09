@@ -527,6 +527,23 @@ translations and a flush of everything; 1.57 M translations and 198
 flushes in the board's 50 minutes since boot. The block table (8,192)
 ran out first, at ~200 bytes a block, 1.6 MB of the 2 MB arena.
 
+*Corrected 2026-12-09, later:* the single plays polled on the Tab5 here
+and in the next section (the console's `i` every 0.2 s) were never played.
+The script typed `T sfplay $f` without the `\n` that makes the Return, so
+each "play" was IRIX echoing nine typed characters into the Console (~1 s
+of the machine busy, 1.5-1.9 M instructions, gaps of its own), and the
+lines piled up until the next Return ran them as one ("Undefined
+variable"). That is where the "~1 s at 5-8%" and the window "between 0.6
+and 1.3 s" came from, and the tables' rows "Sound gaps in the four plays",
+"The busy part of a play's start" and "Failed translations a play" below.
+The first of each three profiled plays ran that piled-up line; the other
+two were real plays. What stands: the host's numbers, xdm's login, the
+share in blocks and the counts by the warm-up play (typed with its
+Return). Real single plays (24, the build of the boot profile below with
+a knob for the sound's lead, polled from 0.4 s after the command): the
+machine busy for 3.2-4.4 s; the speaker's made-up sound 507-744 ms a play
+with the 300 ms lead (six plays), 277-1135 ms with 400-600.
+
 **How much room IRIX wants** (sgi_host with LG1 and a serial login,
 `audio start`, `sfplay` at 62 and 72 s; translations by 71.9 s, and in
 the second play's start to 73.5 s):
@@ -637,6 +654,7 @@ each): the interpreter 14.2% -> 4.6%, the dispatcher 11.2% -> 7.2%, the
 caches' syncs 6.8% -> 4.2%, the cache model 6.0% -> 3.8%, reading code
 5.6% -> 3.2%, translating 3.5% -> 1.4%; idle 0.2% -> 11.5% (the busy part
 ends sooner; the window then holds the DSP's catch-up, `dsp_join` 27%).
+(The gaps' and busy rows: typing, not plays; see the correction above.)
 
 **What's left** (the host's run, the dispatcher's 37.2 M turns): JR, JALR
 and exceptions 51%, fixed exits not linkable 25% (another page of mapped
@@ -749,7 +767,8 @@ translated code 15.4% -> 17.8%, the interpreter 4.6% -> 3.2%, critical
 sections (the caches' syncs) 4.2% -> 5.8%; the wait for the DSP's
 catch-up (`dsp_join`) 27% -> 25% and idle 11% of it either way. The
 dispatcher had been ~7% of core 1 there: a third of it is ~2%, under the
-plays' spread.
+plays' spread. (The gaps' and busy rows were typing, not plays: the
+correction in the section before.)
 
 **What's left** (the same host run with the table, 24.95 M turns where
 there were 37.2 M): fixed exits not linkable 37.5% (9.35 M, as many as
@@ -930,8 +949,9 @@ with `SGI_JITEXACT`):
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~205 s now (261 s before the room and COP0
 steps, 215 s before the wait check's reads; the JR table changed nothing
-there). A `sfplay`'s start ~1 s of
-the machine busy (IRIX starting it), its gaps ~20-210 ms a play.
+there). A `sfplay`'s start: the machine busy for 3.2-4.4 s, the
+speaker's made-up sound ~0.5-0.75 s a play (the 300 ms lead; a lead of up
+to 600 ms takes off ~0.1 s on average, less than the plays vary).
 
 **Left**, by core 1 over the board's boot (above: the shared routines
 21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C

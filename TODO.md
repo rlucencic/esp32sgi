@@ -536,9 +536,12 @@ Left in phase 6 (graphics):
     after a boot ~0.6 s of short gaps in 85 s. Open:
     - sfplay's start: ~10 s at 40-45% of real time (the MIPS's: translated
       code, the interpreter, the TLB; ~60% of core 1), silence meanwhile.
-      2026-12-09: a single play's start is ~1 s of IRIX starting it (the
-      kernel 78%, ~1.5-1.9 M MIPS instructions), the DSP not involved
-      (core 0 idle 11-18% then); its translator had flushed everything about
+      2026-12-09: a single play's start keeps the machine busy for
+      3.2-4.4 s, the speaker's made-up sound 507-744 ms a play (six real
+      plays with the 300 ms lead; the "~1 s, 1.5-1.9 M instructions"
+      first written here was IRIX echoing a typed command whose Return
+      never came: docs/jit-design-2026-12-06.md's correction); its
+      translator had flushed everything about
       once a play (IRIX's working set over its 8,192 blocks) and left the
       interrupt levels and the UTLB refill to the interpreter (COP0): room
       for 16,384 blocks of ~150 bytes, COP0 translated in kernel code
