@@ -1163,6 +1163,12 @@ int main(int argc, char **argv)
                    d->omr, d->sp, d->la, d->lc, (unsigned long long)(dsp56k_acc(d, 0) & 0xFFFFFFFFFFFFFFull),
                    (unsigned long long)(dsp56k_acc(d, 1) & 0xFFFFFFFFFFFFFFull), d->r[0], d->insns, s_sram[0],
                    s_sram[1], s_sram[2], s_sram[3]);
+            if (d->jit) {                               /* (the translator's: diff two lines for a window's share) */
+                dsp56k_jit_stats_t st;
+                dsp56k_jit_stats(d, &st);
+                printf("[%9.3f ms] DSP translator: %llu instructions in blocks, %llu by the core's code, %u blocks made\n",
+                       next_dsplog, (unsigned long long)st.insns, (unsigned long long)st.helped, st.translations);
+            }
             next_dsplog += dsplog_ms;
         }
     }
@@ -1177,6 +1183,15 @@ int main(int argc, char **argv)
                " MDACs %u/%u\n", s_dsp.in_reset ? "held in reset" : "running", (unsigned)s_dsp.pc, (unsigned)s_dsp.insns,
                (unsigned long long)s_dsp.clk, (unsigned)s_m.hd.handtx, (unsigned)s_m.hd.dmas, (unsigned)s_m.hd.reg[12],
                s_m.hd.chip[9], s_m.hd.chip[10], s_m.mdac[1], s_m.mdac[0]);
+        if (s_dsp.jit) {                                /* (SGI_DSPJIT) */
+            dsp56k_jit_stats_t st;
+            dsp56k_jit_stats(&s_dsp, &st);
+            printf("DSP translator: %u blocks made (%u dropped, %u flushes), entered %llu times and %llu by chains: "
+                   "%llu instructions in blocks (%.1f%%; %llu of them by the core's code), %llu SSI frames inside\n",
+                   st.translations, st.drops, st.flushes, (unsigned long long)st.runs, (unsigned long long)st.chained,
+                   (unsigned long long)st.insns, s_dsp.insns ? 100.0 * (double)st.insns / (double)s_dsp.insns : 0.0,
+                   (unsigned long long)st.helped, (unsigned long long)st.frames);
+        }
     }
     if (s_m.dsp_prof) {                                 /* SGI_DSPPROF: the commonest addresses */
         uint64_t total = 0;

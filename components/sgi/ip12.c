@@ -1220,6 +1220,11 @@ static void hd_dma_finish(ip12_t *m)
             for (uint32_t i = 0; i < k; i++) {
                 sram[(w + i) & (IP12_SRAM_WORDS - 1)] = be_get(buf + 4 * i, 4) & 0xFFFFFFu;
             }
+            uint32_t at = w & (IP12_SRAM_WORDS - 1), part = k < IP12_SRAM_WORDS - at ? k : IP12_SRAM_WORDS - at;
+            dsp56k_wrote(m->cfg.dsp, sram + at, part);  /* (the translator's blocks from them go) */
+            if (part < k) {
+                dsp56k_wrote(m->cfg.dsp, sram, k - part);
+            }
         }
         pa += 4 * k;
         w += k;
@@ -1313,9 +1318,7 @@ static void hd_dsp_write(ip12_t *m, unsigned i, uint32_t v)
         if (v & 1) {
             m->hd.dma_busy = true;
             m->hd.dma_due = d->clk + d->cyc + DSP_DMA_CLOCKS(m->hd.reg[HD_DMAWDCNT] & 0xFFFF);
-            if (d->until > m->hd.dma_due) {
-                d->until = m->hd.dma_due;               /* (the run ends where it does) */
-            }
+            dsp56k_end_run_at(d, m->hd.dma_due);        /* (the run ends where it does) */
         }
         return;
     case HD_HANDTX:
@@ -1365,7 +1368,9 @@ static void hd_bus_write(void *ctx, int space, uint16_t a, uint32_t v)
 {
     ip12_t *m = ctx;
     if (space != DSP56K_Y || a < 0xFFC0) {
-        m->cfg.sram[a & (IP12_SRAM_WORDS - 1)] = v & 0xFFFFFFu;
+        uint32_t *r = &m->cfg.sram[a & (IP12_SRAM_WORDS - 1)];
+        *r = v & 0xFFFFFFu;
+        dsp56k_wrote(m->cfg.dsp, r, 1);                 /* (Y:$FF00-$FFBF: the SRAM's P:$3F00 too) */
         return;
     }
     if (a >= 0xFFE0 && a < 0xFFEE) {
@@ -1589,6 +1594,8 @@ static void dsp_init(ip12_t *m)
         dsp56k_map(d, DSP56K_Y, a, 0x4000, sram + (a & 0x7FFF));
     }
     dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);         /* (the SRAM's words below $FFC0 through the bus) */
+    dsp56k_code_memory(d, sram, IP12_SRAM_WORDS);       /* (the translator takes hdsp.lod's code there: the CPU's
+                                                           and the DMA's writes reported, dsp56k_wrote()) */
     if (m->cfg.dsp_jit && m->cfg.dsp_jit_code &&
         !dsp56k_jit_init(d, m->cfg.dsp_jit, m->cfg.dsp_jit_code, m->cfg.dsp_jit_bytes)) {
         logf_(m, "the DSP's translator didn't start (its interpreter alone)%.0u%.0u", 0, 0);
@@ -1899,6 +1906,9 @@ static void hpc_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
         }
         uint32_t *r = &m->cfg.sram[(off >> 2) & (IP12_SRAM_WORDS - 1)];
         *r = (size == 4 ? v : lanes_put(*r, pa, size, v)) & 0x00FFFFFFu;
+        if (m->cfg.dsp) {
+            dsp56k_wrote(m->cfg.dsp, r, 1);
+        }
         return;
     }
     write_error(m, off < 0x1000 ? DEV_HPC : DEV_PBUS, pa);
@@ -2225,6 +2235,9 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     memset(m->lpt, 0, sizeof(m->lpt));
     if (kind == IP12_RESET_POWER) {
         memset(m->cfg.sram, 0, IP12_SRAM_WORDS * sizeof(uint32_t));
+        if (m->cfg.dsp) {
+            dsp56k_wrote(m->cfg.dsp, m->cfg.sram, IP12_SRAM_WORDS);
+        }
     }
     scc_irq(m);
     wd33c93_reset(&m->scsi, m->cpu.clk);               /* (the board's reset reaches its MR-) */
