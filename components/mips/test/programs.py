@@ -1306,6 +1306,60 @@ for phase in range(6):
     lib.shim_run(m.t, 100000)
     got.append((lib.shim_wait_skips(m.t), m.pc, m.r("t2")))
 check("a check inside a pass: skipped at the loop's start, t2 as there", got, [(1, KSEG1 | CODE, 0)] * 6)
+# the words the check reads are the CPU's: through kseg0 the I-cache's, even
+# where memory has changed under it (a store in place of the loop's nop:
+# what the CPU doesn't run, the check mustn't read)
+m = M(icache=4, dcache=4)
+m.set_word(DATA, 0)
+m.set_word(DATA + 4, 1)
+m.load(assemble(IDLE), CODE)
+lib.shim_set_pc(m.t, KSEG0 | CODE)
+m.r("s1", KSEG1 | DATA)
+m.r("s0", KSEG1 | DATA + 4)
+lib.shim_set_wait_skip(m.t, 1)
+lib.shim_run(m.t, 100000)
+m.set_word(CODE + 4, 0xAE200008)                # (sw $zero, 8($s1), in memory only)
+m.set_word(DATA + 8, 0x55)
+lib.shim_run(m.t, 100000)
+check("idle loop in kseg0, memory changed under the I-cache: skipped by the cached words",
+      (lib.shim_wait_skips(m.t), m.pc, m.word(DATA + 8)), (2, KSEG0 | CODE, 0x55))
+# and through kseg1 the same code is memory's, the I-cache's words aside:
+# the store runs, nothing to skip
+lib.shim_set_pc(m.t, KSEG1 | CODE)
+lib.shim_run(m.t, 100000)
+check("the same loop through kseg1: memory's words (it stores), not skipped",
+      (lib.shim_wait_skips(m.t), m.word(DATA + 8)), (2, 0))
+# a loop across a page's end, its two pages mapped apart: each page's own
+# physical address (the page after the first one's holds BREAKs; above 64
+# KB: an address's offset in the bus's RAM unit, all of it)
+for skip in (True, False):
+    m = M()
+    m.set_word(DATA, 0)
+    m.set_word(DATA + 4, 1)
+    code = assemble(IDLE)
+    m.load(code[:24], 0x35FE8)
+    m.load(code[24:], 0x49000)
+    m.load(assemble("break\n" * 16), 0x36000)
+    lib.shim_set_tlb(m.t, 3, 0x00400000, 0x35000 | 0x200 | 0x100)
+    lib.shim_set_tlb(m.t, 4, 0x00401000, 0x49000 | 0x200 | 0x100)
+    lib.shim_set_pc(m.t, 0x00400FE8)
+    m.r("s1", KSEG1 | DATA)
+    m.r("s0", KSEG1 | DATA + 4)
+    lib.shim_set_wait_skip(m.t, 1 if skip else 0)
+    lib.shim_run(m.t, 100000)
+    check("idle loop across two pages mapped apart%s" % ("" if skip else ", without the skip"),
+          (lib.shim_wait_skips(m.t), m.pc, m.r("t0"), m.r("t3")), (1 if skip else 0, 0x00400FE8, 0, 1))
+# in the PROM (not the bus's RAM: read through its peek)
+m = M()
+m.set_word(DATA, 0)
+m.set_word(DATA + 4, 1)
+m.load(assemble(IDLE), ROM + 0x100)
+lib.shim_set_pc(m.t, KSEG1 | ROM + 0x100)
+m.r("s1", KSEG1 | DATA)
+m.r("s0", KSEG1 | DATA + 4)
+lib.shim_set_wait_skip(m.t, 1)
+lib.shim_run(m.t, 100000)
+check("idle loop in the PROM: skipped", (lib.shim_wait_skips(m.t), m.pc), (1, KSEG1 | ROM + 0x100))
 # the loop's way out: the first flag set (between slices, as a device or an
 # interrupt handler would) takes the CPU out at the next slice
 m = idle_machine(True)

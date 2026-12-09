@@ -23,6 +23,7 @@ typedef struct {
     int last_write_size;
     uint32_t wait;                      /* clocks added to every bus access */
     uint32_t *cache_mem;
+    uint8_t *units[1];                  /* the RAM as the bus's `ram` (the wait-loop skip reads code there) */
 } shim_t;
 
 static uint8_t *where(shim_t *t, uint32_t pa, int size)
@@ -100,7 +101,9 @@ shim_t *shim_new(int icache_kb, int dcache_kb, int iblock, int dblock, int fpu)
         .iblock = iblock, .dblock = dblock,
         .fpu = fpu != 0, .fcr0 = 0x0340, .fpu_irq = 0,
     };
-    mips_bus_t b = { .ctx = t, .fetch = bus_fetch, .read = bus_read, .write = bus_write };
+    t->units[0] = t->ram;
+    mips_bus_t b = { .ctx = t, .fetch = bus_fetch, .read = bus_read, .write = bus_write,
+                     .ram = t->units, .ram_units = 1, .ram_shift = 22 };
     uint32_t bytes = mips_cache_bytes(&m);
     t->cache_mem = bytes ? malloc(bytes) : NULL;
     mips_init(&t->cpu, &m, &b, t->cache_mem);

@@ -191,7 +191,7 @@ Networking should not be required for the initial firmware boot milestone.
 Prioritize original SGI operating systems.
 
 - [x] Boot SGI PROM. (the Indigo's 4.0.1 PROMs to their command monitor, diagnostics and chime: phase 4; the Indy's comes with its machine)
-- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in 215 s from Start, 2026-12-09)
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~205 s from Start, 2026-12-09)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
 - [ ] Test IRIX 5.x. (5.3 boots, logs in, runs its X desktop and the demos, reads a floppy, plays sound with sfplay, and on the host talks TCP/IP; not yet: apanel, recording, the network on the Tab5, a wider run of its tools)
 - [ ] Test IRIX 6.x.
@@ -691,14 +691,23 @@ Left in phase 6 (graphics):
     dispatches on the host and the Tab5 (17.6 -> 27.0 instructions a
     chain), but the Tab5's boot (215 s) and plays didn't change
     measurably: the dispatcher was ~7% of core 1.
+  - [x] The boot profiled, the wait check's reads (2026-12-09): core 1
+    over the Tab5's boot, every 5 s to xdm's login: the routines the
+    blocks call 21%, the blocks' own code 13%, the dispatcher 9%, the
+    wait check ~9%. The check reads a page's translation once and RAM
+    inline, and remembers 256 quiet stretches instead of 32: ~9% -> 4.5%
+    of core 1, Start to the login ~215 -> ~205 s; sgi_host's IRIX runs
+    the same to the instruction (the interpreter's one skip later). `J`
+    prints the wait check's counts.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order, by the Tab5's busy window): MIPS registers kept in RISC-V's
-    within a block, the caches' syncs batched, the flushes while booting
-    (blocks kept by use, or more room once the Tab5's free PSRAM is
-    known), fixed exits not linked and longer chains than 64 clocks
-    (37.5% and 29% of the dispatches now, but the dispatcher is ~7% of
-    the board's window), a load's or store's record in one word, the FPU
-    through C, what the JR table leaves (`jr k0; rfe`, its misses).
+    order, by the Tab5's boot): the loads' and stores' routines (their
+    D-cache arrays in PSRAM: measure an access there against internal
+    RAM, then make them fit), the dispatcher (fixed exits not linked,
+    longer chains than 64 clocks), MIPS registers kept in RISC-V's within
+    a block, the caches' syncs batched, the flushes while booting (blocks
+    kept by use, or more room once the Tab5's free PSRAM is known), a
+    load's or store's record in one word, the FPU through C, what the JR
+    table leaves (`jr k0; rfe`, its misses).
 
 ---
 

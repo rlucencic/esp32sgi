@@ -166,20 +166,79 @@ static int pass(const mips_t *m, const mips_wait_t *W, wregs_t *s, uint32_t from
     return PASS_NO;
 }
 
+/* The instructions as mips_peek_insn() reads them, for one check: the TLB
+ * and the status don't change inside it, so a page is translated once, not
+ * every word (a check that finds no loop reads 32), and a page of the bus's
+ * RAM (its `ram` units, the memory its peek reads) is read straight, the
+ * rest through the peek. The same words, so the same decisions (2026-12-09:
+ * on the Tab5 these reads were most of the check's ~6-9% of core 1 while
+ * IRIX booted, ~70 instructions a word through three calls) */
+typedef struct {
+    uint32_t vpage, ppage;                              /* the page translated (vpage 1: none yet) */
+    const uint8_t *ram;                                 /* its bytes in the bus's RAM (NULL: through the peek) */
+    bool ok, cached;
+} reader_t;
+
+static void read_page(const mips_t *m, reader_t *rd, uint32_t vpage)
+{
+    const mips_bus_t *b = &m->bus;
+    uint32_t pa = 0;
+    rd->vpage = vpage;
+    rd->ok = b->peek && mips_peek_translate(m, vpage, &pa, &rd->cached);
+    rd->ppage = pa & ~0xFFFu;
+    rd->ram = NULL;
+    if (rd->ok && b->ram && b->ram_shift >= 12 && b->ram_shift < 32 && (pa >> b->ram_shift) < b->ram_units &&
+        b->ram[pa >> b->ram_shift]) {
+        rd->ram = b->ram[pa >> b->ram_shift] + (rd->ppage & ((1u << b->ram_shift) - 1));
+    }
+}
+
+static inline __attribute__((always_inline)) bool read_insn(const mips_t *m, reader_t *rd, uint32_t va, uint32_t *insn,
+                                                             uint32_t *pa_out)
+{
+    if (va & 3) {
+        return false;
+    }
+    if ((va & ~0xFFFu) != rd->vpage) {
+        read_page(m, rd, va & ~0xFFFu);
+    }
+    if (!rd->ok) {
+        return false;
+    }
+    uint32_t off = va & 0xFFFu, pa = rd->ppage | off;
+    if (pa_out) {
+        *pa_out = pa;
+    }
+    const mips_cache_t *c = m->icur;
+    if (rd->cached && c->tag) {
+        uint32_t i = (pa >> 2) & c->mask;
+        if (c->tag[i] == (pa | 1)) {
+            *insn = c->data[i];                         /* (what the CPU runs) */
+            return true;
+        }
+    }
+    if (rd->ram) {
+        const uint8_t *p = rd->ram + off;
+        *insn = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        return true;
+    }
+    return m->bus.peek(m->bus.ctx, pa, insn) == 0;
+}
+
 /* The loop around pc: a branch back to at or before pc within
  * MIPS_WAIT_MAX instructions from it */
-static bool find(const mips_t *m, mips_wait_t *W, uint32_t pc)
+static bool find(const mips_t *m, reader_t *rd, mips_wait_t *W, uint32_t pc)
 {
     W->end = 0;
     for (unsigned k = 0; k < MIPS_WAIT_MAX; k++) {
         uint32_t at = pc + 4 * k, w, target;
-        if (!mips_peek_insn(m, at, &w, NULL)) {
+        if (!read_insn(m, rd, at, &w, NULL)) {
             return 0;
         }
         if (branch_target(w, at, &target) && target <= pc && at + 8 - target <= 4u * MIPS_WAIT_MAX) {
             uint32_t pa = 0;
             for (uint32_t x = target; x < at + 8; x += 4) {
-                if (!mips_peek_insn(m, x, &W->words[(x - target) >> 2], x == target ? &pa : NULL)) {
+                if (!read_insn(m, rd, x, &W->words[(x - target) >> 2], x == target ? &pa : NULL)) {
                     return 0;
                 }
             }
@@ -195,11 +254,11 @@ static bool find(const mips_t *m, mips_wait_t *W, uint32_t pc)
 
 /* The kept loop's code is still there (the same physical page, the same
  * words) */
-static bool same_code(const mips_t *m, const mips_wait_t *W)
+static bool same_code(const mips_t *m, reader_t *rd, const mips_wait_t *W)
 {
     for (uint32_t x = W->start; x < W->end; x += 4) {
         uint32_t w, pa;
-        if (!mips_peek_insn(m, x, &w, x == W->start ? &pa : NULL) || w != W->words[(x - W->start) >> 2] ||
+        if (!read_insn(m, rd, x, &w, x == W->start ? &pa : NULL) || w != W->words[(x - W->start) >> 2] ||
             (x == W->start && pa != W->pa)) {
             return 0;
         }
@@ -309,8 +368,9 @@ int mips_wait_check(mips_t *m)
         W->no[MIPS_WAIT_NO_STATE]++;
         return 0;
     }
-    if (!W->end || pc < W->start || pc >= W->end || (!W->dead && !same_code(m, W))) {
-        if (!find(m, W, pc)) {
+    reader_t rd = { .vpage = 1 };
+    if (!W->end || pc < W->start || pc >= W->end || (!W->dead && !same_code(m, &rd, W))) {
+        if (!find(m, &rd, W, pc)) {
             return quiet(m, W, MIPS_WAIT_NO_FIND);
         }
     }

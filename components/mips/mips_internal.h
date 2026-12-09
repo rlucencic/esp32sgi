@@ -23,6 +23,11 @@ static inline uint32_t mips_ip_lines(const mips_t *m)
  * slot, a load in flight); 0 no */
 int mips_wait_check(mips_t *m);
 
+/* va's physical address as mips_peek_insn() and mips_peek_load() find it
+ * (no exception, no state the CPU shows); false where the access would
+ * fault. *cached: through the caches */
+bool mips_peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached);
+
 /* The R3010 (mips_fpu.c): COP1's moves and operations with CU1 set and an
  * FPU fitted (BC1 and LWC1/SWC1 are mips.c's)
  */

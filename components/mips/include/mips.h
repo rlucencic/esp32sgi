@@ -110,10 +110,11 @@ typedef struct {
        without side effects or wait states; nonzero for anything else (a
        device's register). The wait-loop skip needs it */
     int (*peek)(void *ctx, uint32_t pa, uint32_t *word);
-    /* Optional (the translator's stores, MIPS_JIT builds): plain RAM as
-       big-endian bytes in units of 1 << ram_shift bytes from physical 0,
-       ram[pa >> ram_shift] (ram_units of them; NULL: not RAM) plus pa's
-       offset in its unit. A store there must be just that: no wait states
+    /* Optional (the translator's stores, MIPS_JIT builds; the wait-loop
+       skip's instruction reads, which take it for the memory peek reads):
+       plain RAM as big-endian bytes in units of 1 << ram_shift bytes from
+       physical 0, ram[pa >> ram_shift] (ram_units of them; NULL: not RAM)
+       plus pa's offset in its unit. A store there must be just that: no wait states
        (the R3000's write buffer) and no side effect but, if ram_last is set,
        the store's bytes merged into *ram_last as into a word at pa (the
        IP12's memory bus keeps the last word written). The machine may change
@@ -149,7 +150,12 @@ enum {
 };
 #define MIPS_WAIT_QUIET_MIN 256         /* clocks without checks in a 128-byte stretch whose check found no */
 #define MIPS_WAIT_QUIET_MAX 32768       /* wait, doubling (up to ~1 ms) while the checks there find none */
-#define MIPS_WAIT_QUIETS    32          /* stretches remembered (by PC >> 7) */
+/* stretches remembered (by PC >> 7): IRIX's busy code spreads over more
+   than 32, whose evictions sent checks that find no loop back to scan
+   (2026-12-09, sgi_host's IRIX to 72 s with plays: 3.18 M of them with
+   32, 2.07 M with 256, the run the same; the interpreter's to 60 s one
+   skip of 14,586 a little later) */
+#define MIPS_WAIT_QUIETS    256
 typedef struct {
     uint32_t start, end;                /* the loop found last: [start, end) (VAs; end 0: none) */
     uint32_t pa;                        /* start's physical address then */

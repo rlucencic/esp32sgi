@@ -759,6 +759,99 @@ interpreter 14.3% (no block 9.7%, delay slots, IsC and interrupts 4.6%),
 JR/JALR the table didn't have 6.6%, `jr k0; rfe` and exceptions 8.4%,
 links not made yet 4.0%.
 
+## The boot profiled; the wait check's reads (2026-12-09)
+
+The JR table changed nothing on the board, so before the next step (MIPS
+registers in RISC-V registers, first in the list below) core 1 was
+profiled over a whole boot instead of a play's start: IRIX halted from its
+Console, the machine reset (the console's `r`; the PROM boots IRIX by
+itself), then every 5 s until xdm's login showed on the panel the
+translator's counts (`J`), the CPU (`i`) and 16,000 samples of core 1
+(`p`): 42 slots, 672,000 samples, ~210 s. Translated code was named apart
+from the shared routines in the arena's middle (their offsets from a host
+build, the base from the samples: none in the JR table, dense in the ~4
+KB after it):
+
+| core 1 over the boot (JR table build) | share |
+|---|---|
+| the shared routines: SW 8.6%, LW 5.9%, a block's end 2.0%, JR's end 1.5%, the rest 3.3% | 21.3% |
+| idle (IRIX waiting: ~60-65 s and ~185-195 s mostly) | 13.9% |
+| the blocks' own code | 12.9% |
+| the CPU's C: the caches' refills 2.8%, the interpreter 2.6%, the TLB 2.4%, the helpers | ~10% |
+| the dispatcher (`mips_jit_run`) | 9.2% |
+| the wait-loop check (`mips_wait_check`, `mips_peek_insn`, its share of `peek_translate` and `bus_peek`: what the later boots no longer spent there) | ~9% |
+| critical sections (the caches' syncs among them) | 5.0% |
+| the machine's bus (`bus_read` 2.9%, `bus_fetch` 1.0%) | ~4% |
+| the SD card's driver (`ets_delay_us`) | 3.7% |
+| waiting for the DSP; translating | 2.1%; 2.0% |
+
+So registers kept in RISC-V registers would work on 12.9% of the boot,
+less than the routines the blocks call (21%) and not much more than the
+wait check took. The SW routine's samples lie just after its four byte
+stores into the emulated RAM in PSRAM (big-endian, a byte at a time) and
+its store of the bus's last word: memory's time, not instructions'. And
+the boot log says why the loads' and stores' routines wait at all: the I-
+and D-cache's arrays (64 + 64 KB) are in PSRAM, `internal_first()`
+keeping 180 KB of internal RAM for the runtime, so every LW reads a tag
+and a word there and every SW writes both.
+
+**The wait check.** It ran every 64 instructions (at a chain's end in
+the translator), and a check that found no loop had read 32 instructions
+ahead of the PC through `mips_peek_insn()`, each word translated, looked
+up in the I-cache and read through the machine's peek: three calls a
+word. sgi_host's IRIX to 72 s with plays: 9.8 M checks, 3.18 M of them
+scanning and finding no loop. Now (mips_wait.c's `read_insn()`) a check
+translates a page once (the TLB and the status can't change inside it),
+reads a word from the I-cache as before or else straight from the page's
+bytes in the bus's `ram` (the memory its peek reads), inline; and the
+stretches remembered quiet after a check that found nothing went from 32
+to 256 (`MIPS_WAIT_QUIETS`; 3.5 KB more of the machine in internal RAM:
+185 KB left): IRIX's busy code spreads over more than 32, and their
+evictions sent checks back to scan.
+
+The reads give the same words, so the same decisions: sgi_host's IRIX run
+to 72 s (login and three plays typed at fixed machine times) and the
+interpreter's to 60 s came out the same as before to the instruction,
+the exception, every wait-check count and the sound's samples. The
+larger table changes which checks run, not what a check decides: the
+translator's run the same (1,319,327,857 instructions, 20,519 skips;
+scans that find no loop 3.18 M -> 2.07 M, passes that fail 0.65 M ->
+0.44 M; its RISC-V instructions 0.16% more: fewer checks leave other
+entries in the TLB's recent lookups, which the translated loads use too),
+the interpreter's one skip of 14,586 a little later (9 instructions more,
+the same sound). 1,024 and 2,048 stretches saved little more (1.84 M,
+1.54 M): the quiet's time runs out.
+
+programs.py's wait-loop tests had their code in kseg1 and the shim's bus
+had no `ram`: the new reads went untested. The shim offers its RAM as
+`ram` now, and three cases are new: a loop in kseg0 whose code memory
+changed under the I-cache (skipped by the cached words) and the same code
+then through kseg1 (memory's words: it stores, no skip), a loop across a
+page's end with its two pages mapped apart above 64 KB, and a loop in
+the PROM (through the peek). Seven bugs planted in the reads, all caught
+(no I-cache, one translation for both pages, RAM little-endian, no peek
+for the PROM, the page's offset lost, the I-cache read for uncached
+code, the RAM unit's offset cut to 64 KB); the last two only once the
+kseg1 case and the higher pages were added.
+
+**On the Tab5**, the boot profiled the same way from Start (IRIX halted
+from its Console before each flash):
+
+| | JR table build | the reads alone | the reads inline, 256 stretches |
+|---|---|---|---|
+| the wait check (with its share of the peeks) | ~9% | ~11% | 4.5% |
+| Start (or the reset) to xdm's login | ~215 s (206-211 s from the reset) | 211-218 s | 201-207 s |
+
+The first try moved the samples, not the time: `read_insn` took 7.5% of
+core 1 alone, ~1% on each of its ~70 instructions (a call that saved six
+registers, the RAM unit worked out every word), no less than the three
+calls it replaced. Inline, with the page's bytes kept and a third fewer
+scans, the check went to 4.5% and the boot ~10 s shorter (the login's
+time seen every ~7 s: within a few seconds). The console's `J` now
+prints the wait check's counts (skips, countdowns, the checks without a
+skip by why): this boot from Start to the login 18,761 skips, 926 k
+scans that found no loop, 4.76 M checks quiet.
+
 ## Where it stands (2026-12-09)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -777,47 +870,57 @@ with `SGI_JITEXACT`):
 | Room for IRIX's working set | 12-09 | ~150 bytes a block, 16,384 blocks: half the flushes |
 | COP0 in kernel code | 12-09 | the UTLB refill and the interrupt levels in blocks: 89.6% -> 96.9% of the instructions on the Tab5 |
 | JR/JALR through a table | 12-09 | kernel and user targets checked by the code itself: a third fewer dispatches (17.6 -> 27.0 instructions a chain on the Tab5), no measurable change in its boot or plays |
+| The wait check's reads | 12-09 | a page translated once a check, RAM read inline, 256 quiet stretches: the check ~9% -> 4.5% of the Tab5's core 1 while booting, the login ~10 s sooner |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), 215 s now (261 s before the room and COP0
-steps; the JR table changed nothing there). A `sfplay`'s start ~1 s of
+(12-06), ~5 min (12-08), ~205 s now (261 s before the room and COP0
+steps, 215 s before the wait check's reads; the JR table changed nothing
+there). A `sfplay`'s start ~1 s of
 the machine busy (IRIX starting it), its gaps ~20-210 ms a play.
 
-**Left**, by the board's busy window (core 1 over a play's start with
-the JR table: translated code 18%, the caches' syncs 6%, the dispatcher
-7%, finding and translating code ~6%, the interpreter 3%, the cache
-model 3%; the rest the DSP's catch-up and idle). The JR table took a
-third of the dispatches and showed that their count isn't what the
-board waits on: the code the blocks run, and the work around making
-them, are.
+**Left**, by core 1 over the board's boot (above: the shared routines
+21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C
+paths ~10%, critical sections ~5%, the wait check now 4.5%, translating
+2%, idle ~13%) and over a play's start (with the JR table: translated
+code and routines 18%, the caches' syncs 6%, the dispatcher 7%, finding
+and translating code ~6%; the rest the DSP's catch-up and idle). The JR
+table took a third of the dispatches and showed that their count isn't
+what the board waits on: the routines the blocks call and the code they
+run are.
 
-1. **MIPS registers kept in RISC-V registers** inside a block (each
+1. **The loads' and stores' routines** (SW 8.6-12.5% of the boot, LW
+   6-6.6%): they read and write the D-cache model's tags and words in
+   PSRAM (the I- and D-cache's 128 KB don't fit beside the runtime's 180
+   KB of internal RAM), and SW writes the emulated RAM a byte at a time.
+   Measure first what an access to the arrays costs there against
+   internal RAM (a routine timed on the board); then the arrays made to
+   fit (the tags in 16 bits, the D-cache's alone in internal RAM).
+2. **The dispatcher** (9-10% of the boot): fixed exits not linked (37.5%
+   of the host's 24.95 M turns: count the reasons apart first: another
+   page of mapped code, a load in flight at the block's end, a
+   block-ending COP0 in the slot; a user program's calls across pages
+   could link with the target page's mapping checked when entered) and
+   the chain's 64 clocks (29%: longer chains, watching the wait-loop
+   check's instruction counts, the 2026-12-07 lesson).
+3. **MIPS registers kept in RISC-V registers** inside a block (each
    instruction loads and stores mips_t's now; 21.8 RISC-V instructions a
    MIPS instruction on the host): fewer instructions and smaller blocks,
-   written back before every call and exit.
-2. **The caches' syncs** (`esp_cache_msync()` twice for each translation,
+   written back before every call and exit; the blocks' own code is
+   13-14% of the boot.
+4. **The caches' syncs** (`esp_cache_msync()` twice for each translation,
    each link and each dropped block; the JR table's fills are data and
-   need none: ~6% of the busy window): a translation and the links made
-   right after it synced once.
-3. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
-   host by 72 s) and the translations they cost (~6% of the window
-   reading and translating): blocks kept by use (an eviction that keeps
-   the hot ones; links into a dropped block undone), or more room once
-   the Tab5's free PSRAM after Start is known.
-4. **Fixed exits not linked** (37.5% of the host's 24.95 M turns now):
-   count the reasons apart first (another page of mapped code, a load in
-   flight at the block's end, a block-ending COP0 in the slot); a user
-   program's calls across pages could link with the target page's
-   mapping checked when entered. **The chain's 64 clocks** (29%): longer
-   chains, watching the wait-loop check's instruction counts (the
-   2026-12-07 lesson). Both worth less than their counts: the
-   dispatcher is ~7% of the board's window.
-5. **A load's or store's record in one word** (two now, ~8 bytes a
+   need none: ~5-6% of core 1): a translation and the links made right
+   after it synced once.
+5. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
+   host by 72 s) and the translations they cost: blocks kept by use (an
+   eviction that keeps the hot ones; links into a dropped block undone),
+   or more room once the Tab5's free PSRAM after Start is known.
+6. **A load's or store's record in one word** (two now, ~8 bytes a
    block): the PC from the block's pre-header, the clocks and the index
    in the other.
-6. **The FPU through C** (stage 3's last item: the R3010's instructions
+7. **The FPU through C** (stage 3's last item: the R3010's instructions
    end a block now).
-7. **What the JR table leaves** (15% of the turns): `jr k0; rfe` (the
+8. **What the JR table leaves** (15% of the turns): `jr k0; rfe` (the
    mode changes: a table taken after the RFE with the new mode's checks)
    and its misses (a larger table: 94% at 2,048 entries for the kernel's
    in the simulation).

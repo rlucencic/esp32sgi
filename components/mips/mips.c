@@ -443,6 +443,11 @@ static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cac
     return true;
 }
 
+bool mips_peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
+{
+    return peek_translate(m, va, pa, cached);
+}
+
 bool mips_peek_insn(const mips_t *m, uint32_t va, uint32_t *insn, uint32_t *pa_out)
 {
     uint32_t pa;
