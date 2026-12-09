@@ -130,7 +130,11 @@ typedef struct {
  * same until something outside the CPU changes memory or interrupts it, and
  * neither happens inside a slice of mips_run() (the machine's devices run
  * between slices): the rest of the slice passes without it. IRIX's idle loop
- * (two loads, two branches) was ~94% of the instructions its boot ran
+ * (two loads, two branches) was ~94% of the instructions its boot ran. A
+ * delay loop of two instructions counting a register down (`bgtz rX, .` or
+ * `bne rX, zero, .` with `addiu rX, rX, -1` in the delay slot: the PROM's
+ * waits) passes whole turns at once, as many as fit in the slice, each the
+ * clocks one took
  */
 #define MIPS_WAIT_MAX       32          /* a loop's instructions, the paths it doesn't take included */
 #define MIPS_WAIT_EVERY     64          /* instructions between checks */
@@ -157,6 +161,7 @@ typedef struct {
         uint32_t tag, len;              /* PC >> 7 + 1 (0: none); the next quiet's length */
     } quiet[MIPS_WAIT_QUIETS];
     uint64_t skips, clocks;             /* slices' ends reached so, the clocks they passed */
+    uint64_t countdowns, turns;         /* countdowns passed (mips_wait.c), their turns */
     uint64_t no[MIPS_WAIT_NO_N];        /* checks that didn't skip, by why (MIPS_WAIT_NO_*) */
 } mips_wait_t;
 

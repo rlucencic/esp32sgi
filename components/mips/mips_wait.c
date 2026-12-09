@@ -12,6 +12,12 @@
  * interrupt or memory written by a device, which happen between slices. So
  * the clock goes to the slice's end.
  *
+ * A countdown (a branch to itself on rX with `addiu rX, rX, -1` in its delay
+ * slot: the PROM's delay loops, a third of its instructions while the chime
+ * plays) runs one turn the CPU's way for its clocks, then passes as many
+ * whole turns as fit before the slice's end, the last one left to run (the
+ * loop's own way out); no memory, nothing but the register and the time.
+ *
  * A pass writes a load's register at once, so an instruction reading it in
  * the load's delay slot (what the pipeline would give the old value) isn't
  * a pass's (compilers don't emit that). Not checked: a loop that is in a
@@ -233,6 +239,49 @@ static int quiet(mips_t *m, mips_wait_t *W, int why)
     return 0;
 }
 
+/* The kept loop is a countdown: its register (0: not one) */
+static unsigned countdown_reg(const mips_wait_t *W)
+{
+    if (W->end - W->start != 8) {
+        return 0;
+    }
+    uint32_t b = W->words[0], a = W->words[1];
+    unsigned r = RS(b);
+    if (!((OP(b) == 0x07 || OP(b) == 0x05) && RT(b) == 0 && UIMM(b) == 0xFFFFu)) {
+        return 0;                                       /* (bgtz rX, . / bne rX, zero, .) */
+    }
+    if (OP(a) != 0x09 || RS(a) != r || RT(a) != r || UIMM(a) != 0xFFFFu) {
+        return 0;                                       /* (addiu rX, rX, -1) */
+    }
+    return r;
+}
+
+/* At its start: a turn the CPU's way, then the turns that fit in the slice
+ * (the last one left: the loop leaves by itself) */
+static int countdown(mips_t *m, mips_wait_t *W, unsigned r)
+{
+    uint32_t v = m->r[r];
+    uint64_t turns = OP(W->words[0]) == 0x07 ? ((int32_t)v > 0 ? (uint64_t)v + 1 : 1) : (uint64_t)v + 1;
+    if (turns < 3) {
+        return 0;
+    }
+    uint64_t c0 = m->clk, i0 = m->insns;
+    mips_step(m);
+    mips_step(m);
+    if (m->pc != W->start || m->delay || m->ld_reg || m->r[r] != v - 1 || m->clk <= c0 || m->insns != i0 + 2) {
+        return 0;                                       /* (something else happened: as it is) */
+    }
+    uint64_t dc = m->clk - c0, k = turns - 2;           /* (one run, the last left) */
+    uint64_t fit = m->until > m->clk ? (m->until - m->clk) / dc : 0;
+    k = k < fit ? k : fit;
+    m->r[r] -= (uint32_t)k;
+    m->clk += k * dc;
+    m->insns += 2 * k;
+    W->countdowns++;
+    W->turns += k;
+    return 1;
+}
+
 int mips_wait_check(mips_t *m)
 {
     mips_wait_t *W = &m->wait;
@@ -264,6 +313,10 @@ int mips_wait_check(mips_t *m)
         if (!find(m, W, pc)) {
             return quiet(m, W, MIPS_WAIT_NO_FIND);
         }
+    }
+    unsigned cr = countdown_reg(W);
+    if (cr && pc == W->start) {
+        return countdown(m, W, cr);
     }
     if (W->dead) {
         return quiet(m, W, MIPS_WAIT_NO_COUNTS);
