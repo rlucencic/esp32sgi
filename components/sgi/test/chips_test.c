@@ -1317,6 +1317,138 @@ static void test_lg1_frac_compare(void)
     rex_w(0x04, 0x000);
 }
 
+/* fast_span()'s pop-up and clip ID planes against pixel_put()'s way
+ * (slow_spans): random block fills (the PROM's 0x329 among them) with
+ * random write masks, logic ops, screen mask 1, XYWIN, dither, shading;
+ * both planes, the colour planes, the line keys and the counts the same */
+static void lg1_w(lg1_t *g, uint32_t off, uint32_t v)
+{
+    lg1_write(g, off, 4, v);
+}
+
+static uint32_t aux_rnd(uint32_t *r)
+{
+    *r = *r * 1103515245u + 12345u;
+    return *r >> 8;
+}
+
+static void test_lg1_aux_fast(void)
+{
+    static lg1_t a, b;
+    static uint8_t *ma, *mb;
+    if (!ma) {
+        ma = malloc(LG1_MEM_BYTES);
+        mb = malloc(LG1_MEM_BYTES);
+    }
+    lg1_init(&a, ma, NULL, NULL);
+    lg1_init(&b, mb, NULL, NULL);
+    a.slow_spans = true;
+    uint32_t r = 12345;
+    for (int i = 0; i < LG1_WIDTH * LG1_VRAM_ROWS; i++) {
+        a.aux[i] = b.aux[i] = (uint8_t)aux_rnd(&r);
+        a.vram[i] = b.vram[i] = (uint8_t)aux_rnd(&r);
+    }
+    int bad = 0;
+    for (int n = 0; n < 600; n++) {
+        uint32_t v[22];                                 /* (every value drawn once, the same for both) */
+        for (int k = 0; k < 22; k++) {
+            v[k] = aux_rnd(&r);
+        }
+        uint32_t en = v[0] % 4 == 0 ? 1 + v[1] % 2 : 0;
+        uint32_t aux2 = (2 + v[2] % 2) << 29 | en | (v[3] % 2 ? 0x10 : 0) | (v[4] % 4 ? 0xF00 : (v[5] & 0xF00));
+        uint32_t x0 = v[6] % 1100, y0 = v[7] % 820, w = v[8] % 4 ? v[9] % 64 : v[9] % 1100, h = v[10] % 40;
+        uint32_t cmd = (v[11] % 3 == 0 ? 0x309u : 0x329u) | (v[12] % 4 == 0 ? (v[13] % 16) << 28 : 0) |
+                       (v[14] % 4 == 0 ? 0x8000u : 0) | (v[15] % 6 == 0 ? 0x20000u : 0);
+        uint32_t xstate = (v[16] % 3 ? 0xFF0000u : (v[17] & 0xFF) << 16) |
+                          (v[18] % 4 ? 3u << 24 : (v[18] >> 4) % 16 << 24);
+        uint32_t xywin = v[19] % 3 ? 0x08000800u : (0x07F0 + v[19] / 3 % 32) << 16 | (0x07F0 + v[19] / 96 % 32);
+        uint32_t sm0 = (v[1] >> 3) % 1024 | (v[5] >> 3) % 1024 << 16, sm1 = (v[9] >> 3) % 768 | (v[10] >> 3) % 768 << 16;
+        uint32_t colour = v[13] >> 4 & 0xFF, rwmask = v[17] >> 9 & 1 ? 0 : 0xFF;
+        uint32_t slope = v[15] >> 4 & 1 ? 0x80000000u | (v[16] >> 4 & 0x3FFF) : v[16] >> 4 & 0x3FFF;
+        lg1_t *gs[2] = { &a, &b };
+        for (int k = 0; k < 2; k++) {
+            lg1_t *g = gs[k];
+            lg1_w(g, 0x47A8, aux2);
+            lg1_w(g, 0x47FC, xywin);
+            lg1_w(g, 0x7C, sm0);
+            lg1_w(g, 0x80, sm1);
+            lg1_w(g, 0x08, xstate);
+            lg1_w(g, 0x78, rwmask);
+            lg1_w(g, 0x0C, x0);
+            lg1_w(g, 0x1C, y0);
+            lg1_w(g, 0x84, x0 + w);
+            lg1_w(g, 0x88, y0 + h);
+            if (v[20] % 2) {
+                lg1_w(g, 0x3C, colour << 11 | (v[21] & 0x7FF));     /* (COLORREDF: a fraction the dither shows) */
+            } else {
+                lg1_w(g, 0x38, colour);
+            }
+            lg1_w(g, 0x50, slope);
+            lg1_w(g, 0x00, cmd);
+            lg1_read(g, 0x800, 4);                      /* GO */
+        }
+        if (memcmp(a.aux, b.aux, LG1_WIDTH * LG1_VRAM_ROWS) || memcmp(a.vram, b.vram, LG1_WIDTH * LG1_VRAM_ROWS) ||
+            memcmp(a.line_ver, b.line_ver, sizeof(a.line_ver)) || a.pixels != b.pixels ||
+            memcmp(a.cur_color, b.cur_color, sizeof(a.cur_color))) {
+            if (bad++ < 3) {
+                printf("  aux fill %d differs: cmd %08X aux2 %08X xstate %08X (%u,%u) %ux%u pixels %u/%u\n", n, cmd,
+                       aux2, xstate, x0, y0, w, h, a.pixels, b.pixels);
+            }
+            memcpy(b.aux, a.aux, LG1_WIDTH * LG1_VRAM_ROWS);
+            memcpy(b.line_ver, a.line_ver, sizeof(a.line_ver));
+            memcpy(b.cur_color, a.cur_color, sizeof(a.cur_color));
+            b.pixels = a.pixels;
+        }
+    }
+    CHECK("LG1: the pop-up and clip ID planes' fast fills as pixel_put()'s, 600 random", bad, 0);
+}
+
+/* The presenter's copies take only the planes a row's drawing changed
+ * (line_ver, aux_ver): after random fills in the colour, pop-up and clip ID
+ * planes, each followed by a retrace, the latest copy is the board's rows */
+static void test_lg1_frame_planes(void)
+{
+    static lg1_t g;
+    uint8_t *mem = malloc(LG1_MEM_BYTES), *fmem = malloc(LG1_FRAME_BYTES);
+    lg1_init(&g, mem, NULL, NULL);
+    uint32_t r = 777;
+    for (int i = 0; i < LG1_WIDTH * LG1_VRAM_ROWS; i++) {
+        g.aux[i] = (uint8_t)aux_rnd(&r);
+        g.vram[i] = (uint8_t)aux_rnd(&r);
+    }
+    lg1_frames(&g, fmem);
+    int bad = 0;
+    for (int n = 0; n < 200; n++) {
+        uint32_t plane = 1 + aux_rnd(&r) % 3, x0 = aux_rnd(&r) % 1024, y0 = aux_rnd(&r) % 768;
+        uint32_t w = aux_rnd(&r) % 300, h = aux_rnd(&r) % (n % 10 == 0 ? 768 : 40);
+        lg1_w(&g, 0x47A8, plane << 29);                 /* (AUX2: the planes, no screen masks) */
+        lg1_w(&g, 0x47FC, 0x08000800u);
+        lg1_w(&g, 0x08, 0xFF0000u | 3u << 24);          /* (XSTATE: every plane written, SOURCE) */
+        lg1_w(&g, 0x0C, x0);
+        lg1_w(&g, 0x1C, y0);
+        lg1_w(&g, 0x84, x0 + w);
+        lg1_w(&g, 0x88, y0 + h);
+        lg1_w(&g, 0x38, aux_rnd(&r) & 0xFF);
+        lg1_w(&g, 0x00, n % 3 ? 0x329u : 0x309u);
+        lg1_read(&g, 0x800, 4);                         /* GO */
+        if (n % 7 == 3) {
+            continue;                                   /* (two drawings before a retrace now and then) */
+        }
+        lg1_vblank(&g);
+        const lg1_frame_t *f = &g.frame[g.frame_state & 3];
+        if (memcmp(f->vram, g.vram, LG1_WIDTH * LG1_HEIGHT) || memcmp(f->aux, g.aux, LG1_WIDTH * LG1_HEIGHT)) {
+            if (bad++ < 3) {
+                printf("  copy after fill %d (planes %u, %u,%u %ux%u) differs\n", n, plane, x0, y0, w, h);
+            }
+            memcpy(f->vram, g.vram, LG1_WIDTH * LG1_HEIGHT);
+            memcpy(f->aux, g.aux, LG1_WIDTH * LG1_HEIGHT);
+        }
+    }
+    CHECK("LG1: the presenter's copies take the planes drawn, 200 random fills", bad, 0);
+    free(mem);
+    free(fmem);
+}
+
 /* The presenter's copies (lg1_frames()): what it shows changes only at a
  * retrace and its next pass; a copy it shows stays as it was while the
  * board goes on (a GL buffer swap in the middle of its pass) */
@@ -1654,6 +1786,8 @@ int main(void)
     test_kbd_sound();
     test_lg1();
     test_lg1_frames();
+    test_lg1_aux_fast();
+    test_lg1_frame_planes();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

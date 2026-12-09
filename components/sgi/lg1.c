@@ -635,6 +635,7 @@ static void pixel_put(lg1_t *g, draw_t *d, int x, int y, uint8_t s)
     if (sy != d->row) {
         if ((unsigned)d->row < LG1_HEIGHT) {
             g->line_ver[d->row]++;
+            g->aux_ver[d->row] += d->p != PLANES_COLOUR;
         }
         d->row = sy;
     }
@@ -645,6 +646,7 @@ static void rows_done(lg1_t *g, draw_t *d)
 {
     if ((unsigned)d->row < LG1_HEIGHT) {
         g->line_ver[d->row]++;
+        g->aux_ver[d->row] += d->p != PLANES_COLOUR;
     }
     d->row = -1;
 }
@@ -768,6 +770,75 @@ static inline bool past_xend(const lg1_t *g, int x, int xdir)
     return xdir > 0 ? x > xendi(g) : x < xendi(g);
 }
 
+/* fast_span() for the pop-up or clip ID planes: each byte's two bits for
+ * them (1:0, 3:2) under the write mask's low two, the rest kept, as
+ * pixel_put() with SOURCE; the visible columns as for the colour planes
+ * (x the drawing's, sy the screen row) */
+static bool fast_aux_span(lg1_t *g, draw_t *d, uint32_t c, int x, int y, int sy, int count)
+{
+    unsigned en = d->aux2 & 15;
+    uint8_t *row = (unsigned)sy < LG1_VRAM_ROWS ? &g->aux[sy * LG1_WIDTH] : NULL;
+    int xlo = 0, xhi = LG1_WIDTH - 1;
+    if (en && row) {
+        uint32_t mx = g->smask[0], my = g->smask[1];
+        int yy = sy & 0x7FF, l = (int)(mx & 0x7FF), r = (int)((mx >> 16) & 0x7FF);
+        if (yy < (int)(my & 0x7FF) || yy > (int)((my >> 16) & 0x7FF)) {
+            row = NULL;
+        }
+        xlo = l > xlo ? l : xlo;
+        xhi = r < xhi ? r : xhi;
+    }
+    int sh = d->p == PLANES_PUP ? 0 : 2, ux = (x + d->xoff) & 0xFFF, written = 0;
+    uint8_t m = (uint8_t)(d->wmask & 3), keep = (uint8_t)~(m << sh);
+    uint8_t v[4];                                       /* (four colours at most without shading: the dither's) */
+    if (!(c & CMD_SHADE)) {
+        for (int k = 0; k < 4; k++) {
+            v[k] = (uint8_t)((colour_at(g, d, x + k, y) & m) << sh);
+        }
+    }
+    if (!(c & CMD_SHADE) && row && ux + count <= 4096) {     /* (no wrap of the 12-bit x inside it) */
+        int sx0 = ux - 2048, i0 = sx0 < xlo ? xlo - sx0 : 0, i1 = count < xhi + 1 - sx0 ? count : xhi + 1 - sx0;
+        uint8_t *q = row + sx0;
+        int i = i0;
+        for (; i < i1 && ((uintptr_t)(q + i) & 3); i++) {
+            q[i] = (uint8_t)((q[i] & keep) | v[i & 3]);
+        }
+        if (i1 - i >= 4) {                              /* (the dither's four columns a word: little-endian) */
+            uint32_t k4 = keep * 0x01010101u, v4 = (uint32_t)v[i & 3] | (uint32_t)v[(i + 1) & 3] << 8 |
+                          (uint32_t)v[(i + 2) & 3] << 16 | (uint32_t)v[(i + 3) & 3] << 24;
+            typedef uint32_t __attribute__((may_alias)) word_t;
+            word_t *w = (word_t *)(void *)(q + i);
+            for (; i + 4 <= i1; i += 4, w++) {
+                *w = (*w & k4) | v4;
+            }
+        }
+        for (; i < i1; i++) {
+            q[i] = (uint8_t)((q[i] & keep) | v[i & 3]);
+        }
+        written = i1 > i0 ? i1 - i0 : 0;
+    } else {
+        for (int i = 0; i < count; i++) {
+            uint8_t s = (c & CMD_SHADE) ? (uint8_t)((colour_at(g, d, x + i, y) & m) << sh) : v[i & 3];
+            int sx = ((ux + i) & 0xFFF) - 2048;
+            if (row && sx >= xlo && sx <= xhi) {
+                row[sx] = (uint8_t)((row[sx] & keep) | s);
+                written++;
+            }
+        }
+    }
+    if (written) {
+        g->pixels += (uint32_t)written;
+        if (sy != d->row) {
+            if ((unsigned)d->row < LG1_HEIGHT) {
+                g->line_ver[d->row]++;
+                g->aux_ver[d->row]++;
+            }
+            d->row = sy;
+        }
+    }
+    return true;
+}
+
 /* A pixel's byte as fast_span() writes it: the byte (dbm 0), or with double
  * buffers the low nibble (1), the high one (2), both (3), none (4: a
  * double-buffered write to neither buffer, counted all the same) */
@@ -789,17 +860,24 @@ static inline void fast_put(uint8_t *q, uint8_t v, unsigned dbm)
  * data, rightwards: GL's and the X server's fills and clears) written
  * straight into its row: the same pixels and colours as pixel_put()'s way
  * (the colours step at hidden pixels too), without its per-pixel tests.
+ * The pop-up and clip ID planes the same way under any write mask (their
+ * two bits of each byte: the PROM clears both at power-on, 1.5 M pixels
+ * that took the Tab5 ~1 s pixel by pixel while its chime began, 2026-12-08).
  * False if the span isn't such a one
  */
 static bool fast_span(lg1_t *g, draw_t *d, uint32_t c, int x, int y, int count)
 {
     unsigned en = d->aux2 & 15;
-    if (d->p != PLANES_COLOUR || d->comp != 7 || d->wmask != 0xFF || d->op != 3 ||
-        (c & (CMD_COLORAUX | CMD_ENZPATTERN | CMD_ENLSPATTERN | CMD_LOGICSRC)) || count <= 0 ||
+    bool aux = d->p == PLANES_PUP || d->p == PLANES_CID;
+    if (g->slow_spans || !(d->p == PLANES_COLOUR || aux) || (!aux && (d->comp != 7 || d->wmask != 0xFF)) ||
+        d->op != 3 || (c & (CMD_COLORAUX | CMD_ENZPATTERN | CMD_ENLSPATTERN | CMD_LOGICSRC)) || count <= 0 ||
         (en && (en != 1 || !(d->aux2 & 0x10) || ((d->aux2 >> 8) & 15) != 15))) {
         return false;
     }
     int sy = ((y + d->yoff) & 0xFFF) - 2048;
+    if (aux) {
+        return fast_aux_span(g, d, c, x, y, sy, count);
+    }
     uint8_t *row = (unsigned)sy < LG1_VRAM_ROWS ? &g->vram[sy * LG1_WIDTH] : NULL;
     int xlo = 0, xhi = LG1_WIDTH - 1;                   /* the visible columns: the screen's, mask 1's */
     if (en && row) {
@@ -879,9 +957,14 @@ static int span(lg1_t *g, draw_t *d, int x, int y)
     int limit = (c & CMD_LENGTH32) ? 32 : (c & CMD_STOPONX) ? 4096 : (c & CMD_COLORAUX) && (c & CMD_QUADMODE) ? 4 : 1;
     bool to_end = (c & CMD_STOPONX) || (c & CMD_BLOCK);
     uint8_t *src = g->row;
-    int count = 0;
-    for (int xx = x; count < limit && (!to_end || !past_xend(g, xx, xdir)) && xx >= 0 && xx < 4096; xx += xdir) {
-        count++;
+    int count = 0;                                      /* (to the limit, XEND, the 12-bit x's ends) */
+    if (x >= 0 && x < 4096) {
+        int room = xdir > 0 ? 4096 - x : x + 1;
+        count = limit < room ? limit : room;
+        if (to_end) {
+            int left = xdir > 0 ? xendi(g) - x + 1 : x - xendi(g) + 1;
+            count = left < 0 ? 0 : left < count ? left : count;
+        }
     }
     if (d->p <= 0) {
         return x + xdir * count;
@@ -1413,10 +1496,16 @@ static void frame_copy(lg1_t *g)
     int c = (int)SHOWN(want) ^ 1;
     lg1_frame_t *f = &g->frame[c];
     for (int y = 0; y < LG1_HEIGHT; y++) {
-        if (f->row_ver[y] != g->line_ver[y]) {
-            memcpy(f->vram + y * LG1_WIDTH, g->vram + y * LG1_WIDTH, LG1_WIDTH);
-            memcpy(f->aux + y * LG1_WIDTH, g->aux + y * LG1_WIDTH, LG1_WIDTH);
-            f->row_ver[y] = g->line_ver[y];
+        uint32_t lv = g->line_ver[y], av = g->aux_ver[y];
+        if (f->row_ver[y] != lv) {                      /* (the planes that changed: a fill changes one) */
+            if (lv - av != f->row_ver[y] - f->aux_ver[y]) {
+                memcpy(f->vram + y * LG1_WIDTH, g->vram + y * LG1_WIDTH, LG1_WIDTH);
+            }
+            if (av != f->aux_ver[y]) {
+                memcpy(f->aux + y * LG1_WIDTH, g->aux + y * LG1_WIDTH, LG1_WIDTH);
+            }
+            f->row_ver[y] = lv;
+            f->aux_ver[y] = av;
         }
     }
     if (f->vc1_ram_ver != g->vc1_ram_ver) {
@@ -1447,7 +1536,10 @@ void lg1_frames(lg1_t *g, uint8_t *mem)
         f->vram = m;
         f->aux = m + LG1_WIDTH * LG1_HEIGHT;
         f->vc1_ram = m + 2 * LG1_WIDTH * LG1_HEIGHT;
-        memset(f->row_ver, 0xFF, sizeof(f->row_ver));   /* (every row copied the first time) */
+        for (int y = 0; y < LG1_HEIGHT; y++) {          /* (every row's planes copied the first time) */
+            f->aux_ver[y] = g->aux_ver[y] - 1;
+            f->row_ver[y] = g->line_ver[y] - 2;
+        }
         f->pal_ver = f->vc1_ram_ver = ~0u;
         f->signature = 0;
     }

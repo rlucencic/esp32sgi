@@ -62,6 +62,7 @@ typedef struct {
     uint16_t pal565[1024 + 16];
     uint8_t dac_mask, sysctl;
     uint32_t row_ver[LG1_HEIGHT];   /* each row's line_ver when copied */
+    uint32_t aux_ver[LG1_HEIGHT];   /* ... and its aux_ver */
     uint32_t pal_ver, vc1_ram_ver, signature;
 } lg1_frame_t;
 
@@ -109,12 +110,15 @@ typedef struct {
     /* video */
     uint32_t frames;                /* vertical retraces so far */
     uint32_t line_ver[LG1_HEIGHT];  /* each shown row's changes (the presenter's line keys) */
+    uint32_t aux_ver[LG1_HEIGHT];   /* ... of them its pop-up and clip ID planes' (the copies take the
+                                       planes that changed) */
     uint32_t vc1_ram_ver;           /* the VC1's RAM's writes */
     bool framed;                    /* the presenter shows copies (lg1_frames()) */
     lg1_frame_t frame[2];
     uint32_t frame_state;           /* bits 1:0 the latest copy, 3:2 the presenter's (atomic) */
     uint32_t pal_ver;               /* palette changes */
     uint32_t draws, pixels;         /* commands done, pixels written */
+    bool slow_spans;                /* (tests: every span pixel by pixel, as fast_span()'s reference) */
     uint32_t logged_regs;           /* unknown registers' first accesses logged (by bit) */
     uint32_t seen_cmd[64];          /* command words logged once */
     int seen_n;
