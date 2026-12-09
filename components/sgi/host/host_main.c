@@ -1185,6 +1185,11 @@ int main(int argc, char **argv)
                " MDACs %u/%u\n", s_dsp.in_reset ? "held in reset" : "running", (unsigned)s_dsp.pc, (unsigned)s_dsp.insns,
                (unsigned long long)s_dsp.clk, (unsigned)s_m.hd.handtx, (unsigned)s_m.hd.dmas, (unsigned)s_m.hd.reg[12],
                s_m.hd.chip[9], s_m.hd.chip[10], s_m.mdac[1], s_m.mdac[0]);
+        if (s_m.cfg.dsp_wake) {                         /* (SGI_DSPTHREAD) */
+            printf("DSP handover: %llu runs posted; the CPU waited for one at the periodic sync %llu times, at its "
+                   "accesses to the DSP %llu times\n", (unsigned long long)s_m.hd.posts,
+                   (unsigned long long)s_m.hd.joins[0], (unsigned long long)s_m.hd.joins[1]);
+        }
         if (s_dsp.jit) {                                /* (SGI_DSPJIT) */
             dsp56k_jit_stats_t st;
             dsp56k_jit_stats(&s_dsp, &st);

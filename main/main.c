@@ -580,7 +580,9 @@ static void reset(void)
  * which the time banked between them takes up (2026-12-08, sfplay of 16
  * files on the Tab5, 48 s: the speaker made up 4.3 s with none, 0.2 s with
  * 200 ms, 22-44 ms with 300). The cost: sounds come ~1/3 s later (the
- * keyboard's beeper doesn't: sgi_audio_render() adds it) */
+ * keyboard's beeper doesn't: sgi_audio_render() adds it). More doesn't
+ * help a play's start (2026-12-09: 300-600 ms the same within the plays'
+ * spread): what it makes up comes before the sound begins */
 #define AUDIO_LEAD      (300 * (SGI_AUDIO_HZ / 1000))
 #define FRAME_MAX       1024
 
@@ -1095,6 +1097,11 @@ static bool console_command(const char *line)
                            (unsigned long long)w->no[MIPS_WAIT_NO_STATE], (unsigned long long)w->no[MIPS_WAIT_NO_FIND],
                            (unsigned long long)w->no[MIPS_WAIT_NO_PASS], (unsigned long long)w->no[MIPS_WAIT_NO_COUNTS],
                            (unsigned long long)w->no[MIPS_WAIT_NO_QUIET]);
+        emu_console_printf("the DSP's handover: %llu runs posted to core 0; the CPU waited for one at the periodic "
+                           "sync %llu times (%llu spins), at its accesses to the DSP %llu times (%llu spins)\n",
+                           (unsigned long long)s_mach->hd.posts, (unsigned long long)s_mach->hd.joins[0],
+                           (unsigned long long)s_mach->hd.spins[0], (unsigned long long)s_mach->hd.joins[1],
+                           (unsigned long long)s_mach->hd.spins[1]);
         return true;
     }
     if (line[0] == 'D' && (line[1] == 0 || line[1] == ' ')) {

@@ -1511,16 +1511,21 @@ static uint64_t dsp_target(ip12_t *m)
     return m->hd.target;
 }
 
-/* The DSP the CPU's again: the posted run waited for, what it left done */
-static void dsp_join(ip12_t *m)
+/* The DSP the CPU's again: the posted run waited for (`periodic`: by the
+ * periodic sync, for the statistics), what it left done */
+static void dsp_join_from(ip12_t *m, int periodic)
 {
     uint32_t st = __atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE);
     if (st == W_CPU) {
         return;
     }
     if (st == W_POSTED) {
+        uint64_t spins = 0;
         while (__atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE) == W_POSTED) {
+            spins++;
         }
+        m->hd.joins[periodic ? 0 : 1]++;
+        m->hd.spins[periodic ? 0 : 1] += spins;
     }
     m->hd.w_state = W_CPU;
     if (m->hd.w_irq) {
@@ -1531,6 +1536,11 @@ static void dsp_join(ip12_t *m)
         mips_jit_invalidate(&m->cpu, m->hd.w_inval_lo, m->hd.w_inval_hi - m->hd.w_inval_lo);
         m->hd.w_inval_lo = m->hd.w_inval_hi = 0;
     }
+}
+
+static void dsp_join(ip12_t *m)
+{
+    dsp_join_from(m, 0);
 }
 
 /* The DSP run up to the CPU's present */
@@ -1552,11 +1562,12 @@ static void dsp_sync(ip12_t *m)
  * posted to the other core */
 static void dsp_post(ip12_t *m)
 {
-    dsp_join(m);
+    dsp_join_from(m, 1);
     m->hd.w_target = dsp_target(m);
     if (m->cfg.dsp->clk >= m->hd.w_target) {
         return;                                         /* (nothing to run) */
     }
+    m->hd.posts++;
     __atomic_store_n(&m->hd.w_state, W_POSTED, __ATOMIC_RELEASE);
     m->cfg.dsp_wake(m->cfg.ctx);
 }

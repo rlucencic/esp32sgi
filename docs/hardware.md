@@ -691,6 +691,35 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     (LG1's drawing, 3.1% before, didn't show this time: not all of that is
     the DSP); the playback as before (~4.6 s of gaps in its first ~10 s at
     ~40%, the MIPS; then ~100% with none).
+  - A play's start on the Tab5 (2026-12-09): core 0 idle 47% while core 1
+    waits for the DSP 17% (profiles from 0.4 s after the command): the
+    cores take turns at the periodic sync (every DSP_QUANTUM_US of the
+    CPU's time it waits for the last posted run, then posts the next).
+    The console's `J` counts the waits and their spins, at the periodic
+    sync and at the CPU's accesses (HANDTX, CINTSTAT, the SRAM). Leaving
+    a posted run going for up to 3 ms instead was tried and not kept; its
+    plays were typed without their Return (TODO.md), so its numbers are
+    of IRIX echoing a command, and the timeline below shows the handover
+    isn't what a play's start waits on. sgi_host with SGI_DSPTHREAD=1
+    (as the Tab5) plays the same sound as in step but shifted by a few
+    frames here and there in each play (three plays of newaudio.aifc:
+    120,726-120,903 frames each, against the in-step run's
+    120,726-120,880), with or without that lag;
+    the chime the same frame for frame. A timeline of the handover (each
+    post, run and wait with its microsecond; three play starts): a run
+    starts 2 us after its post, 1 ms of the DSP takes core 0 ~570 us;
+    the play's start is ~0.5 s at 0.2-0.65 of real time, then ~0.6 s at
+    0.05-0.1 with core 1 running the MIPS flat out (IRIX's burst, ~45 ms
+    of machine time, core 1 not waiting), then a catch-up at 1.0-1.5 of
+    real time that the DSP limits. The made-up sound comes from the
+    MIPS's burst outrunning AUDIO_LEAD; the DSP only paces the catch-up.
+    A longer lead doesn't help (300, 400, 500, 600 ms: 651, 692, 572, 539
+    ms a play on average, six real plays each, every one 277-1135 ms),
+    and the made-up sound is nearly all before the sound begins: a later
+    start, not a dropout (ten plays, a measurement build sorting the
+    speaker's made-up frames by whether the frames before them were
+    silent, the DSP's silence being zeros: 5.9 s before the sound, 109 ms
+    inside it, in four of the ten plays, 4-58 ms each).
   - Checked: the PROM's probe (hinv "System option: Audio processor,
     revision 10"), its chime (above), IRIX 5.3: /etc/init.d/chkdev makes
     /dev/hdsp once hinv shows the audio processor (MAKEDEV hdsp), and

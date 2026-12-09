@@ -602,6 +602,57 @@ Left in phase 6 (graphics):
       JSR/RTS/JSET (its blocks ~6 instructions: the dispatcher 6.6% of
       core 0), the SSI's fast interrupts (two words, 96,000 a second, not
       in blocks);
+    - a play's start, both cores (2026-12-09, the Tab5, `sfplay` starts
+      profiled from 0.4 s after the command; of core 0's three, two were
+      plays: the correction below): core 0 idle 47%, the DSP's interrupt
+      path (`interrupts`, `arbitrate`: the SSI's fast interrupts word by
+      word) ~12%, its interpreter and dispatcher ~7%, its blocks ~7%; core
+      1 waiting for the DSP 17% (`dsp_join`). The console's `J` now counts
+      the CPU's waits for a posted run (at the periodic sync and at its
+      accesses to the DSP, with their spins). Tried: letting the periodic
+      sync leave a run going for up to 3 ms; not kept (its polled plays
+      were typing, below; the timeline shows the handover isn't what a
+      play's start waits on). Core 0 over three more play starts: idle
+      58%, the DSP's functions ~10%. In steady playback (a 16-file
+      sfplay, three samples): core 0 idle 22%, the SSI's frame path ~18-20%
+      (each frame two fast interrupts, SSI receive P:$000C `MOVEP
+      X:<<$FFEF,X:(R7)+`, transmit P:$0010 `MOVEP Y:(R3),X:<<$FFEF`, run word
+      by word by the core with three arbitrations: sgi_host from audio's
+      start 956 k of each in ~16 s, `interrupts()` 1.40 M calls of which
+      865 k only passed the idle wait to the next frame), translated code
+      ~15%, the dispatcher and interpreter ~11%. So the fast interrupts in
+      blocks would buy core 0 headroom in playback (no gaps there now),
+      not shorter play starts; the chime (the DSP's busiest, SSISR polled,
+      no interrupts) needs the blocks' own code faster. A timeline of the
+      handover (a measurement build: each post, run and wait with its
+      microsecond, three play starts from 0.3 s after the command, 3.5 s
+      each): a posted run starts 2 us after its post (no wake-up cost), 1
+      ms of the DSP takes core 0 ~570 us; by 100 ms the play's start is
+      ~0.5 s at 0.2-0.65 of real time, then ~0.6 s at 0.05-0.1 (IRIX busy,
+      the MIPS flat out at ~2.5 M instructions a second, core 1 not
+      waiting for the DSP: ~45 ms of machine time), then a catch-up at
+      1.0-1.5 that the DSP limits (core 0 90-95% in it, core 1 waiting
+      60-80%). The made-up sound is the MIPS's burst outrunning the 300
+      ms lead; the DSP's speed sets only how fast the machine catches up
+      after. A longer lead doesn't help: 300, 400, 500 and 600 ms in one
+      boot (a console knob in a measurement build, six real plays each,
+      interleaved) made up 651, 692, 572 and 539 ms a play on average,
+      each play 277-1135 ms, so the lead stays 300. And it's nearly all
+      before the sound begins, a later start rather than a dropout (ten
+      plays, the speaker's made-up frames sorted by whether the frames
+      before them were silent, the DSP's silence being zeros: 5.9 s
+      before the sound, 109 ms inside it, in four of the ten plays, 4-58
+      ms each). A play's start sounds right once IRIX gets there: what's
+      left is its latency (the MIPS's speed), and the rare short cut.
+      A correction: every single play polled on the board on 2026-12-09
+      before this (the scripts behind the translator's room, COP0 and JR
+      table measurements, the DSP's play starts and the lag experiment)
+      was typed without its Return (the console's `T` needs the `\n`): IRIX
+      echoed nine characters (~1 s busy, gaps of its own) and the lines
+      piled up until the next Return ran them as one ("Undefined
+      variable"). The numbers taken that way are marked in
+      docs/jit-design-2026-12-06.md and here; the timeline, the steady
+      playback and the boot's measurements typed theirs right;
     - the PROM after the chime runs a loop in RAM (0x80380020-30) for ~3 s
       of the boot at ~10% of real time (silent; before today too).
       2026-12-09: it clears memory, 0-3.5 MB and 4-16 MB through kseg1

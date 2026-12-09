@@ -187,6 +187,8 @@ typedef struct ip12 {
         bool w_running;             /* the DSP runs on the other core (its side's code asks) */
         bool w_irq;                 /* cintstat changed: the CPU's interrupt to work out */
         uint32_t w_inval_lo, w_inval_hi;   /* DMA to memory: translated code there to drop (hi 0: none) */
+        uint64_t posts;             /* runs posted (statistics) */
+        uint64_t joins[2], spins[2];    /* waits for a posted run (the periodic sync's, the others'), their spins */
     } hd;
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F; the DSP's Y:$FFFC-$FFFF) */
     uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */
