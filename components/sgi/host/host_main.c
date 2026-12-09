@@ -42,7 +42,8 @@
  *   SGI_NOJIT=1        no translating core (it runs with SGI_FAST only: the
  *                      hook needs the interpreter); SGI_JITARENA=<KB> its
  *                      code's room (default 2048); SGI_JITNOINLINE loads
- *                      and stores through the C helpers (to compare)
+ *                      and stores through the C helpers, SGI_JITNOJR JR
+ *                      and JALR out to the dispatcher (to compare)
  *   SGI_FETCHHIT=1     cached fetches cost a hit's clock even when they miss
  *                      (the translator's rule; with SGI_JITMAX=1 a translated
  *                      run then matches the interpreter's clock for clock)
@@ -1023,6 +1024,7 @@ int main(int argc, char **argv)
             }
             s_m.cpu.jit->no_branch = getenv("SGI_JITNOBRANCH") != NULL;
             s_m.cpu.jit->no_inline = getenv("SGI_JITNOINLINE") != NULL;
+            s_m.cpu.jit->no_jr = getenv("SGI_JITNOJR") != NULL;
             s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
                                                                         the interpreter's run exactly) */
             if ((e = getenv("SGI_JITHOT"))) {

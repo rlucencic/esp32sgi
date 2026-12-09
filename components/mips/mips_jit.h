@@ -25,8 +25,23 @@ typedef struct mips_jit mips_jit_t;
 #define JIT_DELAY       0x80000000u     /* (its second word's flag: the PC a delay slot, m->npc set by the code) */
 #define JIT_LINKABLE    0x40000000u     /* (... the exit can be linked: its slot the 3 words before its jal) */
 #define JIT_SLOT_WORD   0x20000000u     /* (... with a third word, its slot's address: a jal of two words) */
+#define JIT_JRT         0x10000000u     /* (... a JR's or JALR's whose target the table (jit_jr_t) didn't give:
+                                           the dispatcher fills its entry with the block it finds there) */
 #define JIT_DONE        0x0000FFFFu     /* (... the instructions completed) */
 #define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
+#define JIT_JR_BITS     10
+#define JIT_JR          (1u << JIT_JR_BITS)     /* the indirect jumps' table's entries */
+
+/* An indirect jump's target and its block (the table by (va >> 2) &
+ * (JIT_JR - 1), in the arena with the shared routines): taken by a JR's or
+ * JALR's end (mips_jit_rv.c's s_rjr) while the target's page maps to pa's
+ * (kseg0 and kseg1 in kernel mode by arithmetic, kuseg through the TLB's
+ * recent lookups); empty: va and pa 1 */
+typedef struct {
+    uint32_t va, pa;                    /* (pa: its page) */
+    uint32_t entry;
+    uint32_t unused;
+} jit_jr_t;
 
 typedef struct jit_block {
     uint32_t va, pa;                    /* its first instruction */
@@ -45,6 +60,7 @@ struct mips_jit {
     uint8_t *rt_lo, *rt_hi;             /* the shared routines: the arena's middle, so a call from
                                            any block reaches them in one jal */
     uint32_t enter, exit;               /* the routines: the prologue (a0 m, a1 the block), the exit */
+    jit_jr_t *jr;                       /* the indirect jumps' table (JIT_JR entries, among the routines) */
     jit_block_t *blocks;
     int nblocks;
     bool flush_pending;                 /* everything to drop at the next block (a new memory map) */
@@ -52,6 +68,7 @@ struct mips_jit {
     uint8_t max_insns;                  /* a block's instructions at most (JIT_MAX_INSNS; fewer to debug) */
     bool no_branch;                     /* branches left to the interpreter (to debug) */
     bool no_inline;                     /* loads and stores through the helpers, as before their routines (to compare) */
+    bool no_jr;                         /* JR and JALR out to the dispatcher, as before the table (to compare) */
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
                                            slice's end, an interrupt due (mips_jit_stop() after each
                                            instruction) */
@@ -61,6 +78,7 @@ struct mips_jit {
     uint8_t heat[JIT_HEAT];
     struct {
         uint32_t translations, flushes, drops, insns, code_bytes, untranslatable, links;
+        uint32_t jr_misses, jr_fills;   /* (JR/JALR out to the dispatcher with JIT_JRT, entries filled) */
         uint64_t blocks_run, block_insns, interp_insns, interp_steps;
     } st;
 };

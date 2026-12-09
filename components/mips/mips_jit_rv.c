@@ -38,9 +38,15 @@
  * dispatcher makes a jump to the target's block (the slot the 12 bytes
  * before the jal: found from the record), taken while the clock is before
  * m->chain_end; s2 counts the linked blocks' instructions (the exit
- * routine leaves them in m->chain_insns). Each block has a pre-header
+ * routine leaves them in m->chain_insns). A JR's or JALR's end goes on by
+ * the indirect jumps' table (mips_jit.h's jit_jr_t, jr_exit(), s_rjr):
+ * the target's block where the entry's VA and physical page are the
+ * target's now (kseg0/kseg1 in kernel mode, kuseg through the TLB's recent
+ * lookups), under the same chain's check; else out with JIT_JRT, and the
+ * dispatcher fills the entry with the block it finds there. Each block has a pre-header
  * before its entry (the jal to the exit and its record) that leaves for the
- * dispatcher at the block's PC: a dropped block's entry jumps there.
+ * dispatcher at the block's PC: a dropped block's entry jumps there (and
+ * the table's entry for it is emptied).
  */
 #ifdef MIPS_JIT
 #include <stddef.h>
@@ -72,6 +78,8 @@ enum { RL_LB, RL_LBU, RL_LH, RL_LHU, RL_LW, RL_N };
 enum { RS_SB, RS_SH, RS_SW, RS_N };
 static uint32_t s_rload[RL_N], s_rstore[RS_N];
 static uint32_t s_rtail;                                /* (the block's end: the clocks pending, the chain's check) */
+static uint32_t s_rjr;                                  /* (a JR's or JALR's end: ... and its target's block from
+                                                           the table, jit_jr_t) */
 
 static inline uint32_t addr32(const void *p)
 {
@@ -811,6 +819,25 @@ static void tail(tr_t *t, bool check)
     t->pend = 0;
 }
 
+/* A JR's or JALR's end through the table (s_rjr: the clocks pending, the
+ * chain's check, the target's block if the table has it for the target's
+ * page, else out with m->pc set and JIT_JRT for the dispatcher to fill the
+ * entry). Not with a load in flight (the dispatcher's to commit) nor after
+ * a block-ending COP0 in the slot (RFE: the mode the routine checks may
+ * have changed) */
+static void jr_exit(tr_t *t)
+{
+    if (imm12((int32_t)t->pend)) {
+        rv_addi(R, T1, X0, (int32_t)t->pend);
+    } else {
+        rv_li(R, T1, t->pend);
+    }
+    t->pend = 0;
+    jal_abs(RA, s_rjr);
+    rv_word(R, JIT_PC_SET);
+    rv_word(R, (uint32_t)t->n | JIT_JRT);
+}
+
 static void branch_exits(tr_t *t)
 {
     int i = t->n - 2;
@@ -965,8 +992,12 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     }
     if (t->ends_branch) {
         uint32_t w = t->w[t->n - 2];
-        tail(t, OP(w) != 0x00);                         /* (JR, JALR: no linked exit) */
-        branch_exits(t);
+        if (OP(w) == 0x00 && !t->in_flight && !t->no_link && !j->no_jr) {
+            jr_exit(t);                                 /* (JR, JALR: through the table) */
+        } else {
+            tail(t, OP(w) != 0x00);                     /* (... else no linked exit) */
+            branch_exits(t);
+        }
     } else if (t->ends_cop0) {
         tail(t, false);
         exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
@@ -1227,6 +1258,13 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     const mips_bus_t *bus = &m->bus;
     bool stores = bus->ram && m->dc.tag && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
                   ((uint64_t)bus->ram_units << bus->ram_shift) <= JIT_PHYS_PAGES * 4096ull;
+    /* the indirect jumps' table first (16-byte entries, aligned: one lui
+       reaches all three words) */
+    j->jr = (jit_jr_t *)(((uintptr_t)j->top + 15) & ~(uintptr_t)15);
+    j->top = (uint8_t *)(j->jr + JIT_JR);
+    if (j->top > j->end) {
+        return false;
+    }
     R->start = R->p = (uint32_t *)j->top;
     R->end = (uint32_t *)j->end;
     R->full = false;
@@ -1293,6 +1331,75 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         rv_lw(R, T2, o_chain_end, S0);
         rv_sub(R, T2, T3, T2);
         rv_jalr(R, X0, RA, 0);
+    }
+    /* a JR's or JALR's end (jr_exit(): s1 the target, t1 the clocks
+       pending, ra at the record, JIT_PC_SET and the instructions |
+       JIT_JRT): m->clk += t1; while the chain may go on, the target's
+       physical page (kseg0 and kseg1 in kernel mode by arithmetic, kuseg
+       from the TLB's recent lookups, valid; kseg2 or a miss: out), then
+       its entry in j->jr: the same VA and page, on to its block with the
+       instructions counted in s2. Else out to the dispatcher, m->pc the
+       target. t0-t3 used */
+    s_rjr = addr32(R->p);
+    {
+        int nc = rv_new_label(R), miss = rv_new_label(R), kseg = rv_new_label(R), look = rv_new_label(R);
+        rv_lw(R, T0, o_clk, S0);
+        rv_add(R, T3, T0, T1);
+        rv_sw(R, T3, o_clk, S0);
+        rv_bcc(R, RV_BGEU, T3, T0, nc);
+        rv_lw(R, T0, o_clk + 4, S0);
+        rv_addi(R, T0, T0, 1);
+        rv_sw(R, T0, o_clk + 4, S0);
+        rv_place(R, nc);
+        rv_lw(R, T2, o_chain_end, S0);
+        rv_sub(R, T2, T3, T2);
+        rv_bcc(R, RV_BGE, T2, X0, miss);                /* (the chain's time is up) */
+        rv_bcc(R, RV_BLT, S1, X0, kseg);
+        rv_srli(R, T0, S1, 12);                         /* (kuseg: the recent lookups, as emit_translate()) */
+        rv_srli(R, T1, S1, 22);
+        rv_xor(R, T0, T0, T1);
+        rv_andi(R, T0, T0, MIPS_TLB_CACHE - 1);
+        rv_slli(R, T0, T0, 2);
+        rv_add(R, T0, T0, S3);
+        rv_lw(R, T1, 0, T0);
+        rv_srli(R, T2, S1, 12);
+        rv_slli(R, T2, T2, 12);
+        rv_or(R, T2, T2, S6);
+        rv_bcc(R, RV_BNE, T1, T2, miss);
+        rv_lw(R, T1, o_tlbc_lo, T0);
+        rv_andi(R, T2, T1, (int32_t)MIPS_LO_V);
+        rv_beqz(R, T2, miss);
+        rv_srli(R, T1, T1, 12);
+        rv_slli(R, T1, T1, 12);
+        rv_jl(R, look);
+        rv_place(R, kseg);                              /* (kseg0, kseg1: in kernel mode only) */
+        rv_bnez(R, S7, miss);
+        rv_srli(R, T0, S1, 30);
+        rv_addi(R, T0, T0, -2);
+        rv_bnez(R, T0, miss);
+        rv_slli(R, T1, S1, 3);
+        rv_srli(R, T1, T1, 15);
+        rv_slli(R, T1, T1, 12);
+        rv_place(R, look);                              /* (t1 the target's physical page) */
+        uint32_t tab = addr32(j->jr);
+        int32_t lo = (int32_t)(tab << 20) >> 20;        /* (-2048..2032: the entry's words reach lo + 8) */
+        rv_slli(R, T0, S1, 30 - JIT_JR_BITS);
+        rv_srli(R, T0, T0, 28 - JIT_JR_BITS);           /* ((va >> 2) & (JIT_JR - 1)) * 16 */
+        rv_lui(R, T2, (tab - (uint32_t)lo) >> 12);
+        rv_add(R, T0, T0, T2);
+        rv_lw(R, T2, lo, T0);
+        rv_bcc(R, RV_BNE, T2, S1, miss);
+        rv_lw(R, T2, lo + 4, T0);
+        rv_bcc(R, RV_BNE, T2, T1, miss);
+        rv_lw(R, T2, lo + 8, T0);
+        rv_lw(R, T0, 4, RA);
+        rv_andi(R, T0, T0, 0x7FF);                      /* (the instructions: JIT_MAX_INSNS at most) */
+        rv_add(R, S2, S2, T0);
+        rv_jalr(R, X0, T2, 0);
+        rv_place(R, miss);
+        rv_sw(R, S1, o_pc, S0);
+        rv_mv(R, A0, RA);
+        jal_abs(X0, j->exit);
     }
     /* the loads (a1 the address, ra at the site's record: the PC | delay
        slot, the clocks pending | the instructions before << 16; back to ra +

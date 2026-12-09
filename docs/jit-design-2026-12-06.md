@@ -643,6 +643,122 @@ and exceptions 51%, fixed exits not linkable 25% (another page of mapped
 code, a load in flight, a block-ending COP0 in the slot), the chain's 64
 clocks 11%, the interpreter 6.5%, not linked yet 2.7%.
 
+## Indirect jumps through a table (2026-12-09)
+
+Why: the dispatcher's 37.2 M turns in the host's run to 73.5 s (LG1, a
+serial login, `audio start`, `sfplay` at 62 and 72 s), split by what
+ended the chain (a record flag for JR/JALR exits, the block's mode, its
+slot):
+
+| what ended the chain | share |
+|---|---|
+| a user program's JR/JALR (kuseg: IRIX's PIC libraries, `jalr t9`, `jr ra`) | 26.3% |
+| a kernel JR/JALR to kseg0/kseg1 | 19.3% |
+| a kernel `jr` with RFE (or another block-ending COP0) in its slot | 4.5% |
+| exceptions | 1.1% |
+| a fixed exit not linkable | 25.0% |
+| a linked chain's 64 clocks | 11.5% |
+| the interpreter (no block, delay slots, IsC, interrupts) | 9.6% |
+| a linkable exit not linked yet | 2.7% |
+
+So user programs' indirect jumps were the larger part (the earlier note
+said "mostly kernel returns": wrong). A table by target simulated in the
+dispatcher (direct-mapped by `(va >> 2)`, refilled at each miss): 1,024
+entries would have taken 90.0% of the kernel's and 95.5% of the user
+programs' (VA and ASID), 2,048 94.0% and 96.4%, 4,096 97.2% and 97.0%.
+
+**The table** (`jit_jr_t`, 1,024 entries of 16 bytes, among the shared
+routines in the arena's middle: one `lui` reaches all three words): the
+target's VA, its physical page, its block's entry. A JR's or JALR's end
+(`jr_exit()`: the clocks pending in t1, a call of `s_rjr`, the record:
+four words where the old end took six) goes to the shared routine, which
+adds the clocks (the tail's work), checks the chain's time, works out
+the target's physical page (kseg0 and kseg1 by arithmetic, in kernel
+mode only: s7, KUc; kuseg from the TLB's recent lookups, the key with
+the ASID (s6), valid; kseg2 or a lookup not there: out) and jumps to the
+entry's block if the VA and the page are the target's, the instructions
+counted in s2 as a link does. Else out to the dispatcher with m->pc the
+target and `JIT_JRT` in the record: the dispatcher fills the entry with
+the block it then finds there. Not through the table: a JR leaving a load
+in flight, or one whose slot holds a block-ending COP0 (`jr k0; rfe`: the
+mode the routine checks changes). A flush empties the table; a dropped
+block's entry is emptied (a stale one would only reach the dispatcher by
+the dead block's pre-header). `SGI_JITNOJR` (sgi_host) turns it off to
+compare.
+
+**The host** (the same run, `SGI_JITNOJR` against the table):
+
+| | before | after |
+|---|---|---|
+| the dispatcher's turns (chains run) | 33.7 M | 21.4 M |
+| instructions a chain | 17.4 | 27.4 |
+| JR/JALR the table may take, out to the dispatcher | 17.0 M | 2.6 M (misses) |
+| RISC-V instructions a MIPS instruction (blocks only) | 22.24 | 21.80 |
+| MIPS instructions to 73.5 s | 627.9 M | 628.2 M |
+| the wait-loop skip's time passed | 44,209 ms | 44,219 ms |
+
+The instruction counts and the wait loops' time as before (the
+2026-12-07 lesson: longer chains mustn't hide IRIX's idle loop). IRIX in
+lockstep to 40 s: 1,016,597,939 instructions and the interpreter's
+state, with 1.55 M JR misses and 715 k entries filled on the way.
+
+**Tests.** jit_test's JR and JALR had gone only to the loop's end. Now
+also: to its kseg0/kseg1 alias (kernel programs: two VAs with the same
+page and the same table index); to kseg0 from user mode (r30), which the
+table holds from the handler's own JR (the handler now reaches its body
+through `jr k1`) and must still be an address error (the handler then
+goes on at the loop's end); a loop of one block through its JR alone
+(the chain's time checked only there); and in a quarter of the user
+programs calls (`jalr r31`) of a landing page mapped by ASID, ASID 0's
+returning (`jr r31`), ASID 5's returning with a count in gp, or (half
+of them) ASID 5's the same page invalid (a fetch's TLBL in kuseg: the
+handler goes back to ASID 0 and runs the instruction again), each call
+after an `mtc0` to EntryHi (a branch between, so the JR starts a block),
+loads through r24 looking the landing's page up in the ASID then. The
+user programs moved to 0x00180000: at 0x00100000 their pages shared the
+TLB's recent lookups' slots 0 and 1 with every data page the test uses,
+so a user target was never found there and every check behind it went
+untested. Ten bugs planted in the table's code, all caught: the page
+not compared, the VA not compared, the ASID not in the lookup's key, the
+V bit unchecked, kseg0/1 taken in user mode, no chain's check, an
+instruction counted wrong, the table not emptied at a flush, a JR with
+RFE in its slot or with a load in flight through the table. Each of the
+first four needed a test change to be caught (the trace of each miss's
+deciding check showed which never decided anything): the landing first
+ended a pass, an ASID change's lookup always evicted the other's before
+the next JR, and the MTC0 took the JR with it into the interpreter.
+`JIT_TEST_SHOW` crashed on a case without an I-cache (a tag read through
+NULL): fixed.
+
+**On the Tab5** (as before: flashed, started, xdm's login timed, root
+logged in, a play to warm up, four `sfplay`s polled, the busy window
+profiled; the COP0 build against this one):
+
+| | before | after |
+|---|---|---|
+| chains run by the first play (`J`) | 45.5 M, 17.6 instructions each | 29.8 M, 27.0 each |
+| Start to xdm's login | 215 s | 215 s |
+| sound gaps in the four plays | 156, 22, 22, 32 ms | 41, 214, 72, 55 ms |
+| the busy part of a play's start | 0.8-1.0 s | 0.8-1.0 s |
+
+A third fewer dispatches, as on the host, and nothing else measurably
+different: the gaps vary between plays as much as between the builds
+(22 to 214 ms with either). Core 1 over the busy window (three plays,
+16,000 samples each): the dispatcher (`mips_jit_run`) 7.2% -> 6.6%,
+translated code 15.4% -> 17.8%, the interpreter 4.6% -> 3.2%, critical
+sections (the caches' syncs) 4.2% -> 5.8%; the wait for the DSP's
+catch-up (`dsp_join`) 27% -> 25% and idle 11% of it either way. The
+dispatcher had been ~7% of core 1 there: a third of it is ~2%, under the
+plays' spread.
+
+**What's left** (the same host run with the table, 24.95 M turns where
+there were 37.2 M): fixed exits not linkable 37.5% (9.35 M, as many as
+before), linked chains out of their 64 clocks 25.5% (6.35 M: longer
+chains meet the limit more often) and JR/JALR at it 3.8%, the
+interpreter 14.3% (no block 9.7%, delay slots, IsC and interrupts 4.6%),
+JR/JALR the table didn't have 6.6%, `jr k0; rfe` and exceptions 8.4%,
+links not made yet 4.0%.
+
 ## Where it stands (2026-12-09)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -660,41 +776,48 @@ with `SGI_JITEXACT`):
 | Uncached stores inline | 12-09 | the PROM's 16 MB clear after its chime 2.4 s -> 0.3-0.6 s on the Tab5 |
 | Room for IRIX's working set | 12-09 | ~150 bytes a block, 16,384 blocks: half the flushes |
 | COP0 in kernel code | 12-09 | the UTLB refill and the interrupt levels in blocks: 89.6% -> 96.9% of the instructions on the Tab5 |
+| JR/JALR through a table | 12-09 | kernel and user targets checked by the code itself: a third fewer dispatches (17.6 -> 27.0 instructions a chain on the Tab5), no measurable change in its boot or plays |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), 215 s now (261 s before today's two steps). A
-`sfplay`'s start ~1 s of the machine busy (IRIX starting it), its gaps
-~20-150 ms a play.
+(12-06), ~5 min (12-08), 215 s now (261 s before the room and COP0
+steps; the JR table changed nothing there). A `sfplay`'s start ~1 s of
+the machine busy (IRIX starting it), its gaps ~20-210 ms a play.
 
-**Left**, by what the host's run to 73.5 s measured (the dispatcher's
-37.2 M turns) and the board's busy window (core 1: the dispatcher 7%,
-the interpreter 5%, the shared routines 12%, the caches' syncs 4%, the
-cache model 4%):
+**Left**, by the board's busy window (core 1 over a play's start with
+the JR table: translated code 18%, the caches' syncs 6%, the dispatcher
+7%, finding and translating code ~6%, the interpreter 3%, the cache
+model 3%; the rest the DSP's catch-up and idle). The JR table took a
+third of the dispatches and showed that their count isn't what the
+board waits on: the code the blocks run, and the work around making
+them, are.
 
-1. **JR and JALR's targets** (51% of the turns, with exceptions): mostly
-   kernel returns. A small table of recent targets read by the block
-   itself (kseg0 targets only, whose mapping can't change; cleared at a
-   flush; not after a block-ending COP0 in the slot, which must reach the
-   dispatcher), the chain's check as a link's.
-2. **Fixed exits not linked** (25%): count the reasons apart first
-   (another page of mapped code, a load in flight at the block's end, a
-   block-ending COP0 in the slot); a user program's calls across pages
-   could link with the target page's mapping checked when entered.
-3. **The chain's 64 clocks** (11%): longer chains, watching the wait-loop
-   check's instruction counts (the 2026-12-07 lesson: chains hid IRIX's
-   idle loop).
-4. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
-   host by 72 s): blocks kept by use (an eviction that keeps the hot ones;
-   links into a dropped block undone), or more room once the Tab5's free
-   PSRAM after Start is known (the state grew ~265 KB today).
+1. **MIPS registers kept in RISC-V registers** inside a block (each
+   instruction loads and stores mips_t's now; 21.8 RISC-V instructions a
+   MIPS instruction on the host): fewer instructions and smaller blocks,
+   written back before every call and exit.
+2. **The caches' syncs** (`esp_cache_msync()` twice for each translation,
+   each link and each dropped block; the JR table's fills are data and
+   need none: ~6% of the busy window): a translation and the links made
+   right after it synced once.
+3. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
+   host by 72 s) and the translations they cost (~6% of the window
+   reading and translating): blocks kept by use (an eviction that keeps
+   the hot ones; links into a dropped block undone), or more room once
+   the Tab5's free PSRAM after Start is known.
+4. **Fixed exits not linked** (37.5% of the host's 24.95 M turns now):
+   count the reasons apart first (another page of mapped code, a load in
+   flight at the block's end, a block-ending COP0 in the slot); a user
+   program's calls across pages could link with the target page's
+   mapping checked when entered. **The chain's 64 clocks** (29%): longer
+   chains, watching the wait-loop check's instruction counts (the
+   2026-12-07 lesson). Both worth less than their counts: the
+   dispatcher is ~7% of the board's window.
 5. **A load's or store's record in one word** (two now, ~8 bytes a
    block): the PC from the block's pre-header, the clocks and the index
    in the other.
 6. **The FPU through C** (stage 3's last item: the R3010's instructions
    end a block now).
-7. **MIPS registers kept in RISC-V registers** inside a block (each
-   instruction loads and stores mips_t's now): fewer instructions and
-   smaller blocks, written back before every call and exit.
-8. **The caches' syncs** (`esp_cache_msync()` twice for each translation
-   and each link: ~4% of the busy window): a translation and the links
-   made right after it synced once.
+7. **What the JR table leaves** (15% of the turns): `jr k0; rfe` (the
+   mode changes: a table taken after the RFE with the new mode's checks)
+   and its misses (a larger table: 94% at 2,048 entries for the kernel's
+   in the simulation).

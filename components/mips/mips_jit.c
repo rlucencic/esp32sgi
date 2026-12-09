@@ -5,7 +5,9 @@
  * mips_run() comes here while the translator is on: between blocks the
  * interrupts, the slice's end, the caches' isolation and a delay slot left
  * by the interpreter are looked at; a PC with a block for its VA and PA
- * runs it; one without counts its runs (a PC reached by a jump: the
+ * runs it (and is linked to the exit it came from, or, after a JR or JALR
+ * whose target the indirect jumps' table didn't give, put in the table);
+ * one without counts its runs (a PC reached by a jump: the
  * interpreter goes on to the next jump before asking again) and is
  * translated once hot. A load left in flight by a block (one in a branch's
  * delay slot) is committed before the next block unless that block's
@@ -59,6 +61,9 @@ static void flush_all(mips_jit_t *j)
     memset(j->pages, 0, sizeof(j->pages));
     memset(j->code_bits, 0, sizeof(j->code_bits));
     memset(j->heat, 0, sizeof(j->heat));
+    for (uint32_t k = 0; j->jr && k < JIT_JR; k++) {
+        j->jr[k].va = j->jr[k].pa = 1;                  /* (no target matches: pa's a page) */
+    }
     j->st.flushes++;
 }
 
@@ -133,6 +138,10 @@ static void drop_page(mips_jit_t *j, uint32_t pa)
         }
         b->dead = true;
         jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher) */
+        jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
+        if (e->entry == b->entry) {
+            e->va = e->pa = 1;                          /* (it would only jump to the dispatcher now) */
+        }
         sync_code((void *)(uintptr_t)b->entry, 4);
         j->st.drops++;
     }
@@ -258,9 +267,10 @@ void mips_jit_run(mips_t *m)
     mips_jit_t *j = m->jit;
     unsigned tick = 0;
     uint32_t pend_slot = 0, pend_target = 0, pend_done = 0;     /* the last exit, if it can be linked */
+    uint32_t pend_jr = 0;                               /* (... or a JR's target the table didn't have) */
     while (m->clk < m->until) {
-        uint32_t link_slot = pend_slot;
-        pend_slot = 0;
+        uint32_t link_slot = pend_slot, jr_target = pend_jr;
+        pend_slot = pend_jr = 0;
         if (j->flush_pending) {
             flush_all(j);
         }
@@ -307,6 +317,13 @@ void mips_jit_run(mips_t *m)
             sync_code((void *)(uintptr_t)link_slot, 12);
             j->st.links++;
         }
+        if (jr_target && b->va == jr_target) {          /* (the JR's target from the table from now on) */
+            jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
+            e->va = b->va;
+            e->pa = b->pa & ~0xFFFu;
+            e->entry = b->entry;
+            j->st.jr_fills++;
+        }
         uint64_t chain = m->clk + JIT_CHAIN;
         m->chain_end = (uint32_t)(j->exact || m->until < chain ? m->until : chain);
         m->chain_insns = 0;
@@ -318,6 +335,9 @@ void mips_jit_run(mips_t *m)
             pend_target = rec[0];
             pend_done = rec[1] & JIT_DONE;
             looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */
+        } else if (rec[1] & JIT_JRT) {
+            pend_jr = m->pc;                            /* (set by the routine; aligned, or no block has it) */
+            j->st.jr_misses++;
         }
         if (rec[1] & JIT_DELAY) {
             m->pc = rec[0];                             /* (exact mode: stopped before a delay slot) */
@@ -357,12 +377,14 @@ void mips_jit_report(const mips_t *m, char *buf, int len)
     }
     uint64_t all = j->st.block_insns + j->st.interp_insns;
     snprintf(buf, (size_t)len,
-             "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable, %u links; "
+             "%s; %u translations (%u blocks now, %u KB of code of %u), %u flushes, %u drops, %u untranslatable, %u links, "
+             "%u JR/JALR to the dispatcher (%u entries filled); "
              "%llu chains run (%.1f instructions each), %.1f%% of instructions in blocks",
              m->jit_on ? "on" : "off", (unsigned)j->st.translations, (unsigned)j->nblocks,
              (unsigned)(code_used(j) >> 10),
              (unsigned)(((j->rt_lo - j->code0) + (j->end - j->rt_hi)) >> 10), (unsigned)j->st.flushes,
              (unsigned)j->st.drops, (unsigned)j->st.untranslatable, (unsigned)j->st.links,
+             (unsigned)j->st.jr_misses, (unsigned)j->st.jr_fills,
              (unsigned long long)j->st.blocks_run,
              j->st.blocks_run ? (double)j->st.block_insns / (double)j->st.blocks_run : 0.0,
              all ? 100.0 * (double)j->st.block_insns / (double)all : 0.0);

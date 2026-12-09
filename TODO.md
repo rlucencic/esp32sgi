@@ -685,14 +685,20 @@ Left in phase 6 (graphics):
     `sfplay`'s start's gaps 111-289 -> 22-156 ms. The Tab5 (2026-12-08):
     IRIX 5.3 from Start to xdm's login in ~5 min (the 2026-12-06 build:
     20 min).
+  - [x] JR/JALR through a table (2026-12-09): the target's block from a
+    1,024-entry table, kernel (kseg0/1) and user (kuseg, through the TLB's
+    recent lookups) targets checked by the generated code; a third fewer
+    dispatches on the host and the Tab5 (17.6 -> 27.0 instructions a
+    chain), but the Tab5's boot (215 s) and plays didn't change
+    measurably: the dispatcher was ~7% of core 1.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order): JR/JALR's targets from a table in the block (51% of the
-    dispatcher's turns), fixed exits not linked (25%: count the reasons
-    apart first), longer chains than 64 clocks (11%), the flushes while
-    booting (blocks kept by use, or more room once the Tab5's free PSRAM
-    is known), a load's or store's record in one word, the FPU through C,
-    MIPS registers kept in RISC-V's within a block, the caches' syncs
-    batched.
+    order, by the Tab5's busy window): MIPS registers kept in RISC-V's
+    within a block, the caches' syncs batched, the flushes while booting
+    (blocks kept by use, or more room once the Tab5's free PSRAM is
+    known), fixed exits not linked and longer chains than 64 clocks
+    (37.5% and 29% of the dispatches now, but the dispatcher is ~7% of
+    the board's window), a load's or store's record in one word, the FPU
+    through C, what the JR table leaves (`jr k0; rfe`, its misses).
 
 ---
 

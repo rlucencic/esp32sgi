@@ -16,8 +16,15 @@
  * TLB page that's valid, one that's read only and one that's invalid, a
  * device that counts its reads, misaligned at times; ADD/SUB that overflow,
  * MULT/DIV and HI/LO, LWL/LWR, a load whose next instruction reads it,
- * instructions left to the interpreter), run three times (a loop at its
- * end), then a store to the device's stop address and a SYSCALL: the
+ * instructions left to the interpreter; JR/JALR through the indirect
+ * jumps' table: to the loop's end, to its kseg0/kseg1 alias, to kseg0 from
+ * user mode (an address error though the table has the target from the
+ * handler's own JR), a loop of one block through its JR alone, and in some
+ * user programs calls of a landing page mapped by ASID (0's and 5's, or
+ * 5's invalid) after an ASID's change, its page looked up by loads too:
+ * each check of the table's routine planted away, a case fails), run three
+ * times (a loop at its end), then a store to the device's stop address and
+ * a SYSCALL: the
  * block ends after the store, so both runs stop at the same instruction.
  * The translated run goes in slices of 50-300 clocks, none to overrun its
  * end by more than a block (linked blocks go back to the dispatcher).
@@ -167,7 +174,22 @@ static uint32_t s_prog[BODY + 16];
 static int s_nprog;
 static bool s_noicache;                                 /* (the second half: stores into the code) */
 static bool s_spin;                                     /* (a quarter: a tight loop of 2000 passes first) */
+static int s_spin_jr;                                   /* (... a third of them through a JR and a link, a third
+                                                           through a JR alone: chains through the indirect jumps'
+                                                           table, which must stop at a slice's end) */
 static bool s_user;                                     /* (a quarter: the program in user mode, at a kuseg page) */
+static bool s_alt;                                      /* (half of those: JALR r31 to a landing page instead of JR
+                                                           to the loop's end, after an ASID's change: ASID 0's page
+                                                           returns (jr r31), ASID 5's too but counts in gp, or
+                                                           (s_alt_inv) is ASID 0's page invalid; r24's loads look the
+                                                           page up in the ASID then; no TLB writes, no jr r30) */
+static bool s_alt_inv;
+#define LAND_VA     (USER_VA + 0x2080u)                 /* the landing's word (r19 then) */
+#define LAND0_PA    0x15080u                            /* ASID 0's, ASID 5's (not on the program's I-cache lines) */
+#define LAND5_PA    0x16080u
+#define HOP_VA      0x80000090u                         /* the handler's body, reached by a JR (r30 in user mode) */
+#define USER_VA     0x00180000u                         /* a user program's pages (not on the data pages' slots in
+                                                           the TLB's recent lookups: a JR's table looks there) */
 static uint32_t s_code_va;                              /* the program's first instruction */
 
 static uint32_t mem_offset(int size)
@@ -237,6 +259,14 @@ static uint32_t plain(int k)
     return 0;                                           /* NOP */
 }
 
+/* The program's stop (its last word: the store's next), in either alias of
+   kernel code (jr r30 goes on in the other) */
+static bool at_stop(uint32_t pc)
+{
+    uint32_t stop = s_code_va + 4u * (uint32_t)(s_nprog - 1);
+    return pc == stop || (!s_user && (pc ^ stop) == 0x20000000u);
+}
+
 static bool s_seq_inside[BODY + 16];                    /* (a sequence's words after its first) */
 static bool s_seq_word[BODY + 16];                      /* (... and its first: no store overwrites them) */
 
@@ -245,7 +275,32 @@ static void make_program(void)
     int n = 0;
     memset(s_seq_inside, 0, sizeof(s_seq_inside));
     memset(s_seq_word, 0, sizeof(s_seq_word));
-    if (s_spin) {                                       /* addiu r25, r25, -1; bgtz r25, .-4; nop: a chain to itself */
+    if (s_spin && s_spin_jr == 2) {                     /* addiu r25, r25, -1; slti r1, r25, 1; sll r1, r1, 5;
+                                                           addu r1, r1, r22; jr r1; nop: one block, its JR to its
+                                                           own start until r25 is 0 (then 8 words on; the
+                                                           loop's later passes at once: signed) */
+        s_prog[n++] = enc_i(0x09, 25, 25, 0xFFFF);
+        s_prog[n++] = enc_i(0x0A, 25, 1, 1);
+        s_prog[n++] = enc_r(0, 1, 1, 5, 0x00);
+        s_prog[n++] = enc_r(1, 22, 1, 0, 0x21);
+        s_prog[n++] = enc_r(1, 0, 0, 0, 0x08);
+        s_prog[n++] = 0;
+        s_prog[n++] = 0;
+        s_prog[n++] = 0;
+        for (int q = 0; q < n; q++) {
+            s_seq_word[q] = true;
+        }
+    } else if (s_spin && s_spin_jr) {                   /* addiu r25, r25, -1; blez r25, out; nop; jr r22 (the
+                                                           start); nop: two blocks, a link and the JR's table */
+        s_prog[n++] = enc_i(0x09, 25, 25, 0xFFFF);
+        s_prog[n++] = enc_i(0x06, 25, 0, 3);
+        s_prog[n++] = 0;
+        s_prog[n++] = enc_r(22, 0, 0, 0, 0x08);
+        s_prog[n++] = 0;
+        for (int q = 0; q < n; q++) {
+            s_seq_word[q] = true;                       /* (not overwritten: a loop without its exit) */
+        }
+    } else if (s_spin) {                                /* addiu r25, r25, -1; bgtz r25, .-4; nop: a chain to itself */
         s_prog[n++] = enc_i(0x09, 25, 25, 0xFFFF);
         s_prog[n++] = enc_i(0x07, 25, 0, 0xFFFE);
         s_prog[n++] = 0;
@@ -261,18 +316,32 @@ static void make_program(void)
             s_prog[n] = enc_i(op, src(), rt, to);
             s_prog[n + 1] = plain(n + 1);
             n += 2;
-        } else if (r < 15 && left >= 3) {               /* J, JAL forward; JR, JALR to the loop's end */
+        } else if ((r < 15 || (s_alt && r < 40)) && left >= 4) {   /* J, JAL forward; JR, JALR to the loop's end */
             uint32_t x = below(4);
+            if (x >= 2 && s_alt && left >= 6) {         /* (after an ASID's change: the target's page the other;
+                                                           the interpreter takes the MTC0 on to the next jump: a
+                                                           branch first, so the JR starts a block) */
+                s_prog[n++] = 0x40805000u | (below(2) ? 28u << 16 : 0);    /* mtc0 gp or zero, EntryHi */
+                s_prog[n++] = enc_i(0x04, 0, 0, 1);    /* beq zero, zero, +1 */
+                s_prog[n++] = 0;
+                left -= 3;
+            }
             uint32_t at = s_code_va + 4u * (uint32_t)n;
             uint32_t to = at + 4 * (2 + below((uint32_t)(left - 1)));
             if (x < 2) {
                 s_prog[n] = (x ? 0x0C000000u : 0x08000000u) | ((to >> 2) & 0x03FFFFFFu);
+            } else if (s_alt) {
+                s_prog[n] = enc_r(19, 0, 31, 0, 0x09);  /* (jalr r31, r19: the landing, which returns) */
+            } else if (x == 2 && below(4) == 0) {
+                s_prog[n] = enc_r(30, 0, 0, 0, 0x08);   /* (jr r30: kseg0 from user mode, an address error,
+                                                           though the table has the address from kernel mode;
+                                                           in kernel mode the loop's end's other alias) */
             } else {
                 s_prog[n] = enc_r(19, 0, x == 3 ? dst() : 0, 0, x == 3 ? 0x09 : 0x08);
             }
             s_prog[n + 1] = plain(n + 1);
             n += 2;
-        } else if (r == 15 && left >= 9) {              /* COP0 sequences, whole (no branch lands inside:
+        } else if (r == 15 && left >= 9 && !s_alt) {              /* COP0 sequences, whole (no branch lands inside:
                                                            seq_inside, make_program's end) */
             uint32_t x = dst(), y = 1 + (x % 15);
             int k = n;
@@ -373,7 +442,34 @@ static void put_word(uint32_t pa, uint32_t w)
 }
 
 static const uint32_t s_handler[] = {
-    0x401A7000u,    /* mfc0 k0, epc */
+    0x3C1B8000u,    /* lui k1, 0x8000 */
+    0x377B0090u,    /* ori k1, k1, 0x0090 */
+    0x03600008u,    /* jr k1 (HOP_VA: the indirect jumps' table has it from kernel mode) */
+    0x00000000u,    /* nop */
+    0x401A7000u,    /* HOP_VA: mfc0 k0, epc */
+    0x401B6000u,    /* mfc0 k1, status */
+    0x00000000u,    /* nop */
+    0x337B0008u,    /* andi k1, k1, 8 (KUp) */
+    0x13600013u,    /* beqz k1, +19 (from kernel mode) */
+    0x00000000u,    /* nop */
+    0x0740000Eu,    /* bltz k0, +14 (EPC in kseg) */
+    0x00000000u,    /* nop */
+    0x401B6800u,    /* mfc0 k1, cause */
+    0x00000000u,    /* nop */
+    0x337B007Cu,    /* andi k1, k1, 0x7C */
+    0x3B7B0008u,    /* xori k1, k1, 8 */
+    0x1760000Bu,    /* bnez k1, +11 (not TLBL) */
+    0x00000000u,    /* nop */
+    0x401B4000u,    /* mfc0 k1, badvaddr */
+    0x00000000u,    /* nop */
+    0x177A0007u,    /* bne k1, k0, +7 (not a fetch's fault) */
+    0x00000000u,    /* nop */
+    0x40805000u,    /* mtc0 zero, EntryHi: a fetch's fault in kuseg (ASID 5's invalid page): ASID 0, again */
+    0x03400008u,    /* jr k0 */
+    0x42000010u,    /* rfe */
+    0x0260D021u,    /* addu k0, r19, zero: a user program's fetch from kseg0 (jr r30): on at the loop's end */
+    0x03400008u,    /* jr k0 */
+    0x42000010u,    /* rfe */
     0x401B6800u,    /* mfc0 k1, cause */
     0x00000000u,    /* nop */
     0x07600003u,    /* bltz k1, +3 (bd) */
@@ -518,19 +614,29 @@ int main(int argc, char **argv)
         put_word(0x4, 0);
         CODE_PA = below(2) ? 0x11000u : 0x11F00u;       /* (the second: blocks linked across a page, one page written) */
         s_spin = below(4) == 0;
+        s_spin_jr = (int)below(3);
         bool uncached = below(4) == 0;
         s_user = below(4) == 0;
-        s_code_va = s_user ? 0x00100000u | (CODE_PA & 0xFFFu) : (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
+        s_alt = s_user && below(2) == 0;
+        s_alt_inv = s_alt && below(1000) < 500;         /* (not below(2): its bit followed s_alt's) */
+        s_code_va = s_user ? USER_VA | (CODE_PA & 0xFFFu) : (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
         make_program();
         for (int k = 0; k < s_nprog; k++) {
             put_word(CODE_PA + 4u * (uint32_t)k, s_prog[k]);
+        }
+        if (s_alt) {                                    /* (the landings: jr r31; ASID 5's counts) */
+            put_word(LAND0_PA, enc_r(31, 0, 0, 0, 0x08));
+            put_word(LAND0_PA + 4, 0);
+            put_word(LAND5_PA, enc_r(31, 0, 0, 0, 0x08));
+            put_word(LAND5_PA + 4, enc_i(0x09, 28, 28, 1));        /* addiu gp, gp, 1 (a count nothing else writes) */
         }
         uint32_t code_va = s_code_va;
         /* (J/JAL's targets take the segment's top bits from the PC: kseg0's
            or kseg1's as the code's) */
         mips_reset(&s.cpu);
-        s.cpu.status = (s_user && below(2) ? 0 : MIPS_SR_CU0) | (s_user ? MIPS_SR_KUC : 0);   /* BEV off, interrupts
-                                                           off; user mode without CP0 half the time (CpU) */
+        s.cpu.status = (s_user && !s_alt && below(2) ? 0 : MIPS_SR_CU0) | (s_user ? MIPS_SR_KUC : 0);   /* BEV off,
+                                                           interrupts off; user mode without CP0 half the time
+                                                           (CpU), not with ASIDs changing */
         s.cpu.cause = 0;
         for (int i = 1; i < 32; i++) {
             uint32_t v = rnd();
@@ -544,16 +650,19 @@ int main(int argc, char **argv)
         s.cpu.r[16] = 0x80000000u | (DATA_PA + 0x100);
         s.cpu.r[17] = 0xA0000000u | (DATA_PA + 0x800);
         s.cpu.r[18] = 0x00400F80u;                      /* (a TLB page, then the read-only one: stores there fault) */
-        s.cpu.r[19] = code_va + 4u * BODY;              /* (the loop's end) */
+        s.cpu.r[19] = s_alt ? LAND_VA : code_va + 4u * BODY;     /* (the loop's end, or the landing) */
         s.cpu.r[20] = 3;
         s.cpu.r[21] = s_user ? 0x00200000u : 0xA0000000u | DEV_BASE;     /* (user mode: a TLB page, uncached) */
-        s.cpu.r[24] = 0xC0001F00u;                      /* (kseg2: a page, then one not mapped) */
+        s.cpu.r[24] = s_alt ? (LAND_VA & ~0xFFFu) | 0xF00u : 0xC0001F00u;    /* (kseg2: a page, then one not mapped;
+                                                           with the landing, its page: loads look its mapping up
+                                                           in the current ASID, stores fault, no D) */
         s.cpu.r[28] = 5u << 6;                          /* (an ASID for EntryHi) */
         s.cpu.r[29] = 0x00403000u;                      /* (the invalid page and an uncached one, both onto data the
                                                            D-cache holds through kseg0) */
         s.cpu.r[26] = s.cpu.r[27] = 0;
         s.cpu.r[25] = 2000;                             /* (the tight loop's passes) */
-        s.cpu.r[22] = code_va;                          /* (the body: overwritten through it) */
+        s.cpu.r[22] = code_va;                          /* (the body: overwritten through it; the JR spin's start) */
+        s.cpu.r[30] = s_user ? HOP_VA : (s.cpu.r[19] ^ 0x20000000u);     /* (kseg0 <-> kseg1: the same page) */
         s.cpu.r[23] = enc_i(0x09, src(), dst(), below(0x10000));     /* (an ADDIU to write there) */
         s.cpu.hi = rnd();
         s.cpu.lo = rnd();
@@ -573,8 +682,14 @@ int main(int argc, char **argv)
         s.cpu.tlb[3].hi = 0xC0001000u;
         s.cpu.tlb[3].lo = (DATA_PA + 0x8000) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
         for (int k = 0; k < 2; k++) {
-            s.cpu.tlb[4 + k].hi = s_user ? 0x00100000u + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
+            s.cpu.tlb[4 + k].hi = s_user ? USER_VA + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
             s.cpu.tlb[4 + k].lo = ((CODE_PA & ~0xFFFu) + 0x1000u * (uint32_t)k) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
+        }
+        if (s_alt) {                                    /* (the landing's page by ASID; no TLB writes then) */
+            s.cpu.tlb[8].hi = LAND_VA & ~0xFFFu;
+            s.cpu.tlb[8].lo = (LAND0_PA & ~0xFFFu) | MIPS_LO_V;
+            s.cpu.tlb[9].hi = (LAND_VA & ~0xFFFu) | 5u << 6;
+            s.cpu.tlb[9].lo = s_alt_inv ? LAND0_PA & ~0xFFFu : (LAND5_PA & ~0xFFFu) | MIPS_LO_V;
         }
         s.cpu.tlb[7].hi = 0x00403000u;
         s.cpu.tlb[7].lo = DATA_PA | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
@@ -603,6 +718,11 @@ int main(int argc, char **argv)
             bus_peek(NULL, pa, &s.cpu.ic.data[i]);
             s.cpu.ic.tag[i] = pa | 1;
         }
+        for (int k = 0; s_alt && k < 4 && s.cpu.ic.tag; k++) {             /* (the landings) */
+            uint32_t pa = (k < 2 ? LAND0_PA : LAND5_PA) + 4u * (uint32_t)(k & 1), i = (pa >> 2) & s.cpu.ic.mask;
+            bus_peek(NULL, pa, &s.cpu.ic.data[i]);
+            s.cpu.ic.tag[i] = pa | 1;
+        }
         s.dev_count = 0;
         s.dev_hash = 0;
         if (c == show) {
@@ -624,7 +744,7 @@ int main(int argc, char **argv)
         int ntr = 0;
         if (c == show) {                                /* (each instruction's PC and clock after it) */
             uint64_t end = s.cpu.clk + 200000;
-            while (s.cpu.clk < end && s.cpu.pc != code_va + 4u * (uint32_t)(s_nprog - 1) && ntr < 20000) {
+            while (s.cpu.clk < end && !at_stop(s.cpu.pc) && ntr < 20000) {
                 mips_run(&s.cpu, s.cpu.clk + 1);
                 tr[ntr].insns = s.cpu.insns - s_cpu0.insns;
                 tr[ntr].clk = s.cpu.clk;
@@ -632,7 +752,7 @@ int main(int argc, char **argv)
                 if (ntr <= 4) {
                     printf("interpreter: from clock %llx: after %d: PC %08x clock %llx, I-tag at 80010000 %08x\n",
                            (unsigned long long)s_cpu0.clk, ntr, s.cpu.pc, (unsigned long long)s.cpu.clk,
-                           s.cpu.ic.tag[(CODE_PA >> 2) & s.cpu.ic.mask]);
+                           s.cpu.ic.tag ? s.cpu.ic.tag[(CODE_PA >> 2) & s.cpu.ic.mask] : 0);    /* (none: the second half) */
                 }
             }
         } else {
@@ -652,7 +772,7 @@ int main(int argc, char **argv)
         if (c == show) {                                /* (block by block, against the interpreter's) */
             uint64_t end = s.cpu.clk + 200000;
             int k = 0, said = 0;
-            while (s.cpu.clk < end && s.cpu.pc != code_va + 4u * (uint32_t)(s_nprog - 1)) {
+            while (s.cpu.clk < end && !at_stop(s.cpu.pc)) {
                 uint32_t pc0 = s.cpu.pc;
                 uint64_t i0 = s.cpu.insns - s_cpu0.insns;
                 mips_run(&s.cpu, s.cpu.clk + 1);
@@ -671,8 +791,7 @@ int main(int argc, char **argv)
                back to the dispatcher at a slice's end (one block past it at
                most) */
             uint64_t end = s.cpu.clk + 200000, worst = 0;
-            uint32_t stop = code_va + 4u * (uint32_t)(s_nprog - 1);
-            while (s.cpu.clk < end && s.cpu.pc != stop) {
+            while (s.cpu.clk < end && !at_stop(s.cpu.pc)) {
                 uint64_t u = s.cpu.clk + 50 + below(250);
                 mips_run(&s.cpu, u);
                 if (s.cpu.clk > u && s.cpu.clk - u > worst) {
@@ -690,8 +809,9 @@ int main(int argc, char **argv)
         take(&b);
         blocks_all += s.cpu.jit->st.block_insns - blocks0;
         insns_all += b.insns - s_cpu0.insns;
-        if (a.pc != code_va + 4u * (uint32_t)(s_nprog - 1)) {
-            printf("case %d: the interpreter didn't reach the stop (PC %08x)\n", c, a.pc);
+        if (!at_stop(a.pc)) {
+            printf("case %d: the interpreter didn't reach the stop (PC %08x; Cause %08x, EPC %08x, BadVAddr %08x, EntryHi "
+                   "%08x, Status %08x)\n", c, a.pc, a.cause, a.epc, a.badvaddr, a.entryhi, a.status);
             failed++;
             continue;
         }
@@ -702,7 +822,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    char rep[256];
+    char rep[512];
     mips_jit_report(&s.cpu, rep, sizeof(rep));
     printf("%d cases, %d different; %.1f%% of the translated runs' instructions in blocks; slices overran their end by "
            "%llu clocks at most\n%s\n", cases, failed, insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0,
