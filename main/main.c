@@ -1083,11 +1083,18 @@ static bool console_command(const char *line)
         dsp56k_jit_stats_t st;
         dsp56k_jit_stats(s_dsp, &st);
         emu_console_printf("the DSP's translator: %u blocks made, %u flushes, %llu runs of them, %llu instructions (%llu "
-                           "by the core's code), %llu blocks gone on to from blocks, %llu SSI frames inside them; the "
-                           "countdowns passed: %llu, %llu turns\n", (unsigned)st.translations,
-                           (unsigned)st.flushes, (unsigned long long)st.runs, (unsigned long long)st.insns,
-                           (unsigned long long)st.helped, (unsigned long long)st.chained, (unsigned long long)st.frames,
-                           (unsigned long long)s_mach->cpu.wait.countdowns, (unsigned long long)s_mach->cpu.wait.turns);
+                           "by the core's code), %llu blocks gone on to from blocks, %llu SSI frames inside them\n",
+                           (unsigned)st.translations, (unsigned)st.flushes, (unsigned long long)st.runs,
+                           (unsigned long long)st.insns, (unsigned long long)st.helped, (unsigned long long)st.chained,
+                           (unsigned long long)st.frames);
+        const mips_wait_t *w = &s_mach->cpu.wait;
+        emu_console_printf("wait loops: %llu skips, %llu countdowns passed (%llu turns); checks without a skip: moved "
+                           "%llu, state %llu, no loop %llu, pass %llu, counts %llu, quiet %llu\n",
+                           (unsigned long long)w->skips, (unsigned long long)w->countdowns,
+                           (unsigned long long)w->turns, (unsigned long long)w->no[MIPS_WAIT_NO_MOVED],
+                           (unsigned long long)w->no[MIPS_WAIT_NO_STATE], (unsigned long long)w->no[MIPS_WAIT_NO_FIND],
+                           (unsigned long long)w->no[MIPS_WAIT_NO_PASS], (unsigned long long)w->no[MIPS_WAIT_NO_COUNTS],
+                           (unsigned long long)w->no[MIPS_WAIT_NO_QUIET]);
         return true;
     }
     if (line[0] == 'D' && (line[1] == 0 || line[1] == ' ')) {
