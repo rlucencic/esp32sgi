@@ -28,7 +28,8 @@
 #define S2_REG  18                                      /* (rv.h's S2: a linked slot's addi s2, s2, done) */
 
 #ifdef ESP_PLATFORM
-#include "esp_cache.h"
+#include "hal/cache_ll.h"
+#include "esp_private/esp_cache_private.h"
 #else
 uint32_t rvsim_call2(uint32_t entry, uint32_t a0, uint32_t a1);
 void rvsim_arena(const void *base, size_t size);
@@ -95,13 +96,21 @@ bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
     return true;
 }
 
-/* Code written through the data cache, run through the instruction cache */
+/* Code written through the data cache, run through the instruction cache.
+ * The P4's L2 cache holds PSRAM's code and data alike, so the L1 D-cache's
+ * lines written back into it and the L1 I-caches' dropped are enough
+ * (esp_cache_msync() also wrote the L2's lines out to PSRAM and dropped
+ * them, so a new block came back from PSRAM: two critical sections a
+ * sync, ~7% of the Tab5's core 1 while a program starts). Under the cache
+ * operations' lock, which core 0's syncs take too */
 static void sync_code(void *p, size_t n)
 {
 #ifdef ESP_PLATFORM
     uintptr_t lo = (uintptr_t)p & ~(uintptr_t)127, hi = ((uintptr_t)p + n + 127) & ~(uintptr_t)127;
-    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
-    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_TYPE_INST);
+    esp_cache_sync_ops_enter_critical_section();
+    cache_ll_l1_writeback_dcache_addr(CACHE_LL_ID_ALL, (uint32_t)lo, (uint32_t)(hi - lo));
+    cache_ll_l1_invalidate_icache_addr(CACHE_LL_ID_ALL, (uint32_t)lo, (uint32_t)(hi - lo));
+    esp_cache_sync_ops_exit_critical_section();
 #else
     (void)p;
     (void)n;
@@ -267,6 +276,7 @@ void mips_jit_run(mips_t *m)
     mips_jit_t *j = m->jit;
     unsigned tick = 0;
     uint32_t pend_slot = 0, pend_target = 0, pend_done = 0;     /* the last exit, if it can be linked */
+    uint32_t pend_flushes = 0;                          /* (the flushes then: its slot's code gone since if more) */
     uint32_t pend_jr = 0;                               /* (... or a JR's target the table didn't have) */
     while (m->clk < m->until) {
         uint32_t link_slot = pend_slot, jr_target = pend_jr;
@@ -312,7 +322,7 @@ void mips_jit_run(mips_t *m)
             m->r[m->ld_reg] = m->ld_val;
             m->ld_reg = 0;
         }
-        if (link_slot && b->va == pend_target && !linked(link_slot, pend_done)) {
+        if (link_slot && pend_flushes == j->st.flushes && b->va == pend_target && !linked(link_slot, pend_done)) {
             jit_rv_link(link_slot, pend_done, b->entry);    /* (the last exit straight to this block from now on) */
             sync_code((void *)(uintptr_t)link_slot, 12);
             j->st.links++;
@@ -332,6 +342,7 @@ void mips_jit_run(mips_t *m)
         bool looped = false;
         if (rec[1] & JIT_LINKABLE) {
             pend_slot = rec[1] & JIT_SLOT_WORD ? rec[2] : (uint32_t)(uintptr_t)rec - 16;
+            pend_flushes = j->st.flushes;
             pend_target = rec[0];
             pend_done = rec[1] & JIT_DONE;
             looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */

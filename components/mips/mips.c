@@ -497,6 +497,31 @@ static bool refill(mips_t *m, mips_cache_t *c, uint32_t pa, bool fetch, uint32_t
 {
     uint32_t want = pa & ~3u;
     uint32_t base = pa & ~(c->block * 4 - 1);
+#ifdef MIPS_JIT
+    /* the bus's RAM read straight (mips.h: a fetch or read there is its
+       bytes and ram_read_wait clocks; units of a page at least): the
+       interpreter's refills behind the translator, ~5% of the Tab5's core
+       1 through the bus's callbacks while a program starts */
+    const mips_bus_t *bus = &m->bus;
+    if (bus->ram && bus->ram_shift - 12u < 20u && (base >> bus->ram_shift) < bus->ram_units) {
+        const uint8_t *u = bus->ram[base >> bus->ram_shift];
+        if (u) {
+            const uint8_t *p = u + (base & ((1u << bus->ram_shift) - 1));
+            for (uint32_t k = 0; k < c->block; k++, p += 4) {
+                uint32_t a = base + 4 * k;
+                uint32_t w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+                uint32_t i = (a >> 2) & c->mask;
+                c->tag[i] = a | 1;
+                c->data[i] = w;
+                if (a == want) {
+                    *word = w;
+                }
+            }
+            m->clk += c->block * bus->ram_read_wait;
+            return true;
+        }
+    }
+#endif
     for (uint32_t k = 0; k < c->block; k++) {
         uint32_t a = base + 4 * k, w;
         int err = fetch ? m->bus.fetch(m->bus.ctx, a, &w) : m->bus.read(m->bus.ctx, a, 4, &w);
