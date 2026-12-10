@@ -47,10 +47,16 @@ typedef struct {
     uint32_t unused;
 } jit_jr_t;
 
+/* In a block's reads0: the wait check found no loop starting at it (no
+   branch back within MIPS_WAIT_MAX instructions: its code's, so until the
+   block goes); the dispatcher's checks there are left out (2026-12-10) */
+#define JIT_NO_WAIT 1u
+
 typedef struct jit_block {
     uint32_t va, pa;                    /* its first instruction */
     uint32_t entry;                     /* its code */
-    uint32_t reads0;                    /* the registers its first instruction reads (a load in flight) */
+    uint32_t reads0;                    /* the registers its first instruction reads (a load in flight),
+                                           and r0's bit (never a load's) JIT_NO_WAIT */
     uint16_t hnext, pnext;              /* the bucket's next (VA), the page bucket's (PA): 1 + its index in
                                            blocks, 0 none (20 bytes a block: 18,432 in 360 KB of PSRAM) */
 } jit_block_t;

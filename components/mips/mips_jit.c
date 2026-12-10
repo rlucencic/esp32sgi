@@ -217,7 +217,7 @@ static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa
     b->va = va;
     b->pa = pa;
     b->entry = entry;
-    b->reads0 = reads0;
+    b->reads0 = reads0 & ~JIT_NO_WAIT;
     uint32_t h = hash_va(va), hp = hash_page(pa);
     b->hnext = j->hash[h];
     j->hash[h] = me;
@@ -262,6 +262,14 @@ static void interp_run(mips_t *m, unsigned *tick)
             break;
         }
     }
+}
+
+/* The block at the PC, if there is one */
+static jit_block_t *block_at(mips_t *m, mips_jit_t *j)
+{
+    uint32_t pa;
+    bool cached;
+    return !(m->pc & 3) && mips_jit_fetch_pa(m, m->pc, &pa, &cached) ? lookup(j, m->pc, pa) : NULL;
 }
 
 static inline uint32_t enter(mips_jit_t *j, mips_t *m, uint32_t entry)
@@ -365,14 +373,29 @@ void mips_jit_run(mips_t *m)
         m->insns += done;
         j->st.blocks_run++;
         j->st.block_insns += done;
-        if (looped && m->wait_skip && m->bus.peek && !j->exact) {
+        if (j->exact) {
+            wait_tick(m, &tick, done);
+        } else if (looped && m->wait_skip && m->bus.peek) {
             /* a chain ran out of time without leaving translated code: a loop,
                likely a wait (IRIX's idle loop is two linked blocks), so the
-               check at once, not after the rest of MIPS_WAIT_EVERY */
-            m->wait.near = m->pc;
-            tick = MIPS_WAIT_EVERY;
+               check at once, not after the rest of MIPS_WAIT_EVERY; but not
+               where it found no loop before (a long chain runs out of time in
+               straight code too: the same blocks scanned again and again) */
+            jit_block_t *t = block_at(m, j);
+            if (!t || !(t->reads0 & JIT_NO_WAIT)) {
+                uint64_t none = m->wait.no[MIPS_WAIT_NO_FIND];
+                m->wait.near = m->pc;
+                tick = MIPS_WAIT_EVERY;
+                wait_tick(m, &tick, done);
+                if (t && m->wait.no[MIPS_WAIT_NO_FIND] != none) {
+                    t->reads0 |= JIT_NO_WAIT;
+                }
+            }
         }
-        wait_tick(m, &tick, done);
+        /* (else no check: a loop the check can pass has only branches and J,
+           all linked once translated, so it runs as such a chain; the checks
+           after other chains, and the scans repeated at the same blocks, were
+           ~7% of the Tab5's core 1 at a play's start, 2026-12-10) */
     }
 }
 
