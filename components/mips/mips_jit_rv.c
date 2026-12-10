@@ -1186,6 +1186,8 @@ static void emit_clk_add(uint32_t n)
    halfword merged on a hit; its data host-order words, so the lane of byte
    k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
    word too); back to ra + 8. t0-t4 used */
+static void emit_bswap(int rd, int rs, int tmp, int mask);
+
 static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
 {
     int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
@@ -1227,12 +1229,22 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
     rv_slli(R, T3, T1, sh);                             /* (RAM: the unit's bytes + pa's offset in it) */
     rv_srli(R, T3, T3, sh);
     rv_add(R, T2, T2, T3);
-    for (int b = size - 1; b >= 0; b--) {
-        if (b == size - 1) {
-            rv_sb(R, A2, b, T2);
-        } else {
-            rv_srli(R, T3, A2, 8 * (size - 1 - b));
-            rv_sb(R, T3, b, T2);
+    if (size == 4) {
+        /* one store of the word's bytes reversed (an aligned word in an
+           aligned unit): its four byte stores, into a line the P4's caches
+           often miss, stalled on each other (2026-12-10: ~5% of the Tab5's
+           core 1 at a play's start) */
+        rv_li(R, T0, 0xFF00u);
+        emit_bswap(T3, A2, T4, T0);
+        rv_sw(R, T3, 0, T2);
+    } else {
+        for (int b = size - 1; b >= 0; b--) {
+            if (b == size - 1) {
+                rv_sb(R, A2, b, T2);
+            } else {
+                rv_srli(R, T3, A2, 8 * (size - 1 - b));
+                rv_sb(R, T3, b, T2);
+            }
         }
     }
     if (bus->ram_last) {
