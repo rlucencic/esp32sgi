@@ -72,6 +72,7 @@ enum {
 #define MIPS_TLB_ENTRIES    64
 #define MIPS_TLB_WIRED      8           /* Random never picks entries 0-7 */
 #define MIPS_TLB_CACHE      256         /* mips_t's table of recent lookups */
+#define MIPS_TLB_BUCKETS    64          /* mips_t's index of the entries by VPN */
 #define MIPS_LO_N       0x00000800u     /* non-cacheable */
 #define MIPS_LO_D       0x00000400u     /* dirty: writable */
 #define MIPS_LO_V       0x00000200u     /* valid */
@@ -259,6 +260,13 @@ typedef struct mips {
        within a 12-bit offset) */
     uint32_t tlbc_key[MIPS_TLB_CACHE];  /* VPN | ASID (bits 0-5 clear; 1: empty) */
     uint32_t tlbc_lo[MIPS_TLB_CACHE];
+    /* The TLB's entries by VPN (an index, no state the CPU shows): entry e
+       is bit e & 31 of word 2 * b + (e >> 5), b its VPN's bucket; TLBWI and
+       TLBWR keep it, mips_tlb_changed() makes it again from tlb[]. A search
+       compares only the entries its VPN's bucket names, in their order
+       (since 2026-12-10: the 64-entry scan was ~5% of the Tab5's core 1 at a
+       play's start). (After the recent lookups: the same reason) */
+    uint32_t tlb_vpn[2 * MIPS_TLB_BUCKETS];
 } mips_t;
 
 /* The bytes the caches need (the machine provides them, aligned to 4) */

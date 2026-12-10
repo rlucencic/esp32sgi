@@ -252,6 +252,35 @@ static inline bool tlb_match(const mips_t *m, int e, uint32_t vpn, uint32_t asid
     return (hi & 0xFFFFF000u) == vpn && ((m->tlb[e].lo & MIPS_LO_G) || (hi & HI_ASID) == asid);
 }
 
+/* The entries by VPN (mips.h's tlb_vpn): a VPN's two words of entries.
+   Only entries with the VPN can match it, so a search over its bucket's
+   entries in order finds what the scan of all 64 found */
+_Static_assert(MIPS_TLB_ENTRIES == 64, "tlb_vpn: two words a bucket");
+
+static inline uint32_t *tlb_bucket(mips_t *m, uint32_t vpn)
+{
+    return &m->tlb_vpn[2 * (((vpn >> 12) ^ (vpn >> 18)) & (MIPS_TLB_BUCKETS - 1))];
+}
+
+/* Entry e into its VPN's bucket, or out of it */
+static inline void tlb_vpn_mark(mips_t *m, int e, bool in)
+{
+    uint32_t *w = &tlb_bucket(m, m->tlb[e].hi & 0xFFFFF000u)[e >> 5], bit = 1u << (e & 31);
+    *w = in ? *w | bit : *w & ~bit;
+}
+
+/* x's lowest set bit (x not 0): the P4 has no ctz, and libgcc's
+   __ctzsi2 would run from flash */
+static const uint8_t s_debruijn[32] = {
+    0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8,
+    31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6, 11, 5, 10, 9
+};
+
+static inline int lowest_bit(uint32_t x)
+{
+    return s_debruijn[((x & -x) * 0x077CB531u) >> 27];
+}
+
 /* Every entry compared: two matches shut the TLB down ([R30xx] ch. 6: a
  * translation or a probe of such an address); the entry, or -1. Two
  * entries alike in every bit count as one (ours, 2026-12-05): IRIX 5.3
@@ -265,8 +294,13 @@ static inline bool tlb_match(const mips_t *m, int e, uint32_t vpn, uint32_t asid
 static int tlb_search(mips_t *m, uint32_t vpn, uint32_t asid)
 {
     int found = -1;
-    for (int e = 0; e < MIPS_TLB_ENTRIES; e++) {
-        if (tlb_match(m, e, vpn, asid)) {
+    const uint32_t *bucket = tlb_bucket(m, vpn);
+    for (int h = 0; h < 2; h++) {
+        for (uint32_t b = bucket[h]; b; b &= b - 1) {
+            int e = 32 * h + lowest_bit(b);
+            if (!tlb_match(m, e, vpn, asid)) {
+                continue;
+            }
             if (found >= 0 && m->tlb[e].hi == m->tlb[found].hi && m->tlb[e].lo == m->tlb[found].lo) {
                 continue;                               /* (the same mapping twice) */
             }
@@ -302,6 +336,10 @@ void mips_tlb_changed(mips_t *m)
 {
     for (int i = 0; i < MIPS_TLB_CACHE; i++) {
         m->tlbc_key[i] = 1;
+    }
+    memset(m->tlb_vpn, 0, sizeof(m->tlb_vpn));         /* (the index made again: tlb[] written directly) */
+    for (int e = 0; e < MIPS_TLB_ENTRIES; e++) {
+        tlb_vpn_mark(m, e, true);
     }
 }
 
@@ -421,12 +459,16 @@ static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cac
     uint32_t vpn = va & 0xFFFFF000u, asid = m->entryhi & HI_ASID, lo;
     if (!tlbc_get(m, vpn, asid, &lo)) {
         int e = -1;
-        for (int i = 0; i < MIPS_TLB_ENTRIES; i++) {
-            if (tlb_match(m, i, vpn, asid)) {
-                if (e >= 0 && (m->tlb[i].hi != m->tlb[e].hi || m->tlb[i].lo != m->tlb[e].lo)) {
-                    return false;
+        const uint32_t *bucket = tlb_bucket((mips_t *)m, vpn);
+        for (int h = 0; h < 2; h++) {
+            for (uint32_t b = bucket[h]; b; b &= b - 1) {
+                int i = 32 * h + lowest_bit(b);
+                if (tlb_match(m, i, vpn, asid)) {
+                    if (e >= 0 && (m->tlb[i].hi != m->tlb[e].hi || m->tlb[i].lo != m->tlb[e].lo)) {
+                        return false;
+                    }
+                    e = i;
                 }
-                e = i;
             }
         }
         if (e < 0) {
@@ -720,8 +762,10 @@ static void tlb_op(mips_t *m, uint32_t fn)
     case 0x06: {                        /* TLBWR */
         int e = fn == 0x02 ? (int)((m->index >> 8) & 63) : (int)mips_random(m);
         m->tlbc_key[tlbc_slot(m->tlb[e].hi & 0xFFFFF000u)] = 1;   /* (its old mapping) */
+        tlb_vpn_mark(m, e, false);                                  /* (out of its old VPN's bucket) */
         m->tlb[e].hi = m->entryhi & HI_MASK;
         m->tlb[e].lo = m->entrylo & LO_MASK;
+        tlb_vpn_mark(m, e, true);
         m->tlbc_key[tlbc_slot(m->entryhi & 0xFFFFF000u)] = 1;     /* (a duplicate it makes: the full compare) */
         break;
     }
