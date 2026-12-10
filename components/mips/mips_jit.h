@@ -15,9 +15,9 @@ typedef struct mips_jit mips_jit_t;
 #define JIT_HEAT        4096            /* the heat counters (VA) */
 #define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
 #ifndef JIT_BLOCKS
-#define JIT_BLOCKS      18432           /* blocks at most (then everything is dropped; the arena's room
-                                           usually runs out first: 2 MB held ~13,000, the Tab5's 2.56 MB
-                                           ~17,000) */
+#define JIT_BLOCKS      24576           /* blocks at most (then everything is dropped; the arena's room
+                                           usually runs out first: 2 MB held ~13,000, 2.56 MB ~17,000,
+                                           the Tab5's 3.5 MB ~23,000) */
 #endif
 #if JIT_BLOCKS > 65535
 #error "jit_block_t's links are 16 bits"

@@ -161,16 +161,19 @@ static void reserve_memory(void)
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
-    /* the translating core: its code in 2.56 MB of PSRAM (2 or 1 MB if
-       that's all there is), aligned to the cache line. Since 2026-12-10
+    /* the translating core: its code in 3.5 MB of PSRAM (2.56, 2 or 1 MB
+       if that's all there is), aligned to the cache line. Since 2026-12-10
        2.56 MB instead of 2: IRIX's working set at the desktop didn't fit,
        and the whole arena was dropped and translated again at every
        `sfplay` (the host's desktop: 3 MB stops that, 2.5 MB halves it);
        what the PSRAM left after Start (650 KB), the DSP translator's
-       room (512 -> 320 KB) and the blocks' smaller records allow */
+       room (512 -> 320 KB) and the blocks' smaller records allow. 3.5 MB
+       since the same day, LG1's copies 1.15 MB smaller (their pop-up planes
+       packed): 2.56 MB flushed every ~7 plays, the working set translated
+       again after a flush (~16,000 blocks) nearly filling it */
     s_jit_state = heap_caps_malloc(mips_jit_state_bytes(), MALLOC_CAP_SPIRAM);
-    static const uint32_t arena_kb[] = { 2624, 2048, 1024 };
-    for (int k = 0; k < 3 && !s_jit_arena; k++) {
+    static const uint32_t arena_kb[] = { 3584, 2624, 2048, 1024 };
+    for (int k = 0; k < (int)(sizeof(arena_kb) / sizeof(arena_kb[0])) && !s_jit_arena; k++) {
         s_jit_arena = heap_caps_aligned_alloc(128, arena_kb[k] << 10, MALLOC_CAP_SPIRAM);
         s_jit_arena_bytes = s_jit_arena ? arena_kb[k] << 10 : 0;
     }

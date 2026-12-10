@@ -1435,16 +1435,107 @@ static void test_lg1_frame_planes(void)
             continue;                                   /* (two drawings before a retrace now and then) */
         }
         lg1_vblank(&g);
-        const lg1_frame_t *f = &g.frame[g.frame_state & 3];
-        if (memcmp(f->vram, g.vram, LG1_WIDTH * LG1_HEIGHT) || memcmp(f->aux, g.aux, LG1_WIDTH * LG1_HEIGHT)) {
+        lg1_frame_t *f = &g.frame[g.frame_state & 3];
+        int differ = memcmp(f->vram, g.vram, LG1_WIDTH * LG1_HEIGHT) != 0;
+        for (int y = 0; y < LG1_HEIGHT && !differ; y++) {   /* (the pop-up planes packed, the rows' flags) */
+            int any = 0;
+            for (int x = 0; x < LG1_WIDTH; x++) {
+                int pup = g.aux[y * LG1_WIDTH + x] & 3;
+                any |= pup;
+                differ |= ((f->pup[y * LG1_PUP_ROW + x / 4] >> (2 * (x & 3))) & 3) != pup;
+            }
+            differ |= !f->pup_any[y] != !any;
+        }
+        if (differ) {
             if (bad++ < 3) {
                 printf("  copy after fill %d (planes %u, %u,%u %ux%u) differs\n", n, plane, x0, y0, w, h);
             }
             memcpy(f->vram, g.vram, LG1_WIDTH * LG1_HEIGHT);
-            memcpy(f->aux, g.aux, LG1_WIDTH * LG1_HEIGHT);
+            for (int y = 0; y < LG1_HEIGHT; y++) {
+                f->pup_any[y] = 0;
+                for (int x = 0; x < LG1_WIDTH; x += 4) {
+                    const uint8_t *a = &g.aux[y * LG1_WIDTH + x];
+                    f->pup[y * LG1_PUP_ROW + x / 4] = (uint8_t)((a[0] & 3) | (a[1] & 3) << 2 | (a[2] & 3) << 4 |
+                                                                (a[3] & 3) << 6);
+                    f->pup_any[y] |= f->pup[y * LG1_PUP_ROW + x / 4];
+                }
+            }
         }
     }
     CHECK("LG1: the presenter's copies take the planes drawn, 200 random fills", bad, 0);
+    free(mem);
+    free(fmem);
+}
+
+/* A copy shows what the board does: every row rendered from the latest copy
+ * (its pop-up planes packed) the same as from the board itself, after
+ * random fills of the colour, pop-up and clip ID planes, with display IDs
+ * off and on (a row of pop-up pixels, rows without) */
+static void test_lg1_frame_render(void)
+{
+    static lg1_t g;
+    uint8_t *mem = malloc(LG1_MEM_BYTES), *fmem = malloc(LG1_FRAME_BYTES);
+    static uint16_t live[LG1_WIDTH], copy[LG1_WIDTH];
+    lg1_init(&g, mem, NULL, NULL);
+    lg1_write(&g, 0x47EC, 4, 6);                        /* the video on (VC1 system control) */
+    lg1_write(&g, 0x47F0, 4, 0x04);
+    lg1_write(&g, 0x4FF0, 4, 0x04);
+    uint32_t r = 4242;
+    for (int i = 0; i < 1024 + 16; i++) {
+        g.pal565[i] = (uint16_t)aux_rnd(&r);
+    }
+    for (int i = 0; i < (int)sizeof(g.vc1_xmap); i++) {
+        g.vc1_xmap[i] = (uint8_t)aux_rnd(&r);           /* (the DIDs' modes) */
+    }
+    for (int i = 0; i < LG1_VC1_RAM; i++) {
+        g.vc1_ram[i] = (uint8_t)aux_rnd(&r);            /* (DID tables: random runs along the rows) */
+    }
+    g.vc1_ram_ver++;
+    g.pal_ver++;
+    for (int i = 0; i < LG1_WIDTH * LG1_VRAM_ROWS; i++) {
+        g.vram[i] = (uint8_t)aux_rnd(&r);
+        g.aux[i] = (uint8_t)(aux_rnd(&r) % 7 ? aux_rnd(&r) & 0x0C : aux_rnd(&r) & 0x0F);    /* (pop-up pixels few) */
+    }
+    for (int y = 100; y < 140; y++) {
+        for (int x = 0; x < LG1_WIDTH; x++) {
+            g.aux[y * LG1_WIDTH + x] &= 0x0C;           /* (rows without pop-up pixels) */
+        }
+    }
+    lg1_frames(&g, fmem);
+    int bad = 0, rows_pup = 0, rows_none = 0;
+    for (int n = 0; n < 40; n++) {
+        uint32_t plane = 1 + aux_rnd(&r) % 3, x0 = aux_rnd(&r) % 1024, y0 = aux_rnd(&r) % 768;
+        uint32_t w = aux_rnd(&r) % 300, h = aux_rnd(&r) % 200;
+        lg1_w(&g, 0x47A8, plane << 29);
+        lg1_w(&g, 0x47FC, 0x08000800u);
+        lg1_w(&g, 0x08, 0xFF0000u | 3u << 24);
+        lg1_w(&g, 0x0C, x0);
+        lg1_w(&g, 0x1C, y0);
+        lg1_w(&g, 0x84, x0 + w);
+        lg1_w(&g, 0x88, y0 + h);
+        lg1_w(&g, 0x38, aux_rnd(&r) & 0xFF);
+        lg1_w(&g, 0x00, 0x329u);
+        lg1_read(&g, 0x800, 4);                         /* GO */
+        g.vc1_sysctl = (uint8_t)(n & 1 ? g.vc1_sysctl | 0x08 : g.vc1_sysctl & ~0x08);   /* (DIDs on, off) */
+        lg1_vblank(&g);
+        lg1_signature(&g);
+        for (int y = 0; y < LG1_HEIGHT; y++) {
+            memset(copy, 0x55, sizeof(copy));
+            memset(live, 0xAA, sizeof(live));
+            lg1_render_line(&g, y, copy);
+            g.framed = false;
+            lg1_render_line(&g, y, live);
+            g.framed = true;
+            if (memcmp(copy, live, sizeof(live)) && bad++ < 3) {
+                printf("  row %d after fill %d differs\n", y, n);
+            }
+            const lg1_frame_t *f = &g.frame[(g.frame_state >> 2) & 3];
+            rows_pup += f->pup_any[y] != 0;
+            rows_none += f->pup_any[y] == 0;
+        }
+    }
+    CHECK("LG1: rows rendered from a copy as from the board, 40 random fills", bad, 0);
+    CHECK("LG1: ... rows with pop-up pixels and rows without among them", rows_pup > 1000 && rows_none > 1000, 1);
     free(mem);
     free(fmem);
 }
@@ -1788,6 +1879,7 @@ int main(void)
     test_lg1_frames();
     test_lg1_aux_fast();
     test_lg1_frame_planes();
+    test_lg1_frame_render();
     printf("chips: %d checks, %d failed\n", s_checks, s_failed);
     return s_failed ? 1 : 0;
 }

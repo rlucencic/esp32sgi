@@ -52,12 +52,18 @@
  */
 #define LG1_MEM_BYTES   (2 * LG1_WIDTH * LG1_VRAM_ROWS + LG1_VC1_RAM)
 /* The memory lg1_frames() takes: two copies of the shown picture (its rows'
- * colour, pop-up and clip ID planes, the VC1's RAM) */
-#define LG1_FRAME_BYTES (2 * (2 * LG1_WIDTH * LG1_HEIGHT + LG1_VC1_RAM))
+ * colour planes, their pop-up planes at 2 bits a pixel, the VC1's RAM; the
+ * clip ID planes aren't shown: 1.9 MB instead of 3.1 since 2026-12-10, the
+ * room the Tab5's translator needed) */
+#define LG1_PUP_ROW     (LG1_WIDTH / 4)
+#define LG1_FRAME_BYTES (2 * (LG1_WIDTH * LG1_HEIGHT + LG1_PUP_ROW * LG1_HEIGHT + LG1_VC1_RAM))
 
 /* A copy of the shown picture as a retrace left it (lg1_frames()) */
 typedef struct {
-    uint8_t *vram, *aux, *vc1_ram;  /* the shown rows (in lg1_frames()' memory) and the VC1's RAM */
+    uint8_t *vram, *pup, *vc1_ram;  /* the shown rows (in lg1_frames()' memory): their colour planes,
+                                       their pop-up planes (pixel x in bits 2(x & 3) + 1:2(x & 3) of
+                                       byte x / 4 of a row's LG1_PUP_ROW), and the VC1's RAM */
+    uint8_t pup_any[LG1_HEIGHT];    /* a row has pop-up pixels (most have none) */
     uint8_t vc1_reg[128], xmap[128];
     uint16_t pal565[1024 + 16];
     uint8_t dac_mask, sysctl;

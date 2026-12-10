@@ -1447,6 +1447,7 @@ void lg1_init(lg1_t *g, uint8_t *mem, void (*log)(void *ctx, const char *text), 
 /* The picture's state, live or a copy's */
 typedef struct {
     const uint8_t *vram, *aux, *vc1_ram, *vc1_reg, *xmap;
+    const uint8_t *pup, *pup_any;       /* (a copy's: its pop-up planes packed; aux NULL) */
     const uint16_t *pal565;
     uint8_t dac_mask, sysctl;
 } view_t;
@@ -1455,6 +1456,7 @@ static void live_view(const lg1_t *g, view_t *v)
 {
     v->vram = g->vram;
     v->aux = g->aux;
+    v->pup = v->pup_any = NULL;
     v->vc1_ram = g->vc1_ram;
     v->vc1_reg = g->vc1_reg;
     v->xmap = g->vc1_xmap;
@@ -1466,7 +1468,9 @@ static void live_view(const lg1_t *g, view_t *v)
 static void frame_view(const lg1_frame_t *f, view_t *v)
 {
     v->vram = f->vram;
-    v->aux = f->aux;
+    v->aux = NULL;
+    v->pup = f->pup;
+    v->pup_any = f->pup_any;
     v->vc1_ram = f->vc1_ram;
     v->vc1_reg = f->vc1_reg;
     v->xmap = f->xmap;
@@ -1482,6 +1486,19 @@ static void frame_view(const lg1_frame_t *f, view_t *v)
 static uint32_t live_signature(const lg1_t *g)
 {
     return g->pixels * 2654435761u ^ g->pal_ver * 40503u ^ g->vc1_sysctl ^ g->cursor_ver * 0x9E3779B9u;
+}
+
+/* A row's pop-up planes (each aux byte's bits 1:0) packed for a copy
+   (lg1_frame_t's pup); whether any pixel has one */
+static bool pack_pup(uint8_t *dst, const uint8_t *aux)
+{
+    uint8_t any = 0;
+    for (int i = 0; i < LG1_PUP_ROW; i++, aux += 4) {
+        uint8_t b = (uint8_t)((aux[0] & 3) | (aux[1] & 3) << 2 | (aux[2] & 3) << 4 | (aux[3] & 3) << 6);
+        dst[i] = b;
+        any |= b;
+    }
+    return any != 0;
 }
 
 /* A copy of the picture (on the emulation's side, at a retrace) */
@@ -1502,7 +1519,7 @@ static void frame_copy(lg1_t *g)
                 memcpy(f->vram + y * LG1_WIDTH, g->vram + y * LG1_WIDTH, LG1_WIDTH);
             }
             if (av != f->aux_ver[y]) {
-                memcpy(f->aux + y * LG1_WIDTH, g->aux + y * LG1_WIDTH, LG1_WIDTH);
+                f->pup_any[y] = pack_pup(f->pup + y * LG1_PUP_ROW, g->aux + y * LG1_WIDTH);
             }
             f->row_ver[y] = lv;
             f->aux_ver[y] = av;
@@ -1534,8 +1551,9 @@ void lg1_frames(lg1_t *g, uint8_t *mem)
         uint8_t *m = mem + (size_t)i * (LG1_FRAME_BYTES / 2);
         memset(m, 0, LG1_FRAME_BYTES / 2);
         f->vram = m;
-        f->aux = m + LG1_WIDTH * LG1_HEIGHT;
-        f->vc1_ram = m + 2 * LG1_WIDTH * LG1_HEIGHT;
+        f->pup = m + LG1_WIDTH * LG1_HEIGHT;
+        f->vc1_ram = f->pup + LG1_PUP_ROW * LG1_HEIGHT;
+        memset(f->pup_any, 0, sizeof(f->pup_any));
         for (int y = 0; y < LG1_HEIGHT; y++) {          /* (every row's planes copied the first time) */
             f->aux_ver[y] = g->aux_ver[y] - 1;
             f->row_ver[y] = g->line_ver[y] - 2;
@@ -1639,19 +1657,33 @@ void lg1_render_line(lg1_t *g, int y, uint16_t *dst)
        0x20 | c: where the X server keeps the pop-up menus' colours and the
        cursor's (red 0x21, white 0x22 for its arrow), never touching the
        Bt479's overlay colours (ours, from that) */
-    const uint8_t *p = &v.vram[y * LG1_WIDTH], *o = &v.aux[y * LG1_WIDTH];
+    const uint8_t *p = &v.vram[y * LG1_WIDTH];
+    const uint8_t *o = v.aux ? &v.aux[y * LG1_WIDTH] : NULL;                     /* (live) */
+    const uint8_t *q = v.pup && v.pup_any[y] ? &v.pup[y * LG1_PUP_ROW] : NULL;  /* (a copy's, packed) */
     const uint16_t *seg3 = &v.pal565[0x300];
     uint8_t m = v.dac_mask;
     int xs[32];
     uint8_t modes[32];
     int n = did_runs(&v, y, xs, modes, 32);
     for (int k = 0; k < n; k++) {
-        int x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
+        int x0 = xs[k], x1 = k + 1 < n ? xs[k + 1] : LG1_WIDTH;
+        x1 = x1 < LG1_WIDTH ? x1 : LG1_WIDTH;
         uint8_t mode = modes[k];
         const uint16_t *pal = &v.pal565[((mode >> 2) & 3) << 8];
-        for (int x = xs[k]; x < x1 && x < LG1_WIDTH; x++) {
-            uint8_t pup = o[x] & 3;
-            dst[x] = pup ? seg3[0x10 | pup] : pal[did_index(mode, p[x]) & m];
+        if (o) {
+            for (int x = x0; x < x1; x++) {
+                uint8_t pup = o[x] & 3;
+                dst[x] = pup ? seg3[0x10 | pup] : pal[did_index(mode, p[x]) & m];
+            }
+        } else if (q) {
+            for (int x = x0; x < x1; x++) {
+                uint8_t pup = (q[x >> 2] >> (2 * (x & 3))) & 3;
+                dst[x] = pup ? seg3[0x10 | pup] : pal[did_index(mode, p[x]) & m];
+            }
+        } else {
+            for (int x = x0; x < x1; x++) {             /* (a copy's row without pop-up pixels: most) */
+                dst[x] = pal[did_index(mode, p[x]) & m];
+            }
         }
     }
     if (v.sysctl & 0x20) {                              /* (the cursor shown: cursor_on()) */
