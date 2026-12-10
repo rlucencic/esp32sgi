@@ -64,7 +64,7 @@ static dsp56k_t *s_dsp;                 /* the DSP56001 (internal RAM if it fits
 static int16_t *s_dsp_audio;
 static uint32_t *s_dsp_ops;                     /* its decoded instructions (256 KB, PSRAM) */
 static void *s_dsp_jit, *s_dsp_jit_code;        /* its translator's state and code (PSRAM) */
-#define DSP_JIT_CODE    (512u * 1024)
+#define DSP_JIT_CODE    (320u * 1024)          /* (hdsp.lod playing: ~210 KB of blocks; 512 KB until 2026-12-10) */
 static bool s_running;
 static volatile bool s_hold;            /* the console's H: the emulation held between frames */
 static uint32_t s_frame_rem;
@@ -161,14 +161,20 @@ static void reserve_memory(void)
     s_gfx = heap_caps_malloc(sizeof(*s_gfx), MALLOC_CAP_SPIRAM);
     s_gfx_mem = heap_caps_malloc(LG1_MEM_BYTES, MALLOC_CAP_SPIRAM);
     s_gfx_frames = heap_caps_malloc(LG1_FRAME_BYTES, MALLOC_CAP_SPIRAM);
-    /* the translating core: its code in 2 MB of PSRAM (1 MB if that's all
-       there is), aligned to the cache line (esp_cache_msync()) */
+    /* the translating core: its code in 2.56 MB of PSRAM (2 or 1 MB if
+       that's all there is), aligned to the cache line. Since 2026-12-10
+       2.56 MB instead of 2: IRIX's working set at the desktop didn't fit,
+       and the whole arena was dropped and translated again at every
+       `sfplay` (the host's desktop: 3 MB stops that, 2.5 MB halves it);
+       what the PSRAM left after Start (650 KB), the DSP translator's
+       room (512 -> 320 KB) and the blocks' smaller records allow */
     s_jit_state = heap_caps_malloc(mips_jit_state_bytes(), MALLOC_CAP_SPIRAM);
-    for (uint32_t n = 2u << 20; n >= (1u << 20) && !s_jit_arena; n >>= 1) {
-        s_jit_arena = heap_caps_aligned_alloc(128, n, MALLOC_CAP_SPIRAM);
-        s_jit_arena_bytes = s_jit_arena ? n : 0;
+    static const uint32_t arena_kb[] = { 2624, 2048, 1024 };
+    for (int k = 0; k < 3 && !s_jit_arena; k++) {
+        s_jit_arena = heap_caps_aligned_alloc(128, arena_kb[k] << 10, MALLOC_CAP_SPIRAM);
+        s_jit_arena_bytes = s_jit_arena ? arena_kb[k] << 10 : 0;
     }
-    /* the DSP's translator (esp32emu's dsp56k_jit.c): after the MIPS's 2 MB */
+    /* the DSP's translator (esp32emu's dsp56k_jit.c): after the MIPS's code */
     s_dsp_jit = heap_caps_malloc(dsp56k_jit_state_bytes(), MALLOC_CAP_SPIRAM);
     s_dsp_jit_code = heap_caps_aligned_alloc(128, DSP_JIT_CODE, MALLOC_CAP_SPIRAM);
     if (!s_dsp_jit || !s_dsp_jit_code) {

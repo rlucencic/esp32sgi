@@ -711,8 +711,11 @@ pointer" and 0x54 "RX current buffer pointer", MAME descriptor pointers]
     the play's start is ~0.5 s at 0.2-0.65 of real time, then ~0.6 s at
     0.05-0.1 with core 1 running the MIPS flat out (IRIX's burst, ~45 ms
     of machine time, core 1 not waiting), then a catch-up at 1.0-1.5 of
-    real time that the DSP limits. The made-up sound comes from the
-    MIPS's burst outrunning AUDIO_LEAD; the DSP only paces the catch-up.
+    real time that the DSP limits. The made-up sound comes mostly from
+    the MIPS's burst outrunning AUDIO_LEAD; the catch-up starts below real
+    time and adds ~20% (2026-12-10: core 0 4-16% idle there, the DSP
+    taking ~0.75-0.8 ms of core 0 an emulated ms in steady playback:
+    docs/jit-design-2026-12-06.md, "A play's start by phase").
     A longer lead doesn't help (300, 400, 500, 600 ms: 651, 692, 572, 539
     ms a play on average, six real plays each, every one 277-1135 ms),
     and the made-up sound is nearly all before the sound begins: a later

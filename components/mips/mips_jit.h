@@ -11,12 +11,16 @@
 typedef struct mips_jit mips_jit_t;
 
 #define JIT_MAX_INSNS   32              /* a block's instructions at most */
-#define JIT_HASH        8192            /* the block cache's buckets (VA) and the pages' (PA) */
+#define JIT_HASH        16384           /* the block cache's buckets (VA) and the pages' (PA) */
 #define JIT_HEAT        4096            /* the heat counters (VA) */
 #define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
 #ifndef JIT_BLOCKS
-#define JIT_BLOCKS      16384           /* blocks at most (then everything is dropped; the arena's room
-                                           usually runs out first: 2 MB holds ~13,000) */
+#define JIT_BLOCKS      18432           /* blocks at most (then everything is dropped; the arena's room
+                                           usually runs out first: 2 MB held ~13,000, the Tab5's 2.56 MB
+                                           ~17,000) */
+#endif
+#if JIT_BLOCKS > 65535
+#error "jit_block_t's links are 16 bits"
 #endif
 #define JIT_PHYS_PAGES  (0x20000000u >> 12)     /* the pages translated code can come from */
 
@@ -47,9 +51,8 @@ typedef struct jit_block {
     uint32_t va, pa;                    /* its first instruction */
     uint32_t entry;                     /* its code */
     uint32_t reads0;                    /* the registers its first instruction reads (a load in flight) */
-    struct jit_block *hnext;            /* the bucket's next (VA) */
-    struct jit_block *pnext;            /* the page bucket's next (PA) */
-    bool dead;                          /* dropped: its page was written */
+    uint16_t hnext, pnext;              /* the bucket's next (VA), the page bucket's (PA): 1 + its index in
+                                           blocks, 0 none (20 bytes a block: 18,432 in 360 KB of PSRAM) */
 } jit_block_t;
 
 struct mips_jit {
@@ -72,8 +75,8 @@ struct mips_jit {
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
                                            slice's end, an interrupt due (mips_jit_stop() after each
                                            instruction) */
-    jit_block_t *hash[JIT_HASH];
-    jit_block_t *pages[JIT_HASH];
+    uint16_t hash[JIT_HASH];            /* (the buckets' first blocks, as jit_block_t's links) */
+    uint16_t pages[JIT_HASH];
     uint8_t code_bits[JIT_PHYS_PAGES / 8];
     uint8_t heat[JIT_HEAT];
     struct {

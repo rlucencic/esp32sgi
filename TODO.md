@@ -191,7 +191,7 @@ Networking should not be required for the initial firmware boot milestone.
 Prioritize original SGI operating systems.
 
 - [x] Boot SGI PROM. (the Indigo's 4.0.1 PROMs to their command monitor, diagnostics and chime: phase 4; the Indy's comes with its machine)
-- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~200 s from Start, 2026-12-10)
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~187 s from Start, 2026-12-10)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
 - [ ] Test IRIX 5.x. (5.3 boots, logs in, runs its X desktop and the demos, reads a floppy, plays sound with sfplay, and on the host talks TCP/IP; not yet: apanel, recording, the network on the Tab5, a wider run of its tools)
 - [ ] Test IRIX 6.x.
@@ -632,12 +632,14 @@ Left in phase 6 (graphics):
       the MIPS flat out at ~2.5 M instructions a second, core 1 not
       waiting for the DSP: ~45 ms of machine time), then a catch-up at
       1.0-1.5 that the DSP limits (core 0 90-95% in it, core 1 waiting
-      60-80%). The made-up sound is the MIPS's burst outrunning the 300
-      ms lead; the DSP's speed sets only how fast the machine catches up
-      after. A longer lead doesn't help: 300, 400, 500 and 600 ms in one
+      60-80%). The made-up sound is mostly the MIPS's burst outrunning the
+      300 ms lead; the catch-up the DSP limits starts below real time and
+      adds ~20% of it (2026-12-10, profiled by phase on both cores: core 0
+      4-16% idle there; docs/jit-design-2026-12-06.md, "A play's start by
+      phase"). A longer lead doesn't help: 300, 400, 500 and 600 ms in one
       boot (a console knob in a measurement build, six real plays each,
-      interleaved) made up 651, 692, 572 and 539 ms a play on average,
-      each play 277-1135 ms, so the lead stays 300. And it's nearly all
+      interleaved) made up 651, 692, 572 and 539 ms a play on average, each
+      play 277-1135 ms, so the lead stays 300. And it's nearly all
       before the sound begins, a later start rather than a dropout (ten
       plays, the speaker's made-up frames sorted by whether the frames
       before them were silent, the DSP's silence being zeros: 5.9 s
@@ -761,18 +763,35 @@ Left in phase 6 (graphics):
     ~5% of core 1 out of C, the login ~200 s after Start (~205), the
     machine 7% further by 120 s; a play's start within its spread (busy
     3.6 s, made-up sound ~550 ms against 3.7 s and ~650).
+  - [x] A play's start profiled by phase (2026-12-10, both cores, 0.45-2.05
+    s after the Return): to ~1.3 s the MIPS (7-10% of real time; ~80% of the
+    made-up sound), then the DSP on core 0 (~0.85 of real time, core 1
+    waiting 55-69%; ~20%). The code syncs through the L1 caches only (the L2
+    holds code and data alike): critical sections 7.1% -> 3.9% of core 1
+    there, xdm's login 199 -> 187 s. The interpreter's refills from the
+    bus's RAM (little on the board). The heat threshold stays 16 (lower
+    translates more for no gain). An exit seen before a flush no longer
+    linked after it.
+  - [x] The arena 2.56 MB (2026-12-10): the 2 MB arena flushed once a play
+    on the Tab5 (10 of 10; 10,000-13,000 translations and 640-940 ms of
+    made-up sound a play). Dropping the oldest of four segments instead was
+    tried (exact, undoing the links into it) and translated more: a play's
+    code is a cycle larger than the room left. Room instead: the DSP
+    translator's code 512 -> 320 KB, the blocks' records 28 -> 20 bytes
+    (18,432 blocks, 16,384 buckets), 2,624 KB of code, 432 KB of PSRAM left
+    after Start. On the Tab5 one flush in 16 plays, 150-1,000 translations
+    and 264-343 ms of made-up sound a play without one
+    (docs/jit-design-2026-12-06.md, "The arena's room").
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order, by the Tab5's boot): the loads' and stores' routines (measured
-    2026-12-09: SW waits on the emulated RAM's own PSRAM writes, one store
-    or four alike; LW is instructions and the call; the D-cache model's
-    arrays can't go to internal RAM, the runtime's reserve is real; a miss's
-    refill done 2026-12-10: a load's hit path inline, the interpreter's
-    I-cache refills straight from RAM), the dispatcher (fixed exits not
-    linked, longer chains than 64 clocks), MIPS registers kept in RISC-V's
-    within a block, the caches' syncs batched, the flushes while booting
-    (blocks kept by use, or more room once the Tab5's free PSRAM is known),
-    a load's or store's record in one word, the FPU through C, what the JR
-    table leaves (`jr k0; rfe`, its misses).
+    order): the loads' and stores' routines (SW waits on the emulated RAM's
+    own PSRAM writes; a load's hit path inline), the dispatcher (fixed exits
+    not linked, longer chains than 64 clocks), MIPS registers kept in
+    RISC-V's within a block, the flushes left (~3 MB stops them on the
+    host's desktop: LG1's second picture copy, smaller blocks or less free
+    PSRAM), a load's or store's record in one word, the FPU through C, what
+    the JR table leaves (`jr k0; rfe`, its misses), the DSP's headroom for a
+    play's second phase (esp32emu's translator taking the SSI's fast
+    interrupts in blocks).
 
 ---
 

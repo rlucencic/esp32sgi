@@ -39,12 +39,12 @@ static void sync_code(void *p, size_t n);
 
 static inline uint32_t hash_va(uint32_t va)
 {
-    return (va >> 2) * 2654435761u >> 19;               /* (13 bits: JIT_HASH) */
+    return (va >> 2) * 2654435761u >> 18;               /* (14 bits: JIT_HASH) */
 }
 
 static inline uint32_t hash_page(uint32_t pa)
 {
-    return (pa >> 12) * 2654435761u >> 19;
+    return (pa >> 12) * 2654435761u >> 18;
 }
 
 uint32_t mips_jit_state_bytes(void)
@@ -119,10 +119,12 @@ static void sync_code(void *p, size_t n)
 
 static jit_block_t *lookup(mips_jit_t *j, uint32_t va, uint32_t pa)
 {
-    for (jit_block_t *b = j->hash[hash_va(va)]; b; b = b->hnext) {
+    for (uint32_t i = j->hash[hash_va(va)]; i;) {
+        jit_block_t *b = &j->blocks[i - 1];
         if (b->va == va && b->pa == pa) {
             return b;
         }
+        i = b->hnext;
     }
     return NULL;
 }
@@ -131,21 +133,21 @@ static jit_block_t *lookup(mips_jit_t *j, uint32_t va, uint32_t pa)
 static void drop_page(mips_jit_t *j, uint32_t pa)
 {
     uint32_t page = pa >> 12;
-    jit_block_t **pp = &j->pages[hash_page(pa)];
+    uint16_t *pp = &j->pages[hash_page(pa)];
     while (*pp) {
-        jit_block_t *b = *pp;
+        uint16_t me = *pp;
+        jit_block_t *b = &j->blocks[me - 1];
         if (b->pa >> 12 != page) {
             pp = &b->pnext;
             continue;
         }
         *pp = b->pnext;
-        for (jit_block_t **hp = &j->hash[hash_va(b->va)]; *hp; hp = &(*hp)->hnext) {
-            if (*hp == b) {
+        for (uint16_t *hp = &j->hash[hash_va(b->va)]; *hp; hp = &j->blocks[*hp - 1].hnext) {
+            if (*hp == me) {
                 *hp = b->hnext;
                 break;
             }
         }
-        b->dead = true;
         jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher) */
         jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
         if (e->entry == b->entry) {
@@ -210,17 +212,17 @@ static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa
         return NULL;
     }
     sync_code(at, (size_t)(j->top - at));
+    uint16_t me = (uint16_t)(j->nblocks + 1);
     jit_block_t *b = &j->blocks[j->nblocks++];
     b->va = va;
     b->pa = pa;
     b->entry = entry;
     b->reads0 = reads0;
-    b->dead = false;
     uint32_t h = hash_va(va), hp = hash_page(pa);
     b->hnext = j->hash[h];
-    j->hash[h] = b;
+    j->hash[h] = me;
     b->pnext = j->pages[hp];
-    j->pages[hp] = b;
+    j->pages[hp] = me;
     j->code_bits[pa >> 15] |= (uint8_t)(1u << ((pa >> 12) & 7));
     j->st.translations++;
     j->st.code_bytes += (uint32_t)(j->top - at);

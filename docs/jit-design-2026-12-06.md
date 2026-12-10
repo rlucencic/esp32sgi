@@ -977,6 +977,139 @@ instructions) miss there, since translated code doesn't fill the
 I-cache's model (the translator's rule: cached fetches all hit), and
 each miss reads 16 words through the bus's `fetch`.
 
+## A play's start by phase; cheaper code syncs (2026-12-10)
+
+**Profiled by phase** (a script holding the console: `J`, `T sfplay $f\n`
+with its Return, at 0.45 s `p 32000 <core>`: 1.6 s of samples at 20 kHz
+in time order, cut into 0.2 s slices; six plays a core, the refills'
+build). The made-up sound grows from 0.8 to ~2.1 s after the Return (the
+300 ms lead drains first), in two phases:
+
+| after the Return | core 1 | core 0 | the machine | the made-up sound |
+|---|---|---|---|---|
+| 0.45-~1.3 s | the MIPS's own work ~75-80%, the DSP's waits 6-16% | idle 55-76% | 7-10% of real time | ~80% of it |
+| ~1.3-2.1 s | waiting for the DSP (`dsp_join_from`) 55-69% | idle 4-16%: the DSP | ~0.85 of real time | ~20% |
+
+So the MIPS sets most of a play's latency, and the DSP the rest: the
+catch-up it limits starts below real time. Core 0 over steady playback
+(3.0-4.6 s) has the same functions in the same shares, idle 15-29%: the
+DSP takes ~0.75-0.8 ms of core 0 for each emulated ms, so the machine
+can't run much over 1.25 of real time with sound playing; its biggest
+costs are `interrupts()` (13-15%), words outside blocks (`jit_words`
+8-10%) and its dispatcher (7-8%). The first phase on core 1: the new
+code (translating, its syncs, the interpreter before code is hot, the
+interpreter's I-cache refills) ~22%, the loads' and stores' routines
+~19% (SW ~9%, LW ~8.5%), the dispatcher ~12%, the blocks' code ~12%, the
+TLB in C ~7%, the DSP's waits ~6%, the wait check ~3%. (The earlier
+timeline's "the MIPS's burst, not the DSP" holds for that phase only.)
+
+What was done about the new code's cost:
+
+- **The code syncs** (`sync_code()`): `esp_cache_msync()` wrote a new
+  block through the L2 cache out to PSRAM and dropped it from the L2, two
+  critical sections over both cores a sync, and the block's first run
+  read it back from PSRAM. The P4's L2 holds PSRAM's code and data alike,
+  so the L1 D-cache's lines written back into it and the L1 I-caches'
+  dropped are enough (`cache_ll_l1_writeback_dcache_addr()`,
+  `cache_ll_l1_invalidate_icache_addr()`, under ESP-IDF's cache
+  operations' lock, which core 0's syncs take too). Core 1 in critical
+  sections 7.1% -> 3.9% over a play's start, 5.0% -> 2.6% over the boot;
+  the boot 5% further by 120 s, xdm's login 198.9 -> 186.8 s after
+  Start. The host has no caches: the board booting and playing ~60 times
+  is the check.
+- **The interpreter's refills from the bus's RAM** (`refill()`, MIPS_JIT
+  builds: `mips_bus_t.ram_read_wait` now covers fetches too): IRIX's
+  interpreted boot to 40 s the same as before to the instruction, with
+  and without `SGI_FETCHHIT`; two planted bugs caught by that run. On the
+  board little: the time is the 64-byte blocks' PSRAM reads, not the bus
+  callbacks.
+- **The heat threshold** (a measurement build's `J h N`, 24 plays
+  interleaved): 16 runs before translating (`JIT_HOT`) made 535 ms a play
+  on average, 8 523 ms, 4 581 ms (one play of 3.1 s left out), 2 582 ms,
+  translating ~6,000, ~9,600, ~14,000 and ~15,800 blocks a play; 32 and
+  64 drowned in the drift below. It stays 16.
+- **An exit seen before a flush** (found by reading the dispatcher): its
+  slot was linked after a translation that had flushed, into memory a new
+  block may hold by then (~1 in 10,000 flushes: a new block over that
+  slot). Linked now only if no flush came between (`pend_flushes`).
+  jit_test with arenas of 56 and 64 KB (flushes inside cases) passes
+  with or without it: the test doesn't reach the case.
+
+## The arena's room (2026-12-10)
+
+**One flush a play.** The plays above drifted worse (made-up sound 640-940
+ms, translations 10,000-13,000 a play), and the counts said why: the
+2 MB arena was full (1,895 of 2,026 KB, 12,650 blocks) and flushed once a
+play, ten flushes in ten plays, so every play's start translated IRIX's
+working set again (the kernel's, the X server's, xwsh's, `sfplay`'s).
+Right after the boot, while there was room, plays translated 1,000-8,800
+blocks and made 350-550 ms. (A first count read the DSP translator's "5
+flushes" on the same console line and showed none.) The host, plays on a
+serial login, settles at ~500 translations a play: no block of a new
+process turned up at another physical page with the same code (0 of
+~488,000 translations), so the cost is the flushes, not new copies.
+
+**On the host's desktop** (as the board: LG1, xdm's login by
+`SGI_KTYPE='170000:root\r'`, the Console's icon opened by `SGI_MOUSE`
+(nine moves of -20,-19 and four of -4,-4 from 250 s, a double click),
+the pointer into the window (13 moves of 0,20 and 5 of 0,4 from 262 s),
+then `/etc/init.d/audio start` (on the host the audio system needs it),
+`set f=...` and ten `sfplay $f` 10 s apart from 290 s; translations a
+play by `SGI_JITARENA`, `*` a flush):
+
+| arena | the ten plays |
+|---|---|
+| 2 MB | 11,561 10,174* 1,353 2,737 3,927* 8,051 2,846 8,623* 15,915* 1,291 |
+| 2.5 MB | 8,632* 9,071 1,572 632 615 360 413 7,113* 3,437 5,080 |
+| 3 MB | 12,243 1,917 791 107 484 386 397 371 3,359 147 |
+| 4 MB | 5,843 747 468 349 397 297 352 2,838 63 224 |
+
+**Dropping the oldest part instead** (tried, not kept): the arena in four
+segments filled in turn, the next one dropped alone when the current one
+filled, the links into it from the others logged as made and undone (a
+slot back to `j +12, nop, nop`), the JR table's entries into it emptied;
+exact (jit_test with a 96 KB arena and a segment's room of 22 KB: 1,773
+segments dropped, 278 links undone, eight planted bugs caught; IRIX in
+lockstep to 40 s at 2 MB and at 400 KB, 58,923 segments dropped). But
+it translated more: on the host's serial plays at 1.5 MB (as the board at
+2 MB) every play 11,700-12,700 against 2,600-12,400 with the full flush,
+and at 2 MB 280-4,600 against 130-7,100. A play's code is a cycle larger
+than what's left: dropping the oldest drops what the next play needs
+first, every block misses; a full flush at least keeps the cycle's first
+part. Keeping blocks by use would meet the same cycle. What helps is a
+working set that fits.
+
+**What the Tab5 gives** (650 KB of PSRAM free after Start): the DSP
+translator's code 512 -> 320 KB (hdsp.lod playing keeps ~210 KB of
+blocks: a scratch build's count), the blocks' records 28 -> 20 bytes
+(`dead` was written and never read; the buckets' links 16-bit indices),
+so 18,432 blocks take 360 KB instead of 16,384 taking 448 KB, and 16,384
+buckets of 16 bits each the 64 KB 8,192 pointers took; the arena 2,624 KB
+(`main.c` tries 2,624, 2,048, 1,024 KB). Past 2 MB the blocks at the
+arena's ends are out of a jal's reach from the routines: their calls
+take the far forms (tested by `JIT_TEST_ARENA_KB=8192`). 432 KB of PSRAM
+left after Start. IRIX in lockstep at 2,624 KB as the interpreter; on the
+host's desktop 2 flushes in ten plays against 5 at 2 MB.
+
+**The Tab5** (16 plays after the login):
+
+| | 2 MB | 2.56 MB |
+|---|---|---|
+| plays that flushed | 10 of 10 | 1 of 16 |
+| translations a play without a flush | (every play flushed) | 150-1,000 |
+| the speaker's made-up sound a play | 640-940 ms | 264-343 ms (plays 2-8, 12-16) |
+| busy a play | 3.4-4.2 s | 3.0-3.6 s |
+
+The first play after the login 1,134 ms (`sfplay`'s first start). The one
+flush came in play 8 (15,800 blocks, 2,375 of 2,602 KB): plays 9-11
+translated 4,300-10,500 each and made 530-560 ms, then ~300 ms again.
+Play 10 made 5.7 s: its start was as the others, then from 3.8 s after
+the command something in user code and the shared libraries ran flat out
+to the window's end, nothing new on the screen (not the play's start;
+unidentified). xdm's login 188.0 s after Start. A flush now and then is
+left: ~3 MB would need LG1's second picture copy (1.6 MB), smaller blocks
+or less free PSRAM.
+
 ## Where it stands (2026-12-10)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -997,23 +1130,28 @@ with `SGI_JITEXACT`):
 | JR/JALR through a table | 12-09 | kernel and user targets checked by the code itself: a third fewer dispatches (17.6 -> 27.0 instructions a chain on the Tab5), no measurable change in its boot or plays |
 | The wait check's reads | 12-09 | a page translated once a check, RAM read inline, 256 quiet stretches: the check ~9% -> 4.5% of the Tab5's core 1 while booting, the login ~10 s sooner |
 | The D-cache's refills and uncached loads inline | 12-10 | a load's miss in RAM refilled by its routine, kseg1's and uncached pages' RAM read there: calls into C 21.4 -> 13.4 M by the host's 150 s, ~5% of the Tab5's core 1 out of C, its login ~200 s, a play's start within its spread |
+| Code syncs through the L1 caches only | 12-10 | the new code's first run from the L2, not PSRAM: critical sections 7.1% -> 3.9% of core 1 over a play's start, xdm's login 199 -> 187 s |
+| The arena 2.56 MB | 12-10 | the DSP translator's room and the blocks' records smaller: a flush in 1 of 16 plays instead of every one, a play's made-up sound ~0.3 s instead of 0.64-0.94 |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~200 s now (261 s before the room and COP0 steps,
-215 s before the wait check's reads, ~205 s before the refills; the JR table
-changed nothing there). A `sfplay`'s start: the machine busy for 3.2-4.4 s,
-the speaker's made-up sound ~0.5-0.75 s a play (the 300 ms lead; a lead of
-up to 600 ms takes off ~0.1 s on average, less than the plays vary).
+(12-06), ~5 min (12-08), ~187 s now (261 s before the room and COP0 steps,
+215 s before the wait check's reads, ~205 s before the refills, ~199 s
+before the syncs; the JR table changed nothing there). A `sfplay`'s start:
+the machine busy for 3.0-3.6 s, the speaker's made-up sound ~0.26-0.34 s
+a play while the arena holds IRIX's working set (~0.5-0.75 s with the 2
+MB arena before it filled, 0.64-0.94 s once it flushed every play; the
+300 ms lead; a lead of up to 600 ms took off ~0.1 s on average, less than
+the plays vary).
 
 **Left**, by core 1 over the board's boot (above: the shared routines
 21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C
-paths ~10%, critical sections ~5%, the wait check now 4.5%, translating
-2%, idle ~13%) and over a play's start (with the JR table: translated
-code and routines 18%, the caches' syncs 6%, the dispatcher 7%, finding
-and translating code ~6%; the rest the DSP's catch-up and idle). The JR
-table took a third of the dispatches and showed that their count isn't
-what the board waits on: the routines the blocks call and the code they
-run are.
+paths ~10%, critical sections ~5% then 2.6% since the syncs, the wait
+check now 4.5%, translating 2%, idle ~13%) and over a play's start's
+MIPS-bound first phase (above: the new code ~22% before the syncs, the
+routines ~19%, the dispatcher ~12%, the blocks ~12%, the TLB in C ~7%);
+its second phase is the DSP's on core 0 (item 9). The JR table took a
+third of the dispatches and showed that their count isn't what the
+board waits on: the routines the blocks call and the code they run are.
 
 1. **The loads' and stores' routines** (SW 8.6-12.5% of the boot, LW
    6-6.6%; measured above): SW's time is the emulated RAM's writes into
@@ -1040,14 +1178,16 @@ run are.
    MIPS instruction on the host): fewer instructions and smaller blocks,
    written back before every call and exit; the blocks' own code is
    13-14% of the boot.
-4. **The caches' syncs** (`esp_cache_msync()` twice for each translation,
-   each link and each dropped block; the JR table's fills are data and
-   need none: ~5-6% of core 1): a translation and the links made right
-   after it synced once.
-5. **The flushes while booting** (78 by the desktop on the Tab5, 40 on the
-   host by 72 s) and the translations they cost: blocks kept by use (an
-   eviction that keeps the hot ones; links into a dropped block undone),
-   or more room once the Tab5's free PSRAM after Start is known.
+4. **The caches' syncs**: through the L1 caches only since 2026-12-10
+   (above: critical sections 7.1% -> 3.9% of a play's start); a
+   translation and the links made right after it in one critical section
+   could take a little more.
+5. **The flushes**: the 2.56 MB arena flushes in ~1 of 16 plays (above);
+   ~3 MB would stop that on the host's desktop, and needs LG1's second
+   picture copy, smaller blocks (item 6, the exits' records and slots) or
+   less free PSRAM. Dropping the oldest part instead of everything was
+   tried and is worse (above); keeping blocks by use would meet the same
+   cycle.
 6. **A load's or store's record in one word** (two now, ~8 bytes a
    block): the PC from the block's pre-header, the clocks and the index
    in the other.
@@ -1057,3 +1197,8 @@ run are.
    mode changes: a table taken after the RFE with the new mode's checks)
    and its misses (a larger table: 94% at 2,048 entries for the kernel's
    in the simulation).
+9. **The DSP's headroom** (a play's start's second phase, ~20% of its
+   made-up sound; core 0 ~75-80% busy in steady playback): esp32emu's
+   DSP translator taking the SSI's fast interrupts in blocks
+   (`interrupts()` 13-15% of core 0), and the words it still hands to
+   the core (`jit_words` 8-10%).
