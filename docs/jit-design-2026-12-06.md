@@ -1027,7 +1027,9 @@ What was done about the new code's cost:
   interleaved): 16 runs before translating (`JIT_HOT`) made 535 ms a play
   on average, 8 523 ms, 4 581 ms (one play of 3.1 s left out), 2 582 ms,
   translating ~6,000, ~9,600, ~14,000 and ~15,800 blocks a play; 32 and
-  64 drowned in the drift below. It stays 16.
+  64 drowned in the drift below. It stays 16. (The counters were never
+  cleared after a translation, so the threshold held for few PCs:
+  "A play's start with room; the heat counters" below.)
 - **An exit seen before a flush** (found by reading the dispatcher): its
   slot was linked after a translation that had flushed, into memory a new
   block may hold by then (~1 in 10,000 flushes: a new block over that
@@ -1110,6 +1112,125 @@ unidentified). xdm's login 188.0 s after Start. A flush now and then is
 left: ~3 MB would need LG1's second picture copy (1.6 MB), smaller blocks
 or less free PSRAM.
 
+## A play's start with room; the heat counters (2026-12-10)
+
+**The first phase profiled again** (the 2.56 MB build, four plays without
+a flush, core 1 from 0.45 to 1.05 s after the Return): the loads' and
+stores' routines 36.6% (SW 13.7%, LW 12.6%), the blocks' own code 19.6%,
+the dispatcher 11.8%, the wait check ~8.3% (`mips_wait_check()` 5.7%),
+the DSP's waits 7.3%, the TLB's scans in C ~5% (`tlb_search()` 3.4%,
+`peek_translate()` 2.8% in the next build's profile), the new code ~4%
+(~22% before the room: the flushes). Inside SW ~5% of core 1 was the
+emulated RAM's byte stores waiting; inside LW the refills ~3.7%, the TLB's
+lookup ~3%, the call's entry ~2.4%. Four steps came of it:
+
+- **The TLB's entries by VPN** (`mips.h`'s `tlb_vpn`): 64 buckets of two
+  words, a bit an entry, the bucket from the VPN's bits (`(vpn >> 12) ^
+  (vpn >> 18)`, 6 bits). Only entries with the VPN can match it, so
+  `tlb_search()` and `peek_translate()` look at the bucket's entries in
+  order (the lowest bit by a de Bruijn table: the P4 has no ctz, and
+  libgcc's would run from flash) and find what the scan of all 64 found,
+  the shutdown's two matches included. TLBWI and TLBWR take the entry out
+  of its old bucket and into the new one; `mips_tlb_changed()` makes the
+  index again (`tlb[]` written directly). The interpreter's IRIX to 200 s
+  the same to the instruction and the exception (643,723,990 and
+  874,081), the translator's to 60 s too; four of six planted bugs caught
+  by programs.py and jit_test, a fifth (peek's bucket) only by IRIX's run
+  (its wait counters), the sixth (a stale bit left in a bucket) harmless,
+  as it should be. On the Tab5 `tlb_search()` 3.4 -> 1.0% of the phase,
+  `peek_translate()` 2.8 -> 1.4%; xdm's login 187.0 s after Start, the
+  second phase 1.18 -> 1.11 s after the Return.
+- **No wait check where one found no loop**: a chain that runs out of
+  time was checked at once for a wait loop (the 2026-12-07 lesson), but
+  long chains run out of time in straight code too, and the same blocks
+  were scanned again and again (15,500 scans that found no loop a play),
+  besides the check after every other chain's MIPS_WAIT_EVERY
+  instructions. Now only a chain that ran out of time is checked, and a
+  block where a check found no loop starting (no branch back within
+  MIPS_WAIT_MAX instructions: its code's, so as long as the block lives)
+  is marked (`JIT_NO_WAIT`, r0's bit in `reads0`) and not checked again.
+  A loop the check can pass has only branches and J, all linked once
+  translated, so it still runs as such a chain. `SGI_JITEXACT` checks as
+  before. The host's desktop with ten plays: checks 14.2 M -> 4.5 M,
+  scans without a loop 1,559,021 -> 77,857, skips 483,845 -> 483,790, its
+  time passed 89.6% the same, the last screens alike. On the Tab5
+  `mips_wait_check()` 5.7 -> 1.1% of the phase, 130-350 scans without a
+  loop a play, the second phase at 1.04 s, the made-up sound 193-240 ms a
+  play without a flush (264-343 before), xdm's login 182.0 s.
+- **SW in one store**: the word byte-swapped in registers and stored
+  once into the emulated RAM instead of four byte stores (`emit_store_ram()`;
+  SB and SH as before). Three planted bugs caught by jit_test; the host's
+  run the same, 2.4% more RISC-V instructions. On the Tab5 SW's share
+  17.1 -> 11.7%, the blocks' own 21.2 -> 25.3%: the PSRAM write's wait
+  moved to the next instruction that met the full write buffer (as
+  2026-12-09's "one store or four alike" said). The second phase at 1.03
+  s, the made-up sound 197-234 ms a play: the same. Kept (one write into
+  PSRAM instead of four, no slower).
+- **LG1's copies smaller, the arena 3.5 MB**: the presenter's two copies
+  of the picture are a double buffer (`frame_state`'s LATEST and SHOWN:
+  one is read while the next is written), so neither can go; but the
+  renderer reads only the pop-up planes' two bits of the auxiliary
+  planes, so the copies keep those packed, four pixels a byte, and a
+  flag a row with none (`pup_any`: drawn without looking). The copies
+  3.1 -> 1.9 MB; the arena 3,584 KB (`main.c` tries 3,584, 2,624, 2,048,
+  1,024 KB) and 24,576 blocks' records. chips_test renders every row from
+  a copy and live (random planes, the VC1's DID tables and the xmap, 40
+  fills) and compares them: three planted bugs caught. IRIX in lockstep
+  at 3,584 KB as the interpreter. On the Tab5 690 KB of PSRAM left after
+  Start, 184 KB of internal RAM; xdm's login 175.7 s; the root menu's
+  pop-up as before. Twenty plays: one flush (play 9: plays 9 and 10 made
+  2.4 and 2.7 s of sound up), and the arena full again at the end
+  (22,541 blocks, 3,540 of 3,562 KB).
+
+**What fills the arena** (a host build counting each block's runs and
+the play it last ran in; the desktop's ten plays at 3.5 MB): after a
+flush just before the plays the arena filled again with 17,800 blocks
+(3.1 MB). Of the 19,072 blocks at the end, 71% of the bytes had run in
+the last play, 77% in the last three; 3,955 blocks (737 KB) never ran
+again after the play that translated them; by runs since their
+translation 12% of the bytes ran at most once, 44% at most 16 times, 62%
+at most 64. A threshold of 32 or 64 runs (`SGI_JITHOT`) hardly changed
+that, which a threshold should have. The reason was in the counting:
+
+**The heat counters were never cleared.** A PC is translated after
+`JIT_HOT` (16) runs in the interpreter, counted in `JIT_HEAT` byte
+counters by its address's hash (4,096). A translation left its counter at
+16, so every other PC on that counter (~5 of IRIX's hot PCs a counter)
+was translated at its first run; after the boot nearly all counters sat
+there, and the threshold applied to the first PC on each only. (So the
+threshold's measurement above, 16 against 8, 4 and 2, measured little.)
+Now the counter is cleared when its PC is translated, or turns out not
+to be translatable there, and there are 16,384 counters (16 KB). The
+host's desktop with ten plays at 3.5 MB:
+
+| | before | cleared | cleared, 16,384 counters |
+|---|---|---|---|
+| translations | 667,789 | 170,085 | 147,692 |
+| flushes (all while booting) | 37 | 14 | 13 |
+| the arena at the end | 3,070 KB | 2,503 KB | 2,417 KB |
+| instructions in blocks | 98.5% | 97.9% | 98.0% |
+
+The CPU's tests pass; IRIX in lockstep at 3,584 KB as the interpreter.
+
+**The Tab5** (twenty plays after the login): xdm's login 176.5 s after
+Start (141,751 translations by then, 13 flushes, 1,631 KB in use), 674
+KB of PSRAM left. No flush in the twenty plays: 88-718 translations a
+play, the arena 2,920 of 3,562 KB at the end (18,855 blocks). The made-up
+sound: the first play 1,056 ms (`sfplay`'s first start), plays 2-8
+180-279 ms, play 9 4,083 ms, plays 10-20 186-250 ms. Play 9 was no flush:
+from 2.0 to 6.6 s after the command a user program ran flat out (PCs at
+0x0040xxxx and in the shared libraries at 0x0E60xxxx and 0x0FABxxxx,
+~850,000 instructions every 0.2 s), as in the 2.56 MB measurement's play
+10 and the host's bursts of ~3,000 translations at play 8 or 9: something
+IRIX starts ~2-3 minutes after the login, unidentified.
+
+**Lockstep's one difference, known**: IRIX's run with `SGI_JITEXACT` to
+40 s ends with t8 0x6F in the translator and 0x46 in the interpreter.
+The run stops right after `lbu $t8,0($a0)` at 0F738E94: the interpreter
+keeps the load in flight (its delay slot), the block has written t8
+already; the next instruction (`lbu $t5,0($s0)`) doesn't read t8. The
+same on 12-09's build: a stop's artifact, not a bug.
+
 ## Where it stands (2026-12-10)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -1132,30 +1253,40 @@ with `SGI_JITEXACT`):
 | The D-cache's refills and uncached loads inline | 12-10 | a load's miss in RAM refilled by its routine, kseg1's and uncached pages' RAM read there: calls into C 21.4 -> 13.4 M by the host's 150 s, ~5% of the Tab5's core 1 out of C, its login ~200 s, a play's start within its spread |
 | Code syncs through the L1 caches only | 12-10 | the new code's first run from the L2, not PSRAM: critical sections 7.1% -> 3.9% of core 1 over a play's start, xdm's login 199 -> 187 s |
 | The arena 2.56 MB | 12-10 | the DSP translator's room and the blocks' records smaller: a flush in 1 of 16 plays instead of every one, a play's made-up sound ~0.3 s instead of 0.64-0.94 |
+| The TLB's entries by VPN | 12-10 | a search looks at its VPN's entries only: the TLB's scans in C ~6% -> 2.4% of a play's start on the Tab5 |
+| No wait check where one found no loop | 12-10 | checks only after a chain that ran out of time, and not again at a block that had none: `mips_wait_check()` 5.7% -> 1.1%, the made-up sound ~0.2-0.24 s a play |
+| SW in one store | 12-10 | the same time (the PSRAM write's wait moved into the blocks' code) |
+| LG1's copies smaller, the arena 3.5 MB | 12-10 | the copies' pop-up planes packed (3.1 -> 1.9 MB of PSRAM) |
+| The heat counters cleared | 12-10 | 4x fewer translations; no flush in 20 plays on the Tab5, the arena 2.9 of 3.5 MB after them |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~187 s now (261 s before the room and COP0 steps,
+(12-06), ~5 min (12-08), ~176 s now (261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
-before the syncs; the JR table changed nothing there). A `sfplay`'s start:
-the machine busy for 3.0-3.6 s, the speaker's made-up sound ~0.26-0.34 s
-a play while the arena holds IRIX's working set (~0.5-0.75 s with the 2
-MB arena before it filled, 0.64-0.94 s once it flushed every play; the
-300 ms lead; a lead of up to 600 ms took off ~0.1 s on average, less than
-the plays vary).
+before the syncs, 187 s before the TLB's index, 182 s before the arena's
+3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
+speaker's made-up sound ~0.18-0.28 s a play with no flush in twenty plays
+(~0.26-0.34 s at 2.56 MB, ~0.5-0.75 s with the 2 MB arena before it
+filled, 0.64-0.94 s once it flushed every play; the 300 ms lead; a lead
+of up to 600 ms took off ~0.1 s on average, less than the plays vary),
+save a play that meets the unidentified burst ~2-3 minutes after the
+login (4.1 s).
 
 **Left**, by core 1 over the board's boot (above: the shared routines
 21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C
 paths ~10%, critical sections ~5% then 2.6% since the syncs, the wait
 check now 4.5%, translating 2%, idle ~13%) and over a play's start's
-MIPS-bound first phase (above: the new code ~22% before the syncs, the
-routines ~19%, the dispatcher ~12%, the blocks ~12%, the TLB in C ~7%);
+MIPS-bound first phase (above, at 2.56 MB without a flush: the routines
+36.6%, the blocks 19.6%, the dispatcher 11.8%, the wait check ~8% and the
+TLB in C ~5% before their steps, the DSP's waits 7.3%, the new code ~4%);
 its second phase is the DSP's on core 0 (item 9). The JR table took a
 third of the dispatches and showed that their count isn't what the
 board waits on: the routines the blocks call and the code they run are.
 
 1. **The loads' and stores' routines** (SW 8.6-12.5% of the boot, LW
-   6-6.6%; measured above): SW's time is the emulated RAM's writes into
-   PSRAM (one store or four the same), LW's its ~40 instructions and the
+   6-6.6%; a play's start's first phase SW 11.7% since its one store, LW
+   12.6%: its refills ~3.7%, the TLB's lookup ~3%, the call ~2.4%):
+   SW's time is the emulated RAM's writes into PSRAM (one store or four
+   the same: the wait moves, above), LW's its ~40 instructions and the
    call into it; the D-cache model in PSRAM costs ~0.7% of core 1. A
    miss's refill and uncached RAM are in the routines since 2026-12-10
    (above: ~5% of core 1 out of C). What could still pay: fewer
@@ -1182,12 +1313,13 @@ board waits on: the routines the blocks call and the code they run are.
    (above: critical sections 7.1% -> 3.9% of a play's start); a
    translation and the links made right after it in one critical section
    could take a little more.
-5. **The flushes**: the 2.56 MB arena flushes in ~1 of 16 plays (above);
-   ~3 MB would stop that on the host's desktop, and needs LG1's second
-   picture copy, smaller blocks (item 6, the exits' records and slots) or
-   less free PSRAM. Dropping the oldest part instead of everything was
-   tried and is worse (above); keeping blocks by use would meet the same
-   cycle.
+5. **The flushes**: none in twenty plays at 3.5 MB with the heat
+   counters cleared (above), 13 while booting; the arena 2.9 of 3.5 MB
+   after the plays: watch it over a longer session. Dropping the oldest
+   part instead of everything was tried and is worse (above); keeping
+   blocks by use would meet the same cycle. Not the translator's: the
+   burst ~2-3 minutes after the login (a user program flat out for ~4.6
+   s) is now the largest single source of made-up sound; find what it is.
 6. **A load's or store's record in one word** (two now, ~8 bytes a
    block): the PC from the block's pre-header, the clocks and the index
    in the other.

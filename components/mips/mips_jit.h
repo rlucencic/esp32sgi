@@ -12,7 +12,11 @@ typedef struct mips_jit mips_jit_t;
 
 #define JIT_MAX_INSNS   32              /* a block's instructions at most */
 #define JIT_HASH        16384           /* the block cache's buckets (VA) and the pages' (PA) */
-#define JIT_HEAT        4096            /* the heat counters (VA) */
+#define JIT_HEAT        16384           /* the heat counters (VA; 16 KB). A counter is cleared when its PC
+                                           is translated: until 2026-12-10 it stayed at JIT_HOT, and every
+                                           PC sharing it (~5 of IRIX's to 4,096 counters) was translated at
+                                           its first run: 4x the translations, the Tab5's arena flushed
+                                           every few plays */
 #define JIT_HOT         16              /* runs from the interpreter before a PC is translated */
 #ifndef JIT_BLOCKS
 #define JIT_BLOCKS      24576           /* blocks at most (then everything is dropped; the arena's room

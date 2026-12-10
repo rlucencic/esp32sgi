@@ -310,8 +310,10 @@ void mips_jit_run(mips_t *m)
                 uint8_t *h = &j->heat[hash_va(va) & (JIT_HEAT - 1)];
                 if (*h < j->hot) {
                     (*h)++;
-                } else if (!(b = translate(m, j, va, pa, cached))) {
-                    *h = 0;                             /* (not translatable here: again after as many runs) */
+                } else {
+                    b = translate(m, j, va, pa, cached);
+                    *h = 0;                             /* (translated, or not translatable here: the PCs
+                                                           sharing the counter count from 0 again) */
                 }
             }
         }

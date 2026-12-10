@@ -191,7 +191,7 @@ Networking should not be required for the initial firmware boot milestone.
 Prioritize original SGI operating systems.
 
 - [x] Boot SGI PROM. (the Indigo's 4.0.1 PROMs to their command monitor, diagnostics and chime: phase 4; the Indy's comes with its machine)
-- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~187 s from Start, 2026-12-10)
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~176 s from Start, 2026-12-10)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
 - [ ] Test IRIX 5.x. (5.3 boots, logs in, runs its X desktop and the demos, reads a floppy, plays sound with sfplay, and on the host talks TCP/IP; not yet: apanel, recording, the network on the Tab5, a wider run of its tools)
 - [ ] Test IRIX 6.x.
@@ -782,16 +782,27 @@ Left in phase 6 (graphics):
     after Start. On the Tab5 one flush in 16 plays, 150-1,000 translations
     and 264-343 ms of made-up sound a play without one
     (docs/jit-design-2026-12-06.md, "The arena's room").
+  - [x] A play's start with room (2026-12-10, docs/jit-design-2026-12-06.md,
+    "A play's start with room; the heat counters"): the TLB's entries by VPN
+    (its scans ~6% -> 2.4% of core 1 there), no wait check where one found
+    no loop (5.7% -> 1.1%; the made-up sound ~0.2-0.24 s a play), SW in one
+    store (the same time: the wait moved into the blocks), LG1's copies'
+    pop-up planes packed (3.1 -> 1.9 MB) for a 3.5 MB arena, and the heat
+    counters cleared at a translation (never before: 4x the translations).
+    On the Tab5 no flush in 20 plays, 180-279 ms of made-up sound a play,
+    xdm's login ~176 s after Start.
+  - [ ] A user program runs flat out ~2-3 minutes after the login (PCs at
+    0x0040xxxx and in the shared libraries, ~4.6 s on the Tab5): a play
+    meeting it made up 4.1 s of sound. Find what IRIX starts then.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order): the loads' and stores' routines (SW waits on the emulated RAM's
     own PSRAM writes; a load's hit path inline), the dispatcher (fixed exits
     not linked, longer chains than 64 clocks), MIPS registers kept in
-    RISC-V's within a block, the flushes left (~3 MB stops them on the
-    host's desktop: LG1's second picture copy, smaller blocks or less free
-    PSRAM), a load's or store's record in one word, the FPU through C, what
-    the JR table leaves (`jr k0; rfe`, its misses), the DSP's headroom for a
-    play's second phase (esp32emu's translator taking the SSI's fast
-    interrupts in blocks).
+    RISC-V's within a block, the arena over a longer session (2.9 of 3.5 MB
+    after 20 plays), a load's or store's record in one word, the FPU through
+    C, what the JR table leaves (`jr k0; rfe`, its misses), the DSP's
+    headroom for a play's second phase (esp32emu's translator taking the
+    SSI's fast interrupts in blocks).
 
 ---
 
