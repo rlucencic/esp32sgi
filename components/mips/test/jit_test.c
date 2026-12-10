@@ -563,7 +563,8 @@ int main(int argc, char **argv)
     mips_model_t model = { .prid = 0x0230, .icache_kb = 32, .dcache_kb = 32, .iblock = 16, .dblock = 4,
                            .fpu = false, .fcr0 = 0, .fpu_irq = 0 };
     mips_bus_t bus = { .ctx = NULL, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek,
-                       .ram = s_units, .ram_units = RAM_SIZE >> 12, .ram_shift = 12, .ram_last = &s.last };
+                       .ram = s_units, .ram_units = RAM_SIZE >> 12, .ram_shift = 12, .ram_last = &s.last,
+                       .ram_read_wait = WAIT_RAM };
     if (mips_cache_bytes(&model) > sizeof(cache_mem)) {
         printf("cache memory too small\n");
         return 2;

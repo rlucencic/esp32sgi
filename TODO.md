@@ -191,7 +191,7 @@ Networking should not be required for the initial firmware boot milestone.
 Prioritize original SGI operating systems.
 
 - [x] Boot SGI PROM. (the Indigo's 4.0.1 PROMs to their command monitor, diagnostics and chime: phase 4; the Indy's comes with its machine)
-- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~205 s from Start, 2026-12-09)
+- [x] Boot IRIX from a disk image. (IRIX 5.3 on the IP12, 16 MB, to its login prompt: phase 5; to xdm's login on the Tab5 in ~200 s from Start, 2026-12-10)
 - [x] Support IRIX installation. (IRIX 5.3 from its CD onto a blank disk: docs/irix-install.md)
 - [ ] Test IRIX 5.x. (5.3 boots, logs in, runs its X desktop and the demos, reads a floppy, plays sound with sfplay, and on the host talks TCP/IP; not yet: apanel, recording, the network on the Tab5, a wider run of its tools)
 - [ ] Test IRIX 6.x.
@@ -753,17 +753,25 @@ Left in phase 6 (graphics):
     of core 1, Start to the login ~215 -> ~205 s; sgi_host's IRIX runs
     the same to the instruction (the interpreter's one skip later). `J`
     prints the wait check's counts.
+  - [x] The D-cache's refills and uncached loads inline (2026-12-10): a
+    load's miss in the bus's RAM refilled by its routine, kseg1's and the
+    TLB's uncached pages' RAM read there (`mips_bus_t.ram_read_wait`, the
+    IP12's WAIT_RAM); IRIX in lockstep to 40 s as before, 14 planted bugs
+    caught. Calls into C 21.4 -> 13.4 M by the host's 150 s; on the Tab5
+    ~5% of core 1 out of C, the login ~200 s after Start (~205), the
+    machine 7% further by 120 s; a play's start within its spread (busy
+    3.6 s, made-up sound ~550 ms against 3.7 s and ~650).
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order, by the Tab5's boot): the loads' and stores' routines (measured
-    2026-12-09: SW waits on the emulated RAM's own PSRAM writes, one
-    store or four alike; LW is instructions and the call; the D-cache
-    model's arrays can't go to internal RAM, the runtime's reserve is
-    real: a D-cache miss's refill inside the routine instead of C, a
-    load's hit path inline), the dispatcher (fixed exits not linked,
-    longer chains than 64 clocks), MIPS registers kept in RISC-V's within
-    a block, the caches' syncs batched, the flushes while booting (blocks
-    kept by use, or more room once the Tab5's free PSRAM is known), a
-    load's or store's record in one word, the FPU through C, what the JR
+    2026-12-09: SW waits on the emulated RAM's own PSRAM writes, one store
+    or four alike; LW is instructions and the call; the D-cache model's
+    arrays can't go to internal RAM, the runtime's reserve is real; a miss's
+    refill done 2026-12-10: a load's hit path inline, the interpreter's
+    I-cache refills straight from RAM), the dispatcher (fixed exits not
+    linked, longer chains than 64 clocks), MIPS registers kept in RISC-V's
+    within a block, the caches' syncs batched, the flushes while booting
+    (blocks kept by use, or more room once the Tab5's free PSRAM is known),
+    a load's or store's record in one word, the FPU through C, what the JR
     table leaves (`jr k0; rfe`, its misses).
 
 ---

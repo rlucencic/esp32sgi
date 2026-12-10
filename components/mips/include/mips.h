@@ -123,6 +123,11 @@ typedef struct {
     uint32_t ram_units;
     uint32_t ram_shift;
     uint32_t *ram_last;
+    /* (with `ram`, MIPS_JIT builds) a read there through `read` (any
+       size) must be just its bytes and this many clocks added to
+       mips_t.clk: the translator refills the D-cache from RAM and reads it
+       uncached itself */
+    uint32_t ram_read_wait;
 } mips_bus_t;
 
 /* The wait-loop skip (mips_wait.c): a loop of up to MIPS_WAIT_MAX

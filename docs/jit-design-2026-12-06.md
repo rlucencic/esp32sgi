@@ -926,7 +926,58 @@ s with plays: 1.32 G instructions, 46.6 M chains):
   three PSRAM reads a turn, ~3% of core 1. ~400 P4 clocks a turn in all
   (~10% of core 1 at ~100 k turns a second while booting).
 
-## Where it stands (2026-12-09)
+## The D-cache's refills and uncached loads inline (2026-12-10)
+
+Item 1 of "Where it stands" below: a load that missed the D-cache left
+its routine for C (`emit_slow()`, `mips_jit_lw()`, `load()`, which
+translated the address again, `refill()` and the bus's `read` four times,
+`be_get()` a word: ~3% of core 1 each in `refill` and `bus_read` over the
+Tab5's boot). The loads' routines now refill a miss in the bus's RAM
+themselves (`emit_refill()`): the block's four words read from the unit,
+their bytes reversed (nine instructions without Zbb), tags and data
+written, the bus's read wait for each added to the clock, then on to the
+hit's path. The same routines read RAM uncached (`emit_load_ram()`: kseg1
+and the TLB's uncached pages, what `emit_translate()` already found for
+the stores). `mips_bus_t.ram_read_wait` says what such a read costs (the
+IP12's WAIT_RAM): a read of the bus's RAM must be its bytes and that wait
+only. Anything else (a unit not RAM, a device, the PROM) goes to C as
+before.
+
+- **Exact**: jit_test 3000 + 1000 of 0 different; 14 bugs planted in the
+  new code, all caught (the bytes' order, the wait, a tag, the block's
+  alignment, the unit's check, the clock's carry, a word short, LB, LH
+  and LHU's extension and order, the offset in the unit); IRIX in
+  lockstep (`SGI_JITEXACT`, `SGI_FETCHHIT`, `SGI_NOWAIT`) to 40 s:
+  1,016,597,939 instructions and the interpreter's state, as before.
+- **Calls into C** (sgi_host to 150 s, rvsim's `RVSIM_CALLS`): 21.4 M ->
+  16.5 M with the refills -> 13.4 M with the uncached loads; LW's 9.0 M ->
+  4.9 M -> 3.0 M, LBU's 1.65 M -> 0.54 M. LW's slow calls left: device
+  registers 1.45 M, the TLB's recent lookups missing 1.29 M (real TLB
+  misses mostly), the PROM uncached 0.24 M; no D-cache misses.
+- **The Tab5** (each build flashed, its boot profiled from Start, six
+  real plays after a warm-up; before: the same CPU's boot profile and
+  the 300 ms lead's plays of 2026-12-09):
+
+| | before | refills | + uncached loads |
+|---|---|---|---|
+| Start to xdm's login | 204.5 s (201-208) | 198.5 s | 198.9 s |
+| `refill` + `bus_read` + `load` in C, core 1 | 7.5% | 3.6% | 2.6% |
+| the CPU's C paths ("other") / the machine | 10.2% / 7.0% | 9.0% / 5.0% | 7.5% / 4.6% |
+| translated code and routines | 38.7% | 43.5% | 44.6% |
+| instructions by 120 s after Start | 363 M | 383 M | 389 M |
+| a play: busy (avg) | 3.6-4.0 s (3.7) | 3.4-4.0 s (3.6) | 3.4-3.8 s (3.6) |
+| a play: the speaker's made-up sound (avg) | 507-744 ms (651) | 339-774 ms (557) | 389-682 ms (547) |
+
+About 5% of core 1 left C, a little of it back as the routines' own
+instructions; the boot ran ~7% further by 120 s and reached the login a
+few seconds sooner (the profile's grain is ~5.5 s), and a play's start
+moved by less than the plays vary. What's left of `refill` (1.3%) and
+`bus_fetch` (1.1%) is the I-cache's: the interpreter's steps (3% of the
+instructions) miss there, since translated code doesn't fill the
+I-cache's model (the translator's rule: cached fetches all hit), and
+each miss reads 16 words through the bus's `fetch`.
+
+## Where it stands (2026-12-10)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
 with `SGI_JITEXACT`):
@@ -945,13 +996,14 @@ with `SGI_JITEXACT`):
 | COP0 in kernel code | 12-09 | the UTLB refill and the interrupt levels in blocks: 89.6% -> 96.9% of the instructions on the Tab5 |
 | JR/JALR through a table | 12-09 | kernel and user targets checked by the code itself: a third fewer dispatches (17.6 -> 27.0 instructions a chain on the Tab5), no measurable change in its boot or plays |
 | The wait check's reads | 12-09 | a page translated once a check, RAM read inline, 256 quiet stretches: the check ~9% -> 4.5% of the Tab5's core 1 while booting, the login ~10 s sooner |
+| The D-cache's refills and uncached loads inline | 12-10 | a load's miss in RAM refilled by its routine, kseg1's and uncached pages' RAM read there: calls into C 21.4 -> 13.4 M by the host's 150 s, ~5% of the Tab5's core 1 out of C, its login ~200 s, a play's start within its spread |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~205 s now (261 s before the room and COP0
-steps, 215 s before the wait check's reads; the JR table changed nothing
-there). A `sfplay`'s start: the machine busy for 3.2-4.4 s, the
-speaker's made-up sound ~0.5-0.75 s a play (the 300 ms lead; a lead of up
-to 600 ms takes off ~0.1 s on average, less than the plays vary).
+(12-06), ~5 min (12-08), ~200 s now (261 s before the room and COP0 steps,
+215 s before the wait check's reads, ~205 s before the refills; the JR table
+changed nothing there). A `sfplay`'s start: the machine busy for 3.2-4.4 s,
+the speaker's made-up sound ~0.5-0.75 s a play (the 300 ms lead; a lead of
+up to 600 ms takes off ~0.1 s on average, less than the plays vary).
 
 **Left**, by core 1 over the board's boot (above: the shared routines
 21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C
@@ -966,11 +1018,12 @@ run are.
 1. **The loads' and stores' routines** (SW 8.6-12.5% of the boot, LW
    6-6.6%; measured above): SW's time is the emulated RAM's writes into
    PSRAM (one store or four the same), LW's its ~40 instructions and the
-   call into it; the D-cache model in PSRAM costs ~0.7% of core 1. What
-   could pay: a D-cache miss's refill from RAM inside the routine
-   instead of through C (`refill`, `bus_read`, `load`: ~8-10% of the
-   boot), and fewer instructions on a load's way (the hit path inline in
-   the block, a user page's lookup shorter).
+   call into it; the D-cache model in PSRAM costs ~0.7% of core 1. A
+   miss's refill and uncached RAM are in the routines since 2026-12-10
+   (above: ~5% of core 1 out of C). What could still pay: fewer
+   instructions on a load's way (the hit path inline in the block, a user
+   page's lookup shorter); the interpreter's I-cache refills straight
+   from the bus's RAM (`refill` and `bus_fetch` ~2.4% of the boot).
 2. **The dispatcher** (9-10% of the boot, ~400 clocks a turn; measured
    above): its lookup's PSRAM reads (a third of it: a small table of
    the last blocks found in internal RAM, or the bucket's first block

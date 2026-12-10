@@ -12,8 +12,9 @@
  * the clock brought up to date first; an exception they take leaves the
  * block at once. LB/LBU/LH/LHU/LW and SB/SH/SW go through routines in the
  * arena's middle first (jit_rv_routines(): every block within a jal's
- * reach of them): a D-cache hit, a store into the bus's RAM, without C. In
- * kernel code (kseg0, kseg1) also COP0's MFC0 (a load's delayed write),
+ * reach of them): a D-cache hit, a miss refilled from the bus's RAM, an
+ * uncached load of it, a store into it, without C. In kernel code (kseg0,
+ * kseg1) also COP0's MFC0 (a load's delayed write),
  * MTC0, the TLB's operations and RFE (cop0_kind()); one that changes what
  * the block's entry took or the interrupts' mask ends the block
  * (cop0_ends()).
@@ -1139,16 +1140,11 @@ static void emit_slow(const void *helper, bool store, uint32_t exc_rec, uint32_t
     jal_abs(X0, exit);
 }
 
-/* (the stores' routines) t1's physical address in the bus's RAM, not on a
-   page translated code came from (else slow), as mips.c's store() does it:
-   the D-cache written through if `cached` (a word always, a byte or
-   halfword merged on a hit; its data host-order words, so the lane of byte
-   k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
-   word too); back to ra + 8. t0-t4 used */
-static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
+/* (the routines) t2 the bus's RAM unit holding t1's physical address (its
+   bytes' start); none: to slow. t3 used */
+static void emit_ram_unit(const mips_bus_t *bus, int slow)
 {
-    int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
-    rv_srli(R, T2, T1, (int)bus->ram_shift);           /* (t2 its unit's bytes) */
+    rv_srli(R, T2, T1, (int)bus->ram_shift);
     if (bus->ram_units < 2048) {
         rv_sltiu(R, T3, T2, (int32_t)bus->ram_units);
         rv_beqz(R, T3, slow);
@@ -1160,6 +1156,40 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
     rv_add(R, T2, T2, S9);
     rv_lw(R, T2, 0, T2);
     rv_beqz(R, T2, slow);
+}
+
+/* (the routines) m->clk += n. t2, t3 used */
+static void emit_clk_add(uint32_t n)
+{
+    if (!n) {
+        return;
+    }
+    int nc = rv_new_label(R);
+    rv_lw(R, T2, o_clk, S0);
+    if (n < 2048) {
+        rv_addi(R, T3, T2, (int32_t)n);
+    } else {
+        rv_li(R, T3, n);
+        rv_add(R, T3, T2, T3);
+    }
+    rv_sw(R, T3, o_clk, S0);
+    rv_bcc(R, RV_BGEU, T3, T2, nc);
+    rv_lw(R, T2, o_clk + 4, S0);
+    rv_addi(R, T2, T2, 1);
+    rv_sw(R, T2, o_clk + 4, S0);
+    rv_place(R, nc);
+}
+
+/* (the stores' routines) t1's physical address in the bus's RAM, not on a
+   page translated code came from (else slow), as mips.c's store() does it:
+   the D-cache written through if `cached` (a word always, a byte or
+   halfword merged on a hit; its data host-order words, so the lane of byte
+   k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
+   word too); back to ra + 8. t0-t4 used */
+static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
+{
+    int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
+    emit_ram_unit(bus, slow);
     /* a page with code: code_bits[pa >> 15] bit (pa >> 12) & 7 (the byte
        first: none in its 32 KB, the common case, in four instructions) */
     int code = rv_new_label(R), no_code = rv_new_label(R);
@@ -1229,6 +1259,95 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
     rv_jl(R, no_code);
 }
 
+/* rd = the word in rs with its bytes reversed (RAM's big-endian bytes b0-b3
+   read as a little-endian word: b0 << 24 | b1 << 16 | b2 << 8 | b3); mask
+   holds 0xFF00, tmp is used; rd differs from rs and tmp */
+static void emit_bswap(int rd, int rs, int tmp, int mask)
+{
+    rv_slli(R, rd, rs, 24);
+    rv_srli(R, tmp, rs, 24);
+    rv_or(R, rd, rd, tmp);
+    rv_and(R, tmp, rs, mask);
+    rv_slli(R, tmp, tmp, 8);
+    rv_or(R, rd, rd, tmp);
+    rv_srli(R, tmp, rs, 8);
+    rv_and(R, tmp, tmp, mask);
+    rv_or(R, rd, rd, tmp);
+}
+
+/* (the loads' routines) a D-cache miss at t1's physical address (cached;
+   t0 its word's tag) refilled from the bus's RAM as mips.c's refill()
+   does: the block's words read into the cache (tags and host-order data),
+   the bus's read wait for each added to m->clk; then on to `hit`, t0 and
+   t1 kept. Outside the bus's RAM to slow. t2-t6, a2-a5 used */
+static void emit_refill(const mips_t *m, int slow, int hit)
+{
+    const mips_bus_t *bus = &m->bus;
+    int words = (int)m->dc.block, sh = 32 - (int)bus->ram_shift;
+    emit_ram_unit(bus, slow);
+    rv_slli(R, T3, T1, sh);                             /* (t2 the block in RAM) */
+    rv_srli(R, T3, T3, sh);
+    rv_andi(R, T3, T3, -4 * words);
+    rv_add(R, T2, T2, T3);
+    rv_andi(R, T5, T1, -4 * words);                     /* (t5 its first word's tag, t4 where it goes, t6 its data) */
+    rv_and(R, T4, T5, S8);
+    rv_add(R, T4, T4, S4);
+    rv_add(R, T6, T4, S5);
+    rv_ori(R, T5, T5, 1);
+    rv_li(R, A5, 0xFF00);
+    for (int k = 0; k < words; k++) {
+        rv_lw(R, A2, 4 * k, T2);
+        emit_bswap(A3, A2, A4, A5);
+        rv_sw(R, A3, 4 * k, T6);
+        rv_sw(R, T5, 4 * k, T4);
+        if (k + 1 < words) {
+            rv_addi(R, T5, T5, 4);
+        }
+    }
+    emit_clk_add((uint32_t)words * bus->ram_read_wait);
+    rv_jl(R, hit);
+}
+
+/* (the loads' routines) an uncached load of RAM at t1's physical address
+   (aligned), as mips.c's load() through the bus: the bytes (LB and LH
+   sign-extended) into a0, the bus's read wait added to m->clk; back to ra
+   + 8. Outside the bus's RAM to slow. t2, t3, a2, a4, a5 used */
+static void emit_load_ram(const mips_t *m, int k, int slow)
+{
+    const mips_bus_t *bus = &m->bus;
+    int sh = 32 - (int)bus->ram_shift;
+    emit_ram_unit(bus, slow);
+    rv_slli(R, T3, T1, sh);
+    rv_srli(R, T3, T3, sh);
+    rv_add(R, T2, T2, T3);
+    switch (k) {
+    case RL_LW:
+        rv_lw(R, A2, 0, T2);
+        rv_li(R, A5, 0xFF00);
+        emit_bswap(A0, A2, A4, A5);
+        break;
+    case RL_LH:
+    case RL_LHU:
+        if (k == RL_LH) {
+            rv_lb(R, A0, 0, T2);
+        } else {
+            rv_lbu(R, A0, 0, T2);
+        }
+        rv_lbu(R, A2, 1, T2);
+        rv_slli(R, A0, A0, 8);
+        rv_or(R, A0, A0, A2);
+        break;
+    case RL_LB:
+        rv_lb(R, A0, 0, T2);
+        break;
+    default:
+        rv_lbu(R, A0, 0, T2);
+        break;
+    }
+    emit_clk_add(bus->ram_read_wait);
+    rv_jalr(R, X0, RA, 8);
+}
+
 bool jit_rv_routines(mips_t *m, mips_jit_t *j)
 {
     o_hi = (int32_t)offsetof(mips_t, hi);
@@ -1253,11 +1372,12 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     if (!imm12(o_status) || !imm12(o_entryhi) || !imm12(o_dtag) || !imm12(o_tlbc_lo)) {
         return false;
     }
-    /* stores inline: with the bus's RAM (units of a page at least, all
-       below the pages translated code can come from) and a D-cache */
+    /* the bus's RAM inline (stores, the loads' refills, uncached loads):
+       with its table (units of a page at least, all below the pages
+       translated code can come from) and a D-cache */
     const mips_bus_t *bus = &m->bus;
-    bool stores = bus->ram && m->dc.tag && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
-                  ((uint64_t)bus->ram_units << bus->ram_shift) <= JIT_PHYS_PAGES * 4096ull;
+    bool ram = bus->ram && m->dc.tag && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
+               ((uint64_t)bus->ram_units << bus->ram_shift) <= JIT_PHYS_PAGES * 4096ull;
     /* the indirect jumps' table first (16-byte entries, aligned: one lui
        reaches all three words) */
     j->jr = (jit_jr_t *)(((uintptr_t)j->top + 15) & ~(uintptr_t)15);
@@ -1295,7 +1415,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     rv_lw(R, T0, o_status, S0);
     rv_andi(R, S7, T0, (int32_t)MIPS_SR_KUC);
     rv_li(R, S8, m->dc.mask * 4);
-    if (stores) {
+    if (ram) {
         rv_li(R, S9, addr32(bus->ram));
         rv_li(R, S10, addr32(j->code_bits));
         rv_li(R, S11, addr32(bus->ram_last));
@@ -1403,20 +1523,23 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     }
     /* the loads (a1 the address, ra at the site's record: the PC | delay
        slot, the clocks pending | the instructions before << 16; back to ra +
-       8 with the value in a0): a D-cache hit through emit_translate(); else
-       the helper */
+       8 with the value in a0): a D-cache hit through emit_translate(), a
+       miss in the bus's RAM refilled there (blocks of up to 8 words), an
+       uncached load of RAM (kseg1, the TLB's uncached pages); else the
+       helper */
     static const void *const lhelper[RL_N] = {
         (const void *)mips_jit_lb, (const void *)mips_jit_lbu, (const void *)mips_jit_lh,
         (const void *)mips_jit_lhu, (const void *)mips_jit_lw,
     };
+    bool refills = ram && m->dc.block <= 8;
     for (int k = 0; k < RL_N; k++) {
         s_rload[k] = addr32(R->p);
-        int slow = rv_new_label(R);
+        int slow = rv_new_label(R), miss = rv_new_label(R), hit = rv_new_label(R), uncached = rv_new_label(R);
         if (k == RL_LW || k == RL_LH || k == RL_LHU) {
             rv_andi(R, T0, A1, k == RL_LW ? 3 : 1);
             rv_bnez(R, T0, slow);
         }
-        emit_translate(slow, false, o_tlbc_lo, -1);
+        emit_translate(slow, false, o_tlbc_lo, ram ? uncached : -1);
         if (!m->dc.tag) {                               /* (t1 the physical address) */
             rv_jl(R, slow);
         } else {
@@ -1429,7 +1552,8 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
                 rv_andi(R, T3, T1, -4);
                 rv_ori(R, T3, T3, 1);
             }
-            rv_bcc(R, RV_BNE, T2, T3, slow);
+            rv_bcc(R, RV_BNE, T2, T3, refills ? miss : slow);
+            rv_place(R, hit);
             rv_add(R, T0, T0, S5);
             rv_lw(R, A0, 0, T0);
             if (k != RL_LW) {
@@ -1447,6 +1571,14 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
                 }
             }
             rv_jalr(R, X0, RA, 8);
+            if (refills) {
+                rv_place(R, miss);
+                emit_refill(m, slow, hit);
+            }
+            if (ram) {
+                rv_place(R, uncached);                  /* (kseg1, the TLB's uncached pages: RAM alone) */
+                emit_load_ram(m, k, slow);
+            }
         }
         rv_place(R, slow);
         emit_slow(lhelper[k], false, exc_rec, j->exit);
@@ -1460,7 +1592,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         (const void *)mips_jit_sb, (const void *)mips_jit_sh, (const void *)mips_jit_sw,
     };
     s_rstore[0] = 0;
-    for (int k = 0; stores && k < RS_N; k++) {
+    for (int k = 0; ram && k < RS_N; k++) {
         int size = k == RS_SB ? 1 : k == RS_SH ? 2 : 4;
         s_rstore[k] = addr32(R->p);
         int slow = rv_new_label(R), uncached = rv_new_label(R);

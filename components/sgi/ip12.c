@@ -2162,10 +2162,12 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
     m->cfg = *cfg;
     m->info = sgi_model_info(SGI_INDIGO_R3000);
     m->clk_us = m->info->cpu_hz / 1000000;
-    /* (RAM for the translator's stores: bus_write()'s units, no wait states,
-       the memory bus's last word kept) */
+    /* (RAM for the translator's stores, D-cache refills and uncached loads:
+       bus_write()'s units, no wait states, the memory bus's last word kept;
+       bus_read()'s WAIT_RAM a read) */
     const mips_bus_t bus = { .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek,
-                             .ram = m->unit, .ram_units = 64, .ram_shift = 22, .ram_last = &m->floating };
+                             .ram = m->unit, .ram_units = 64, .ram_shift = 22, .ram_last = &m->floating,
+                             .ram_read_wait = WAIT_RAM };
     if (cfg->dcache_mem) {
         mips_init_split(&m->cpu, &s_cpu, &bus, cfg->cache_mem, cfg->dcache_mem);
     } else {
