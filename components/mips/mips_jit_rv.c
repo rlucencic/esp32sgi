@@ -81,6 +81,8 @@ static uint32_t s_rload[RL_N], s_rstore[RS_N];
 static uint32_t s_rtail;                                /* (the block's end: the clocks pending, the chain's check) */
 static uint32_t s_rjr;                                  /* (a JR's or JALR's end: ... and its target's block from
                                                            the table, jit_jr_t) */
+static uint32_t s_rxchk;                                /* (a stub's: its target page's mapping, jit_rv_stub()) */
+static uint32_t s_rflight;                              /* (... the load in flight committed) */
 
 static inline uint32_t addr32(const void *p)
 {
@@ -266,19 +268,30 @@ static void exit_to(const tr_t *t, uint32_t pc, uint32_t done)
  * the chain may go on (the clock before m->chain_end: t2 from tail(), >= 0
  * when it may not) through its slot, once the dispatcher has made that a
  * jump to the target's block; else, or until then, to the dispatcher.
- * Linked only where the target's block holds whenever this one runs: an
- * unmapped target, or one on this block's page (the same mapping), and no
- * load left in flight */
+ * Linked straight where the target's block holds whenever this one runs
+ * and no load is left in flight: an unmapped target, or one on this
+ * block's page (the same mapping). Through a stub (jit_rv_stub()) one on
+ * another kuseg page (xpage(): on while its page maps as when linked;
+ * kseg2's not, no code there in IRIX) or with a load in flight (committed
+ * there while the target's block is) */
+static bool xpage(const tr_t *t, uint32_t pc)
+{
+    return pc < 0x80000000u && (pc >> 12) != (t->va >> 12);
+}
+
 static bool linkable(const tr_t *t, uint32_t pc)
 {
     bool unmapped = pc >= 0x80000000u && pc < 0xC0000000u;
-    return !t->in_flight && !t->no_link && (unmapped || (pc >> 12) == (t->va >> 12));
+    if (t->no_link || (t->j->no_xlink && (t->in_flight || xpage(t, pc)))) {
+        return false;
+    }
+    return unmapped || (pc >> 12) == (t->va >> 12) || xpage(t, pc);
 }
 
-static void exit_static(tr_t *t, uint32_t pc, uint32_t done)
+static void exit_static(tr_t *t, uint32_t pc, uint32_t done, uint32_t page_why)
 {
     if (!linkable(t, pc)) {
-        exit_to(t, pc, done);
+        exit_to(t, pc, done | JIT_WHY(t->in_flight ? JIT_W_FLIGHT : t->no_link ? JIT_W_COP0_SLOT : page_why));
         return;
     }
     int out = rv_new_label(R);
@@ -292,7 +305,8 @@ static void exit_static(tr_t *t, uint32_t pc, uint32_t done)
     bool near = off >= -(1 << 20) && off < (1 << 20);   /* (one jal: the slot is the record less 16) */
     jal_abs(A0, t->j->exit);
     rv_word(R, pc);
-    rv_word(R, done | JIT_LINKABLE | (near ? 0 : JIT_SLOT_WORD));
+    rv_word(R, done | JIT_LINKABLE | (near ? 0 : JIT_SLOT_WORD) | (xpage(t, pc) ? JIT_XPAGE : 0) |
+               (t->in_flight ? JIT_FLIGHT : 0));
     if (!near) {
         rv_word(R, slot);
     }
@@ -317,6 +331,32 @@ void jit_rv_kill(uint32_t entry)
     uint32_t *e = (uint32_t *)(uintptr_t)entry;         /* (to the pre-header: a jal a0 then the record, or the
                                                            far form, lui and jalr a0) */
     *e = rv_j((e[-3] & 0xFFF) == (0x6Fu | (uint32_t)A0 << 7) ? -12 : -16, X0);
+}
+
+uint32_t jit_rv_stub(mips_jit_t *j, uint32_t va, uint32_t pa, uint32_t entry, uint32_t how)
+{
+    R->start = R->p = (uint32_t *)j->top;
+    R->end = (uint32_t *)j->lim;
+    R->full = false;
+    R->nlabels = R->nfixups = 0;
+    uint32_t at = addr32(R->p);
+    if (how & JIT_XPAGE) {                              /* (s_rxchk: on past the record) */
+        jal_abs(T3, s_rxchk);
+        rv_word(R, va);
+        rv_word(R, pa & ~0xFFFu);
+    }
+    if (how & JIT_FLIGHT) {                             /* (s_rflight: on to entry itself) */
+        jal_abs(T3, s_rflight);
+        rv_word(R, entry);
+        rv_word(R, *(const uint32_t *)(uintptr_t)entry);    /* (its first word: a drop makes it a jump back) */
+    } else {
+        jal_abs(X0, entry);
+    }
+    if (R->full) {
+        return 0;
+    }
+    j->top = (uint8_t *)R->p;
+    return at;
 }
 
 /* A MIPS register into x (r0: x0 itself) */
@@ -846,17 +886,17 @@ static void branch_exits(tr_t *t)
     switch (OP(w)) {
     case 0x00:
         rv_sw(R, S1, o_pc, S0);
-        exit_to(t, JIT_PC_SET, done);
+        exit_to(t, JIT_PC_SET, done | JIT_WHY(t->in_flight ? JIT_W_JR_FLIGHT : t->no_link ? JIT_W_JR_COP0 : JIT_W_JR_OFF));
         return;
     case 0x02: case 0x03:
-        exit_static(t, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2), done);
+        exit_static(t, ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2), done, JIT_W_PAGE_J);
         return;
     default: {
         int taken = rv_new_label(R);
         rv_bnez(R, S1, taken);
-        exit_static(t, pc + 8, done);
+        exit_static(t, pc + 8, done, JIT_W_PAGE_B);
         rv_place(R, taken);
-        exit_static(t, pc + 4 + ((uint32_t)SIMM(w) << 2), done);
+        exit_static(t, pc + 4 + ((uint32_t)SIMM(w) << 2), done, JIT_W_PAGE_B);
         return;
     }
     }
@@ -888,9 +928,9 @@ static void exact_stop(tr_t *t, int i)
             rv_place(R, nt);
             rv_sw(R, T0, o_npc, S0);
         }
-        exit_to(t, pc + 4, (uint32_t)(i + 1) | JIT_DELAY);
+        exit_to(t, pc + 4, (uint32_t)(i + 1) | JIT_DELAY | JIT_WHY(JIT_W_EXACT));
     } else {
-        exit_to(t, pc + 4, (uint32_t)(i + 1));
+        exit_to(t, pc + 4, (uint32_t)(i + 1) | JIT_WHY(JIT_W_EXACT));
     }
     rv_place(R, go);
 }
@@ -1001,10 +1041,10 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
         }
     } else if (t->ends_cop0) {
         tail(t, false);
-        exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
+        exit_to(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n | JIT_WHY(JIT_W_COP0));
     } else {
         tail(t, linkable(t, va + 4u * (uint32_t)t->n));
-        exit_static(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n);
+        exit_static(t, va + 4u * (uint32_t)t->n, (uint32_t)t->n, JIT_W_PAGE_F);
     }
     for (int s = 0; s < t->nstub; s++) {
         rv_place(R, t->stub[s].label);
@@ -1016,7 +1056,7 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
             rv_mv(R, A0, S0);
             call((const void *)mips_jit_raise);
         }
-        exit_to(t, JIT_PC_SET, t->stub[s].done);
+        exit_to(t, JIT_PC_SET, t->stub[s].done | JIT_WHY(JIT_W_EXC));
     }
     if (R->full || !rv_link(R)) {
         return 0;
@@ -1446,7 +1486,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
        to s2 there) */
     uint32_t exc_rec = addr32(R->p);
     rv_word(R, JIT_PC_SET);
-    rv_word(R, 0);
+    rv_word(R, JIT_WHY(JIT_W_EXC));
     /* a block's end (t1 its clocks pending; back to ra): m->clk += t1, t2 the
        clock less m->chain_end (>= 0: the chain's time is up). t0, t3 used */
     s_rtail = addr32(R->p);
@@ -1618,6 +1658,65 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         emit_store_ram(bus, size, slow, false);
         rv_place(R, slow);
         emit_slow(shelper[k], true, exc_rec, j->exit);
+    }
+    /* a stub's mapping check (jit_rv_stub(); t3 at its record: the target's
+       VA in kuseg, its physical page): while va maps to that page (the TLB's
+       recent lookups, valid), on past the record; else out to the
+       dispatcher at va (the linked exit's instructions already in s2, a
+       load still in flight). t0-t2 used */
+    uint32_t xmiss_rec = addr32(R->p);
+    rv_word(R, JIT_PC_SET);
+    rv_word(R, JIT_WHY(JIT_W_XMISS));
+    s_rxchk = addr32(R->p);
+    {
+        int miss = rv_new_label(R);
+        rv_lw(R, T0, 0, T3);
+        rv_srli(R, T1, T0, 12);                         /* (as s_rjr) */
+        rv_srli(R, T2, T0, 22);
+        rv_xor(R, T1, T1, T2);
+        rv_andi(R, T1, T1, MIPS_TLB_CACHE - 1);
+        rv_slli(R, T1, T1, 2);
+        rv_add(R, T1, T1, S3);
+        rv_lw(R, T2, 0, T1);
+        rv_srli(R, T0, T0, 12);
+        rv_slli(R, T0, T0, 12);
+        rv_or(R, T0, T0, S6);
+        rv_bcc(R, RV_BNE, T2, T0, miss);
+        rv_lw(R, T2, o_tlbc_lo, T1);
+        rv_andi(R, T0, T2, (int32_t)MIPS_LO_V);
+        rv_beqz(R, T0, miss);
+        rv_srli(R, T2, T2, 12);
+        rv_slli(R, T2, T2, 12);
+        rv_lw(R, T0, 4, T3);
+        rv_bcc(R, RV_BNE, T2, T0, miss);
+        rv_jalr(R, X0, T3, 8);
+        rv_place(R, miss);
+        rv_lw(R, T0, 0, T3);
+        rv_sw(R, T0, o_pc, S0);
+        rv_li(R, A0, xmiss_rec);
+        jal_abs(X0, j->exit);
+    }
+    /* a stub's load in flight (t3 at its record: the target's entry, its
+       first word when linked): while that word is there (a dropped block's
+       entry jumps back to its pre-header) m->ld_val into the register
+       m->ld_reg names (never 0: a load into r0 isn't left in flight), which
+       is then none; on to the entry either way.
+       t0-t2 used */
+    s_rflight = addr32(R->p);
+    {
+        int go = rv_new_label(R);
+        rv_lw(R, T0, 0, T3);
+        rv_lw(R, T1, 0, T0);
+        rv_lw(R, T2, 4, T3);
+        rv_bcc(R, RV_BNE, T1, T2, go);
+        rv_lbu(R, T1, o_ld_reg, S0);
+        rv_lw(R, T2, o_ld_val, S0);
+        rv_slli(R, T1, T1, 2);
+        rv_add(R, T1, T1, S0);
+        rv_sw(R, T2, 0, T1);
+        rv_sb(R, X0, o_ld_reg, S0);
+        rv_place(R, go);
+        rv_jalr(R, X0, T0, 0);
     }
     if (R->full || !rv_link(R)) {
         return false;

@@ -77,6 +77,7 @@
  *                      for the PROM to find)
  *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
  *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
+ *   SGI_JITLOG=<ms>    the MIPS translator's counts that often (the console's J)
  *   SGI_DSPPROF=<ms>   from then on the DSP's instructions counted by address:
  *                      the 40 commonest at the end, disassembled
  *   SGI_WAV=<file>     the DSP's sound (ip12_audio_read()) as a 16-bit stereo
@@ -825,6 +826,8 @@ static void state(double secs)
         char rep[320];
         mips_jit_report(c, rep, sizeof(rep));
         printf("translator: %s\n", rep);
+        mips_jit_why(c, rep, sizeof(rep));
+        printf("translator: %s\n", rep);
         extern uint64_t rvsim_steps, rvsim_calls;
         printf("translator: %llu RISC-V instructions run (%.2f a MIPS instruction), %llu calls into C (%.3f a MIPS "
                "instruction)\n", (unsigned long long)rvsim_steps, c->insns ? (double)rvsim_steps / (double)c->insns : 0.0,
@@ -961,6 +964,7 @@ int main(int argc, char **argv)
         }
     }
     double dsplog_ms = (e = getenv("SGI_DSPLOG")) ? atof(e) : 0, next_dsplog = dsplog_ms;
+    double jitlog_ms = (e = getenv("SGI_JITLOG")) ? atof(e) : 0, next_jitlog = jitlog_ms;
     double dspprof_ms = (e = getenv("SGI_DSPPROF")) ? atof(e) : -1;
     static uint32_t s_dspprof[65536];
     if ((e = getenv("SGI_WAV")) && *e) {
@@ -1025,6 +1029,7 @@ int main(int argc, char **argv)
             s_m.cpu.jit->no_branch = getenv("SGI_JITNOBRANCH") != NULL;
             s_m.cpu.jit->no_inline = getenv("SGI_JITNOINLINE") != NULL;
             s_m.cpu.jit->no_jr = getenv("SGI_JITNOJR") != NULL;
+            s_m.cpu.jit->no_xlink = getenv("SGI_JITNOXLINK") != NULL;
             s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
                                                                         the interpreter's run exactly) */
             if ((e = getenv("SGI_JITHOT"))) {
@@ -1173,6 +1178,16 @@ int main(int argc, char **argv)
             }
             next_dsplog += dsplog_ms;
         }
+#ifdef MIPS_JIT
+        if (jitlog_ms > 0 && s_m.cpu.jit && (double)s_m.cpu.clk >= next_jitlog * 1000.0 * s_m.clk_us) {
+            char rep[400];
+            mips_jit_report(&s_m.cpu, rep, sizeof(rep));
+            printf("[%9.3f ms] translator: %s\n", next_jitlog, rep);
+            mips_jit_why(&s_m.cpu, rep, sizeof(rep));
+            printf("[%9.3f ms] translator %s\n", next_jitlog, rep);
+            next_jitlog += jitlog_ms;
+        }
+#endif
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (s_wav) {

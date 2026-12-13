@@ -35,7 +35,43 @@ typedef struct mips_jit mips_jit_t;
 #define JIT_SLOT_WORD   0x20000000u     /* (... with a third word, its slot's address: a jal of two words) */
 #define JIT_JRT         0x10000000u     /* (... a JR's or JALR's whose target the table (jit_jr_t) didn't give:
                                            the dispatcher fills its entry with the block it finds there) */
+#define JIT_XPAGE       0x08000000u     /* (... with JIT_LINKABLE: its target on another kuseg page, linked
+                                           through a stub that checks the page's mapping, jit_rv_stub()) */
+#define JIT_FLIGHT      0x04000000u     /* (... with JIT_LINKABLE: a load left in flight, linked through a stub
+                                           that commits it while the target's block is there) */
 #define JIT_DONE        0x0000FFFFu     /* (... the instructions completed) */
+#define JIT_WHY(w)      ((uint32_t)(w) << 16)   /* (... why an exit leaves for the dispatcher, JIT_W_*: counted there) */
+#define JIT_WHY_OF(w)   (((w) >> 16) & 15u)
+enum {
+    JIT_W_LINKABLE,                     /* (none: a linkable exit, or a JR's through the table) */
+    JIT_W_PAGE_J,                       /* a fixed target on another mapped page (kseg2's, or kuseg's without
+                                           the stubs, SGI_JITNOXLINK): J or JAL's */
+    JIT_W_PAGE_B,                       /* ... a branch's */
+    JIT_W_PAGE_F,                       /* ... the next instruction (the block met its page's end) */
+    JIT_W_FLIGHT,                       /* a fixed target, a load left in flight (without the stubs, or with a
+                                           block-ending COP0 in the slot too) */
+    JIT_W_COP0_SLOT,                    /* a fixed target, a block-ending COP0 in the slot */
+    JIT_W_COP0,                         /* the block ended by a COP0 (cop0_ends()) */
+    JIT_W_JR_FLIGHT,                    /* a JR/JALR not through the table: a load in flight */
+    JIT_W_JR_COP0,                      /* ... a block-ending COP0 in its slot (jr k0; rfe) */
+    JIT_W_JR_OFF,                       /* ... the table off (SGI_JITNOJR) */
+    JIT_W_EXC,                          /* an exception (a helper's or the code's) */
+    JIT_W_EXACT,                        /* (exact mode) stopped where the interpreter would */
+    JIT_W_XMISS,                        /* a stub's target page not mapped as when it was linked */
+    JIT_W_N = 16
+};
+/* The dispatcher's turns by what ended the last one */
+enum {
+    JIT_T_STEP,                         /* one instruction interpreted: a delay slot, the caches isolated, an interrupt */
+    JIT_T_INTERP,                       /* no block at the PC: interpreted to the next jump */
+    JIT_T_LDREAD,                       /* the block's first instruction reads a load in flight */
+    JIT_T_TIME,                         /* a linked exit: the chain's time ran out */
+    JIT_T_UNLINKED,                     /* a linkable exit not linked (yet) */
+    JIT_T_JR_TIME,                      /* a JR/JALR through the table: the chain's time ran out */
+    JIT_T_JR_MISS,                      /* ... not in the table, or its page not in the TLB's recent lookups */
+    JIT_T_WHY,                          /* (then JIT_W_N more: exits by JIT_W_*) */
+    JIT_T_N = JIT_T_WHY + JIT_W_N
+};
 #define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
 #define JIT_JR_BITS     10
 #define JIT_JR          (1u << JIT_JR_BITS)     /* the indirect jumps' table's entries */
@@ -82,6 +118,8 @@ struct mips_jit {
     bool no_branch;                     /* branches left to the interpreter (to debug) */
     bool no_inline;                     /* loads and stores through the helpers, as before their routines (to compare) */
     bool no_jr;                         /* JR and JALR out to the dispatcher, as before the table (to compare) */
+    bool no_xlink;                      /* exits to another kuseg page or with a load in flight out to the
+                                           dispatcher, as before their stubs (to compare) */
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
                                            slice's end, an interrupt due (mips_jit_stop() after each
                                            instruction) */
@@ -92,7 +130,9 @@ struct mips_jit {
     struct {
         uint32_t translations, flushes, drops, insns, code_bytes, untranslatable, links;
         uint32_t jr_misses, jr_fills;   /* (JR/JALR out to the dispatcher with JIT_JRT, entries filled) */
+        uint32_t stubs;                 /* (links through a stub: JIT_XPAGE, JIT_FLIGHT) */
         uint64_t blocks_run, block_insns, interp_insns, interp_steps;
+        uint32_t turns[JIT_T_N];        /* (the dispatcher's turns by what ended the last one) */
     } st;
 };
 
@@ -112,6 +152,12 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
  * jump to its pre-header, which leaves for the dispatcher at its PC */
 void jit_rv_link(uint32_t slot, uint32_t done, uint32_t entry);
 void jit_rv_kill(uint32_t entry);
+/* A stub at j->top (0: no room below j->lim) for a link checked at each
+ * pass (how: JIT_XPAGE, JIT_FLIGHT): the target page's mapping still va to
+ * pa's (else out to the dispatcher at va), the load in flight committed
+ * while the block at entry is there (else on to its pre-header, the load
+ * still in flight), then on to entry */
+uint32_t jit_rv_stub(mips_jit_t *j, uint32_t va, uint32_t pa, uint32_t entry, uint32_t how);
 /* The registers an instruction reads (a mask; for a load, its base; for
  * LWL/LWR also rt) */
 uint32_t jit_reads(uint32_t w);

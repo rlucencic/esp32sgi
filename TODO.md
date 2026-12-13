@@ -791,15 +791,34 @@ Left in phase 6 (graphics):
     counters cleared at a translation (never before: 4x the translations).
     On the Tab5 no flush in 20 plays, 180-279 ms of made-up sound a play,
     xdm's login ~176 s after Start.
-  - [ ] A user program runs flat out ~2-3 minutes after the login (PCs at
-    0x0040xxxx and in the shared libraries, ~4.6 s on the Tab5): a play
-    meeting it made up 4.1 s of sound. Find what IRIX starts then.
+  - [x] What runs flat out ~2-3 minutes after the login (2026-12-10): IRIX's
+    `objectserver` (Cadmin's, started by /etc/init.d/cadmin), about every 6
+    minutes: ~3,900 locked updates of its database (7,800 `sigprocmask`,
+    55 `msync`: `par` on the board), then a look at the filesystems. ~20 M
+    instructions, 0.6-4 s on the Tab5 with the machine at ~15% of real time
+    (a play meeting it made up 4.1 s). The board's disk has more to do (its
+    database 80 KB, the host's copy 53 KB, quiet for 11 minutes with or
+    without the drives and today's date). Its code ran ~7 instructions a
+    chain (31.8 on average): user code's calls across pages go through the
+    dispatcher (docs/jit-design-2026-12-06.md, "Where it stands", item 2).
+  - [x] Links through stubs (2026-12-13, docs/jit-design-2026-12-06.md, "Why
+    chains end; links through stubs"): the dispatcher's turns counted by
+    what ended them (the host's desktop: exits to another kuseg page 10%,
+    loads left in flight by delay slots 20%, chains out of time 24%); both
+    kinds linked through stubs made as they're linked (the mapping checked
+    in the TLB's recent lookups; the load committed while the target block
+    is still there). The host's turns 37.2 -> 28.9 M; on the Tab5 the
+    login ~170 s (~176), plays 158-253 ms of made-up sound (a mean of 207,
+    220 before), `objectserver`'s burst 42 instructions a chain (~7) at
+    about the same speed.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order): the loads' and stores' routines (SW waits on the emulated RAM's
-    own PSRAM writes; a load's hit path inline), the dispatcher (fixed exits
-    not linked, longer chains than 64 clocks), MIPS registers kept in
+    own PSRAM writes; a load's hit path inline), the dispatcher (chains
+    longer than 64 clocks: on the host 256 took the turns out of time 11.1
+    -> 2.8 M but the instructions up 10%; COP0 writes that needn't end a
+    block; `objectserver`'s burst profiled again), MIPS registers kept in
     RISC-V's within a block, the arena over a longer session (2.9 of 3.5 MB
-    after 20 plays), a load's or store's record in one word, the FPU through
+    after 36 plays, then a flush at rest), a load's or store's record in one word, the FPU through
     C, what the JR table leaves (`jr k0; rfe`, its misses), the DSP's
     headroom for a play's second phase (esp32emu's translator taking the
     SSI's fast interrupts in blocks).

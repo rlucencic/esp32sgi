@@ -1091,6 +1091,8 @@ static bool console_command(const char *line)
         char text[320];
         mips_jit_report(&s_mach->cpu, text, sizeof(text));
         emu_console_printf("translator: %s\n", text);
+        mips_jit_why(&s_mach->cpu, text, sizeof(text));
+        emu_console_printf("translator %s\n", text);
         dsp56k_jit_stats_t st;
         dsp56k_jit_stats(s_dsp, &st);
         emu_console_printf("the DSP's translator: %u blocks made, %u flushes, %llu runs of them, %llu instructions (%llu "

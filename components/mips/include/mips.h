@@ -329,6 +329,8 @@ void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes);
 void mips_jit_flush(mips_t *m);
 /* Its counts (translations, flushes, blocks run, ...) as text */
 void mips_jit_report(const mips_t *m, char *buf, int len);
+/* The dispatcher's turns by what ended the last one (mips_jit.h's JIT_T_*) as text */
+void mips_jit_why(const mips_t *m, char *buf, int len);
 #else
 static inline void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes) { (void)m; (void)pa; (void)bytes; }
 static inline void mips_jit_flush(mips_t *m) { (void)m; }

@@ -21,8 +21,10 @@
  * user mode (an address error though the table has the target from the
  * handler's own JR), a loop of one block through its JR alone, and in some
  * user programs calls of a landing page mapped by ASID (0's and 5's, or
- * 5's invalid) after an ASID's change, its page looked up by loads too:
- * each check of the table's routine planted away, a case fails), run three
+ * 5's invalid) after an ASID's change, by JALR or JAL (another kuseg
+ * page's block linked through a stub), its page looked up by loads too:
+ * each check of the table's and the stubs' routines planted away, a case
+ * fails), run three
  * times (a loop at its end), then a store to the device's stop address and
  * a SYSCALL: the
  * block ends after the store, so both runs stop at the same instruction.
@@ -37,7 +39,10 @@
  * memory, so no stale code and the same fetch costs on both sides), whose
  * programs also overwrite instructions behind them with other ALU
  * instructions: the blocks there must be dropped and translated again when
- * the next pass comes round.
+ * the next pass comes round; in those across two pages, a J from the first
+ * with a load in its slot to the second, whose target is later overwritten
+ * with an instruction reading the load's register (a stub's load in flight
+ * must stay so when its target was dropped).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,10 +274,12 @@ static bool at_stop(uint32_t pc)
 
 static bool s_seq_inside[BODY + 16];                    /* (a sequence's words after its first) */
 static bool s_seq_word[BODY + 16];                      /* (... and its first: no store overwrites them) */
+static uint32_t s_ow;                                   /* (r23's word, an ADDIU the overwrites write) */
 
 static void make_program(void)
 {
-    int n = 0;
+    int n = 0, cross_t = 0;
+    bool crossed = false, asid_seq = false;
     memset(s_seq_inside, 0, sizeof(s_seq_inside));
     memset(s_seq_word, 0, sizeof(s_seq_word));
     if (s_spin && s_spin_jr == 2) {                     /* addiu r25, r25, -1; slti r1, r25, 1; sll r1, r1, 5;
@@ -308,6 +315,53 @@ static void make_program(void)
     while (n < BODY) {
         uint32_t r = below(100);
         int left = BODY - n;
+        uint32_t ow_rs = (s_ow >> 21) & 31;
+        if (s_noicache && (s_code_va & 0xFFFu) == 0xF00u && !crossed && n >= 50 && n <= 60 && ow_rs >= 1 &&
+            ow_rs <= 15) {                              /* a J across the page's end, a load in its slot: its target
+                                                           later overwritten with r23's word, which reads the load's
+                                                           register (the target's block dropped, the J's kept: its
+                                                           stub's load in flight must stay so) */
+            cross_t = 64 + (int)below(6);
+            s_prog[n] = 0x08000000u | (((s_code_va + 4u * (uint32_t)cross_t) >> 2) & 0x03FFFFFFu);
+            s_prog[n + 1] = enc_i(0x23, base(), ow_rs, mem_offset(4));
+            n += 2;
+            crossed = true;
+            continue;
+        }
+        if (cross_t && n > cross_t + 1) {               /* (... behind the target) */
+            if (!s_seq_word[cross_t]) {
+                s_prog[n++] = enc_i(0x2B, 22, 23, 4 * (uint32_t)cross_t);
+            }
+            cross_t = 0;
+            continue;
+        }
+        if (s_alt_inv && !asid_seq && r >= 40 && r < 46 && left >= 12) {
+            /* ASID 5 in odd passes, 0 in even ones; a load through r24 (ASID
+               5's page invalid: its TLBL, the handler on past it, keeps that
+               lookup in the TLB's recent lookups), then a JAL to the landing,
+               linked through a stub in ASID 0's pass: its mapping must be
+               valid to go on. Whole (no branch lands inside) */
+            static const uint32_t seq[] = {
+                0x32810001u,                            /* andi r1, r20, 1 */
+                0x00011180u,                            /* sll r2, r1, 6 */
+                0x00010A00u,                            /* sll r1, r1, 8 */
+                0x00220821u,                            /* addu r1, r1, r2: 320 (ASID 5) or 0 */
+                0x40815000u,                            /* mtc0 r1, EntryHi */
+                0x10000001u,                            /* beq zero, zero, +1 */
+                0x00000000u,
+                0x8F030000u,                            /* lw r3, 0(r24) */
+                0x0C000000u,                            /* jal LAND_VA */
+                0x00000000u,
+            };
+            for (int q = 0; q < (int)(sizeof(seq) / sizeof(seq[0])); q++) {
+                s_prog[n + q] = q == 8 ? 0x0C000000u | ((LAND_VA >> 2) & 0x03FFFFFFu) : seq[q];
+                s_seq_word[n + q] = true;
+                s_seq_inside[n + q] = q > 0;
+            }
+            n += (int)(sizeof(seq) / sizeof(seq[0]));
+            asid_seq = true;
+            continue;
+        }
         if (r < 12 && left >= 3) {                      /* a branch forward, its slot */
             static const uint8_t ops[] = { 0x04, 0x05, 0x06, 0x07, 0x01, 0x01 };
             uint32_t op = ops[below(sizeof(ops))];
@@ -318,7 +372,13 @@ static void make_program(void)
             n += 2;
         } else if ((r < 15 || (s_alt && r < 40)) && left >= 4) {   /* J, JAL forward; JR, JALR to the loop's end */
             uint32_t x = below(4);
-            if (x >= 2 && s_alt && left >= 6) {         /* (after an ASID's change: the target's page the other;
+            bool jal_land = x >= 2 && s_alt && below(2);    /* (a JAL to the landing: its exit linked through a
+                                                           stub; half of them in the ASID they meet, which differs
+                                                           from pass to pass) */
+            if (s_alt && left >= 6 && (x >= 2 ? !jal_land || below(2) : below(2) == 0)) {   /* (after an ASID's change: the target's page the other
+                                                           (before J/JAL forward too: the ASID kept on, a load
+                                                           through r24 putting ASID 5's invalid page in the TLB's
+                                                           recent lookups before a JAL linked in ASID 0's);
                                                            the interpreter takes the MTC0 on to the next jump: a
                                                            branch first, so the JR starts a block) */
                 s_prog[n++] = 0x40805000u | (below(2) ? 28u << 16 : 0);    /* mtc0 gp or zero, EntryHi */
@@ -330,8 +390,9 @@ static void make_program(void)
             uint32_t to = at + 4 * (2 + below((uint32_t)(left - 1)));
             if (x < 2) {
                 s_prog[n] = (x ? 0x0C000000u : 0x08000000u) | ((to >> 2) & 0x03FFFFFFu);
-            } else if (s_alt) {
-                s_prog[n] = enc_r(19, 0, 31, 0, 0x09);  /* (jalr r31, r19: the landing, which returns) */
+            } else if (s_alt) {                         /* (jalr r31, r19 or jal: the landing, which returns; the
+                                                           JAL's exit linked through a stub) */
+                s_prog[n] = jal_land ? 0x0C000000u | ((LAND_VA >> 2) & 0x03FFFFFFu) : enc_r(19, 0, 31, 0, 0x09);
             } else if (x == 2 && below(4) == 0) {
                 s_prog[n] = enc_r(30, 0, 0, 0, 0x08);   /* (jr r30: kseg0 from user mode, an address error,
                                                            though the table has the address from kernel mode;
@@ -409,10 +470,14 @@ static void make_program(void)
     s_prog[n++] = enc_i(0x2B, 21, 0, 0x100);            /* sw zero, 0x100(r21): the stop */
     s_prog[n++] = 0x0000000Cu;                          /* SYSCALL (never reached) */
     s_nprog = n;
-    /* a branch or jump into a sequence goes to its first word instead */
+    /* a branch or jump into a sequence goes to its first word instead (not
+       a sequence's own) */
     for (int b = 0; b < n; b++) {
         uint32_t w = s_prog[b], op = w >> 26;
         int t;
+        if (s_seq_word[b]) {
+            continue;
+        }
         if (op == 0x01 || (op >= 0x04 && op <= 0x07)) {
             t = b + 1 + (int16_t)(w & 0xFFFF);
             if (t >= 0 && t < n && s_seq_inside[t]) {
@@ -621,6 +686,7 @@ int main(int argc, char **argv)
         s_alt = s_user && below(2) == 0;
         s_alt_inv = s_alt && below(1000) < 500;         /* (not below(2): its bit followed s_alt's) */
         s_code_va = s_user ? USER_VA | (CODE_PA & 0xFFFu) : (uncached ? 0xA0000000u : 0x80000000u) | CODE_PA;
+        s_ow = enc_i(0x09, src(), dst(), below(0x10000));
         make_program();
         for (int k = 0; k < s_nprog; k++) {
             put_word(CODE_PA + 4u * (uint32_t)k, s_prog[k]);
@@ -664,7 +730,7 @@ int main(int argc, char **argv)
         s.cpu.r[25] = 2000;                             /* (the tight loop's passes) */
         s.cpu.r[22] = code_va;                          /* (the body: overwritten through it; the JR spin's start) */
         s.cpu.r[30] = s_user ? HOP_VA : (s.cpu.r[19] ^ 0x20000000u);     /* (kseg0 <-> kseg1: the same page) */
-        s.cpu.r[23] = enc_i(0x09, src(), dst(), below(0x10000));     /* (an ADDIU to write there) */
+        s.cpu.r[23] = s_ow;                             /* (an ADDIU to write there) */
         s.cpu.hi = rnd();
         s.cpu.lo = rnd();
         s.cpu.pc = code_va;

@@ -148,7 +148,8 @@ static void drop_page(mips_jit_t *j, uint32_t pa)
                 break;
             }
         }
-        jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher) */
+        jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher; a stub's
+                                                           load in flight stays so) */
         jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
         if (e->entry == b->entry) {
             e->va = e->pa = 1;                          /* (it would only jump to the dispatcher now) */
@@ -288,6 +289,7 @@ void mips_jit_run(mips_t *m)
     uint32_t pend_slot = 0, pend_target = 0, pend_done = 0;     /* the last exit, if it can be linked */
     uint32_t pend_flushes = 0;                          /* (the flushes then: its slot's code gone since if more) */
     uint32_t pend_jr = 0;                               /* (... or a JR's target the table didn't have) */
+    uint32_t pend_how = 0;                              /* (... JIT_XPAGE, JIT_FLIGHT: through a stub) */
     while (m->clk < m->until) {
         uint32_t link_slot = pend_slot, jr_target = pend_jr;
         pend_slot = pend_jr = 0;
@@ -296,6 +298,7 @@ void mips_jit_run(mips_t *m)
         }
         if (m->delay || (m->status & (MIPS_SR_ISC | MIPS_SR_SWC)) || irq_due(m)) {
             uint64_t n = m->insns;
+            j->st.turns[JIT_T_STEP]++;
             mips_step(m);
             j->st.interp_insns += m->insns - n;
             wait_tick(m, &tick, 1);
@@ -319,6 +322,7 @@ void mips_jit_run(mips_t *m)
         }
         if (!b) {
             uint64_t n = m->insns;
+            j->st.turns[JIT_T_INTERP]++;
             interp_run(m, &tick);
             j->st.interp_insns += m->insns - n;
             continue;
@@ -326,6 +330,7 @@ void mips_jit_run(mips_t *m)
         if (m->ld_reg) {
             if (b->reads0 & (1u << m->ld_reg)) {
                 uint64_t n = m->insns;
+                j->st.turns[JIT_T_LDREAD]++;
                 mips_step(m);                           /* (it reads the load's old value) */
                 j->st.interp_insns += m->insns - n;
                 wait_tick(m, &tick, 1);
@@ -335,9 +340,21 @@ void mips_jit_run(mips_t *m)
             m->ld_reg = 0;
         }
         if (link_slot && pend_flushes == j->st.flushes && b->va == pend_target && !linked(link_slot, pend_done)) {
-            jit_rv_link(link_slot, pend_done, b->entry);    /* (the last exit straight to this block from now on) */
-            sync_code((void *)(uintptr_t)link_slot, 12);
-            j->st.links++;
+            uint32_t to = b->entry;
+            if (pend_how) {                             /* (checked at each pass: a stub; the target's first
+                                                           instruction doesn't read a load in flight, above) */
+                uint8_t *at = j->top;
+                to = j->lim - j->top >= JIT_BLOCK_ROOM ? jit_rv_stub(j, b->va, b->pa, b->entry, pend_how) : 0;
+                if (to) {
+                    sync_code(at, (size_t)(j->top - at));
+                    j->st.stubs++;
+                }
+            }
+            if (to) {
+                jit_rv_link(link_slot, pend_done, to);  /* (the last exit straight to this block from now on) */
+                sync_code((void *)(uintptr_t)link_slot, 12);
+                j->st.links++;
+            }
         }
         if (jr_target && b->va == jr_target) {          /* (the JR's target from the table from now on) */
             jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
@@ -357,10 +374,16 @@ void mips_jit_run(mips_t *m)
             pend_flushes = j->st.flushes;
             pend_target = rec[0];
             pend_done = rec[1] & JIT_DONE;
+            pend_how = rec[1] & (JIT_XPAGE | JIT_FLIGHT);
             looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */
+            j->st.turns[looped ? JIT_T_TIME : JIT_T_UNLINKED]++;
         } else if (rec[1] & JIT_JRT) {
             pend_jr = m->pc;                            /* (set by the routine; aligned, or no block has it) */
             j->st.jr_misses++;
+            j->st.turns[(int32_t)((uint32_t)m->clk - m->chain_end) >= 0 ? JIT_T_JR_TIME : JIT_T_JR_MISS]++;
+                                                        /* (as s_rjr: the clock's low word against chain_end) */
+        } else {
+            j->st.turns[JIT_T_WHY + JIT_WHY_OF(rec[1])]++;
         }
         if (rec[1] & JIT_DELAY) {
             m->pc = rec[0];                             /* (exact mode: stopped before a delay slot) */
@@ -398,6 +421,22 @@ void mips_jit_run(mips_t *m)
            all linked once translated, so it runs as such a chain; the checks
            after other chains, and the scans repeated at the same blocks, were
            ~7% of the Tab5's core 1 at a play's start, 2026-12-10) */
+    }
+}
+
+void mips_jit_why(const mips_t *m, char *buf, int len)
+{
+    static const char *const name[JIT_T_N] = {
+        "step", "interp", "ldread", "time", "unlinked", "jr-time", "jr-miss",
+        "dropped", "page-j", "page-b", "page-f", "flight", "cop0-slot", "cop0", "jr-flight", "jr-cop0", "jr-off",
+        "exc", "exact", "xmiss",
+    };
+    const mips_jit_t *j = m->jit;
+    int n = snprintf(buf, (size_t)len, "%u links through stubs; turns:", j ? (unsigned)j->st.stubs : 0u);
+    for (int k = 0; j && k < JIT_T_N && n < len; k++) {
+        if (j->st.turns[k]) {
+            n += snprintf(buf + n, (size_t)(len - n), " %s %u", name[k] ? name[k] : "?", (unsigned)j->st.turns[k]);
+        }
     }
 }
 

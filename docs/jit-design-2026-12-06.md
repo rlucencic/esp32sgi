@@ -1221,8 +1221,29 @@ sound: the first play 1,056 ms (`sfplay`'s first start), plays 2-8
 from 2.0 to 6.6 s after the command a user program ran flat out (PCs at
 0x0040xxxx and in the shared libraries at 0x0E60xxxx and 0x0FABxxxx,
 ~850,000 instructions every 0.2 s), as in the 2.56 MB measurement's play
-10 and the host's bursts of ~3,000 translations at play 8 or 9: something
-IRIX starts ~2-3 minutes after the login, unidentified.
+10 and the host's bursts of ~3,000 translations at play 8 or 9.
+
+**The burst is IRIX's `objectserver`** (Cadmin's system-management
+object server, started by /etc/init.d/cadmin): the PCs at 0x0049-0x004A
+are only its code (0x00400000-0x004A4000) among the programs linking
+libCadmin (0x0E5F0000), with libC (0x0F8B0000) and libc (0x0FA90000).
+On the Tab5 at rest it comes about every 6 minutes (363.6 s apart twice;
+6 minutes after the previous one ended once), 0.6-4 s long, the machine
+at ~15% of real time meanwhile (~900,000 instructions every 0.2 s), so
+the speaker's made-up count climbs even with nothing playing. `ps` gave
+it 12 s of CPU; `par -s -SS -p` over one: a thread woken
+(`ioctl(UIOCUNBLOCK)`), ~3,900 locked updates of its memory-mapped
+database (7,800 `sigprocmask`, 123 `time`, 55 `msync`), then four
+messages to famd, `stat` of /etc/mtab and /etc/fstab, `statfs /`. The
+board's disk has more for it (/var/Cadmin/data/database 81,920 bytes,
+written by each run, against the host copy's 53,248): the host's stayed
+at 2 s of CPU for 11.5 minutes after the login, with a CD-ROM and a
+floppy attached and with today's date (`SGI_TIME=now`). Core 1 over a
+burst's first 1.6 s: the routines 42.9% (LW 15.9%, SW 13.2%, the JR
+table's lookup 6.7%), the blocks 26.7%, the dispatcher 14.8%, the TLB in
+C ~6%; ~20 M instructions in 2.9 M chains, ~7 instructions a chain
+(31.8 on average since the boot): a C++ program's calls cross pages,
+and a user page's fixed exits aren't linked (item 2 below).
 
 **Lockstep's one difference, known**: IRIX's run with `SGI_JITEXACT` to
 40 s ends with t8 0x6F in the translator and 0x46 in the interpreter.
@@ -1231,7 +1252,103 @@ keeps the load in flight (its delay slot), the block has written t8
 already; the next instruction (`lbu $t5,0($s0)`) doesn't read t8. The
 same on 12-09's build: a stop's artifact, not a bug.
 
-## Where it stands (2026-12-10)
+## Why chains end; links through stubs (2026-12-13)
+
+The dispatcher's turns counted by what ended the one before (mips_jit.h's
+`JIT_T_*`; an exit's record carries why it isn't linked, `JIT_W_*`; the
+console's `J` prints them on a second line, the host at its end and with
+`SGI_JITLOG=<ms>`). The host's desktop with ten plays (the boot, the
+login, `sfplay` every 10 s from 300 s, to 400 s; 3.5 MB):
+
+| what ended the turn before | turns | |
+|---|---|---|
+| a linked exit: the chain's 64 clocks ran out | 8.87 M | 24% |
+| a fixed exit with a load left in flight (a delay slot's) | 7.53 M | 20% |
+| a fixed exit to another kuseg page (J/JAL 2.68 M, branches 0.85 M, the page's end 0.19 M) | 3.72 M | 10% |
+| no block at the PC: interpreted to the next jump | 3.47 M | 9% |
+| `jr k0; rfe` (a block-ending COP0 in a JR's slot) | 3.36 M | 9% |
+| a block ended by its COP0 (Status, EntryHi, TLBR, RFE) | 3.08 M | 8% |
+| a JR/JALR through the table: its time ran out / not in it | 1.25 / 2.50 M | 10% |
+| one instruction interpreted (a delay slot, an interrupt), an exception, a linkable exit not linked yet | 3.31 M | 9% |
+| all | 37.2 M | |
+
+The cross-page exits this was meant for were a tenth; the loads left in
+flight twice that, and the block after one read the load's register on
+its first instruction 7 times in 7.5 M (the dispatcher interprets that
+one).
+
+**Both linked through stubs** (`jit_rv_stub()`): when the dispatcher
+links such an exit it makes a stub at the arena's top and links the
+exit's slot to it:
+
+- **another kuseg page**: the stub's record holds the target's VA and
+  physical page; `s_rxchk` looks the VA up in the TLB's recent lookups
+  (as the JR table's routine does) and goes on while it maps there,
+  valid, else out to the dispatcher at the VA (`xmiss`). Not kseg2's
+  (no code there in IRIX, and none in the tests).
+- **a load in flight**: the record holds the target's entry and that
+  entry's first word when linked; `s_rflight` commits `m->ld_val` into
+  `m->ld_reg`'s register while that word is still there and goes on to
+  the entry either way. A dropped block's entry is a jump back to its
+  pre-header, so a dropped target leaves the load in flight for the
+  dispatcher: the rewritten code's first instruction reads the old value,
+  as the interpreter's would. Committed in the exit's slot instead, that
+  instruction would read the new one. A load in flight is linked only
+  to a block whose first instruction doesn't read it.
+
+A first try gave every kuseg block a checked entry instead (12 bytes):
+3.8% more code, the boot's flushes earlier, and on the host a 14th flush
+at the first play. A stub is made only for an exit that runs: ~1,100 an
+arena (14,790 over the run's 13 flushes), 16-24 bytes each.
+
+| the host's desktop, ten plays | before | through stubs |
+|---|---|---|
+| chains run | 31.82 M | 23.45 M |
+| instructions a chain | 28.3 | 38.4 |
+| the dispatcher's turns | 37.2 M | 28.9 M |
+| ... the chain's time out / a stub's mapping missed | 8.87 M / - | 11.08 M / 0.17 M |
+| RISC-V instructions run | 23.46 G | 23.16 G |
+| flushes (all while booting) | 13 | 13 |
+
+(`SGI_JITNOXLINK` builds the old way, to compare.)
+
+jit_test: the user programs call the landing page by JAL too, half of
+those in the ASID they meet, with ASID changes before forward jumps as
+well; in programs whose ASID 5 page is invalid, a sequence that runs in
+ASID 5 on odd passes, faults a load on that page (the handler goes on
+past it, the lookup kept) and then JALs to the landing, linked on an
+even pass in ASID 0; in the second half's programs across two pages, a J
+from the first with a load in its slot to the second, whose target is
+later overwritten with an instruction reading the load's register. Nine
+plants fail cases: each check of `s_rxchk` (the mapping skipped, the
+physical page, V, the key's page), a link that skips the stub, a commit
+made after the target was dropped, none made, one that leaves the load
+in flight too, a miss counting an instruction more. The JR table's ten
+plants still fail cases (one now hangs the test instead). An earlier
+form of the V plant passed: ASID 5 never outlived the jump that set it
+until the sequence above. IRIX in lockstep as the interpreter (40 s,
+1,016,597,939 instructions).
+
+**The Tab5**: xdm's login up at the first look, 170.0 s after the reset
+(`bootprof.py`'s 5 s slots, the panel looked at from 170 s on; the last
+build 176.5 s, 170.0 s not yet). The
+plays at the desktop: 158-253 ms of made-up sound a play, a mean of 207
+over 26 (the last build's 180-279, a mean of 220 over 18). No flush in
+the 36 plays after the login (the arena 2,942 of 3,562 KB after them);
+one in the 13 minutes at rest that followed, whose busy stretches were
+two bursts (13,500 translations in all): a longer session does fill the
+arena (item 5 below). The first measurement of them seemed to
+grow to 310-456 ms from the 17th play on: IRIX's Console had filled, and
+each play's new prompt scrolled the window (the X server's copy, LG1's
+frame copies: `memcpy` 3.6% of core 1); `clear` and the next ten were
+158-230 ms. A play's measurement starts from a cleared Console and runs
+fewer plays than the window has lines. `objectserver`'s burst at rest
+(`jpoll.py`: `i` and `J` every second): 11.6 M instructions in 275,000
+chains, 42 instructions a chain (~7 on the last build), 405,000 turns,
+the machine at ~12% of real time in its busiest second as before, 2.3 s
+of made-up sound.
+
+## Where it stands (2026-12-13)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
 with `SGI_JITEXACT`):
@@ -1258,9 +1375,10 @@ with `SGI_JITEXACT`):
 | SW in one store | 12-10 | the same time (the PSRAM write's wait moved into the blocks' code) |
 | LG1's copies smaller, the arena 3.5 MB | 12-10 | the copies' pop-up planes packed (3.1 -> 1.9 MB of PSRAM) |
 | The heat counters cleared | 12-10 | 4x fewer translations; no flush in 20 plays on the Tab5, the arena 2.9 of 3.5 MB after them |
+| Links through stubs | 12-13 | exits to another kuseg page and those leaving a load in flight linked, checked by a stub at each pass: the host's turns 37.2 -> 28.9 M, 28.3 -> 38.4 instructions a chain; `objectserver`'s burst ~7 -> 42 a chain; the Tab5's login ~6 s sooner |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~176 s now (261 s before the room and COP0 steps,
+(12-06), ~5 min (12-08), ~170 s now (~176 s before the stubs, 261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
 3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
@@ -1268,8 +1386,8 @@ speaker's made-up sound ~0.18-0.28 s a play with no flush in twenty plays
 (~0.26-0.34 s at 2.56 MB, ~0.5-0.75 s with the 2 MB arena before it
 filled, 0.64-0.94 s once it flushed every play; the 300 ms lead; a lead
 of up to 600 ms took off ~0.1 s on average, less than the plays vary),
-save a play that meets the unidentified burst ~2-3 minutes after the
-login (4.1 s).
+save a play that meets IRIX's `objectserver` at its database (every ~6
+minutes, up to 4 s; 4.1 s made up).
 
 **Left**, by core 1 over the board's boot (above: the shared routines
 21-25%, the blocks' own code 13-14%, the dispatcher 9-10%, the CPU's C
@@ -1294,16 +1412,17 @@ board waits on: the routines the blocks call and the code they run are.
    page's lookup shorter); the interpreter's I-cache refills straight
    from the bus's RAM (`refill` and `bus_fetch` ~2.4% of the boot).
 2. **The dispatcher** (9-10% of the boot, ~400 clocks a turn; measured
-   above): its lookup's PSRAM reads (a third of it: a small table of
-   the last blocks found in internal RAM, or the bucket's first block
-   kept in the table itself), MTC0 to Status or EntryHi that needn't end
-   a block (~20% of the turns), fixed exits not linked (37.5%
-   of the host's 24.95 M turns: count the reasons apart first: another
-   page of mapped code, a load in flight at the block's end, a
-   block-ending COP0 in the slot; a user program's calls across pages
-   could link with the target page's mapping checked when entered) and
-   the chain's 64 clocks (29%: longer chains, watching the wait-loop
-   check's instruction counts, the 2026-12-07 lesson).
+   above). Its turns since the stubs, by what ended the one before (the
+   host's desktop, 28.9 M; "Why chains end", above): the chain's 64
+   clocks 11.1 M (38%: 256 clocks on the host took them to 2.8 M, but
+   the instructions rose 10%, the idle loop found later, the 2026-12-07
+   lesson: measure on the board), no block at the PC 3.5 M, `jr k0; rfe`
+   3.4 M and JR targets not in the table 2.4 M (item 8), a block ended by
+   its COP0 3.1 M (MTC0 to Status or EntryHi that needn't end a block),
+   one instruction interpreted (a delay slot, an interrupt) 1.9 M. Its
+   lookup's PSRAM reads are a third of a turn (a small table of the last
+   blocks found in internal RAM, or the bucket's first block kept in the
+   table itself).
 3. **MIPS registers kept in RISC-V registers** inside a block (each
    instruction loads and stores mips_t's now; 21.8 RISC-V instructions a
    MIPS instruction on the host): fewer instructions and smaller blocks,
@@ -1313,13 +1432,15 @@ board waits on: the routines the blocks call and the code they run are.
    (above: critical sections 7.1% -> 3.9% of a play's start); a
    translation and the links made right after it in one critical section
    could take a little more.
-5. **The flushes**: none in twenty plays at 3.5 MB with the heat
-   counters cleared (above), 13 while booting; the arena 2.9 of 3.5 MB
-   after the plays: watch it over a longer session. Dropping the oldest
-   part instead of everything was tried and is worse (above); keeping
-   blocks by use would meet the same cycle. Not the translator's: the
-   burst ~2-3 minutes after the login (a user program flat out for ~4.6
-   s) is now the largest single source of made-up sound; find what it is.
+5. **The flushes**: none in 36 plays at 3.5 MB (2026-12-13; twenty
+   with the heat counters cleared before), 13-14 while booting; the arena
+   2.9 of 3.5 MB after the plays, and a flush in the 13 minutes at rest
+   after them: a longer session fills it. Dropping the oldest part
+   instead of everything was tried and is worse (above); keeping blocks
+   by use would meet the same cycle. The largest single source of
+   made-up sound left is IRIX's `objectserver` (above; 2.3 s at rest
+   once): its calls across pages are linked since the stubs, its speed
+   about the same.
 6. **A load's or store's record in one word** (two now, ~8 bytes a
    block): the PC from the block's pre-header, the clocks and the index
    in the other.
