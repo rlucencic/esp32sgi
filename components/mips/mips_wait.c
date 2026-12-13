@@ -341,6 +341,12 @@ static int countdown(mips_t *m, mips_wait_t *W, unsigned r)
     return 1;
 }
 
+bool mips_wait_quiet(const mips_t *m, uint32_t pc)
+{
+    uint32_t tag = stretch(pc);
+    return m->wait.quiet[slot(tag)].tag == tag && m->clk < m->wait.quiet[slot(tag)].until;
+}
+
 int mips_wait_check(mips_t *m)
 {
     mips_wait_t *W = &m->wait;

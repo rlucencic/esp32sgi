@@ -88,6 +88,8 @@ bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
     j->code0 = j->arena;
     sync_code(j->rt_lo, (size_t)(j->top - j->rt_lo));
     j->hot = JIT_HOT;
+    j->chain = JIT_CHAIN;
+    j->chain_far = JIT_CHAIN_FAR;
     j->max_insns = JIT_MAX_INSNS;
     flush_all(j);
     j->st.flushes = 0;
@@ -363,7 +365,10 @@ void mips_jit_run(mips_t *m)
             e->entry = b->entry;
             j->st.jr_fills++;
         }
-        uint64_t chain = m->clk + JIT_CHAIN;
+        uint64_t chain = m->clk + (b->reads0 & JIT_NO_WAIT || mips_wait_quiet(m, va) ? j->chain_far : j->chain);
+                                                        /* (longer where a check would find no loop to pass:
+                                                           the chain's end only a turn; IRIX's idle loop
+                                                           still found after JIT_CHAIN) */
         m->chain_end = (uint32_t)(j->exact || m->until < chain ? m->until : chain);
         m->chain_insns = 0;
         const uint32_t *rec = (const uint32_t *)(uintptr_t)enter(j, m, b->entry);

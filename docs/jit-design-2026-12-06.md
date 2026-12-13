@@ -1348,6 +1348,62 @@ chains, 42 instructions a chain (~7 on the last build), 405,000 turns,
 the machine at ~12% of real time in its busiest second as before, 2.3 s
 of made-up sound.
 
+## Longer chains where the wait check would find nothing (2026-12-13)
+
+After the stubs the chains that ran out of their 64 clocks were the
+dispatcher's largest reason left (11.1 M of the host's 28.9 M turns),
+and 256 clocks everywhere took them to 2.8 M but the instructions up
+10%: IRIX's idle loop spun up to 256 clocks before its check, at each
+of ~500,000 entries. The 64 clocks are there for that loop alone, and
+the wait check knows where it won't find one: blocks marked
+`JIT_NO_WAIT` (no branch back to them) and the stretches it keeps quiet
+(128 bytes of code where a check found no loop to pass, for 256 to
+32,768 clocks, doubling while the checks there find none): a chain
+that runs out of time there gets a check that answers "quiet" without
+looking (3.6 M of the 11.1 M). Now a chain that starts at such a block
+or in such a stretch (`mips_wait_quiet()`) runs up to 1,024 clocks
+(`JIT_CHAIN_FAR`), the others 64 as before. sgi_host's
+`SGI_JITCHAIN=<clocks>[:<far>]` sets both to compare.
+
+The host's desktop (the stubs' 400 s: the boot, the login, ten plays):
+
+| chains' clocks | instructions | turns out of time | turns | chains | RISC-V |
+|---|---|---|---|---|---|
+| 64 | 950.5 M | 11.08 M | 28.84 M | 23.45 M | 23.16 G |
+| 256 everywhere | 1,047.8 M | 2.76 M | 19.44 M | | 24.06 G |
+| 64; 256 at `JIT_NO_WAIT` blocks | 950.7 M | 7.18 M | 24.27 M | 18.87 M | 22.95 G |
+| 64; 1,024 at them | 950.6 M | 5.42 M | 22.16 M | 16.76 M | 22.85 G |
+| 128; 512 at them | 981.6 M | 3.72 M | 20.41 M | 15.02 M | 23.21 G |
+| 64; 256 at them and quiet stretches | 951.9 M | 4.78 M | 21.76 M | 16.39 M | 22.86 G |
+| **64; 1,024 at them and quiet stretches** | 951.0 M | 3.10 M | 19.79 M | 14.37 M | 22.86 G |
+| 64; 4,096 at them and quiet stretches | 951.5 M | 2.66 M | 19.26 M | 13.87 M | 22.88 G |
+
+The instructions stay where they were (a chain that runs into the idle
+loop from such a stretch can spin up to 1,024 clocks: rare, as the
+counts show); 128 clocks elsewhere already cost 3%. A third fewer turns
+than at 64. The RISC-V instructions count only the translated code, not
+the dispatcher's C: on the host its turns are what fell. The chains'
+length doesn't change what runs, only when the dispatcher looks: the
+exact runs (`SGI_JITEXACT`) end at the slice's end as before, jit_test
+3000 and 1000 cases with no difference.
+
+**The Tab5**: the boot from the reset ran the same instructions 3-4 s
+sooner from ~100 s on (`bootprof.py`'s `i`: 554 M at 161 s instead of
+165, 567 M at ~166.5 s instead of 170); xdm's login up at the first look,
+165.0 s. Core 1 over the boot's first 160 s: the dispatcher
+(`mips_jit_run`) 9.6% -> 6.9%, the shared routines 27.8% -> 29.9%, the
+idle 19%. A play at the desktop (`J` before and after a series), the
+turns 239,000 -> ~200,000, those out of time 92,000 -> 51,000, the
+chains 205,000 -> 164,000. The made-up sound over 24 plays in two
+series of twelve from a cleared Console: 154-220 ms and one 383, a mean
+of 194 (186 without the 383), a median of 185 (the stubs build's 26:
+158-253, a mean of 207, a median of 204). The twelve right after the
+login were 190-770 ms: the arena was at 3,321 of 3,562 KB then (the
+boot's last flush came late) and flushed among them. What's left of a
+play's turns on the board: out of time 51,000, `jr k0; rfe` 43,000, a
+block ended by its COP0 38,000, an instruction interpreted 29,000, JR
+targets not in the table 17,000.
+
 ## Where it stands (2026-12-13)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -1376,9 +1432,10 @@ with `SGI_JITEXACT`):
 | LG1's copies smaller, the arena 3.5 MB | 12-10 | the copies' pop-up planes packed (3.1 -> 1.9 MB of PSRAM) |
 | The heat counters cleared | 12-10 | 4x fewer translations; no flush in 20 plays on the Tab5, the arena 2.9 of 3.5 MB after them |
 | Links through stubs | 12-13 | exits to another kuseg page and those leaving a load in flight linked, checked by a stub at each pass: the host's turns 37.2 -> 28.9 M, 28.3 -> 38.4 instructions a chain; `objectserver`'s burst ~7 -> 42 a chain; the Tab5's login ~6 s sooner |
+| Longer chains where no wait is found | 12-13 | 1,024 clocks instead of 64 from a block or stretch where the wait check would find no loop: the host's turns 28.9 -> 19.8 M, the instructions the same; the Tab5's dispatcher 9.6% -> 6.9% of the boot, a play's made-up sound a mean of 194 ms (207) |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~170 s now (~176 s before the stubs, 261 s before the room and COP0 steps,
+(12-06), ~5 min (12-08), ~165 s now (~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
 3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
@@ -1411,18 +1468,20 @@ board waits on: the routines the blocks call and the code they run are.
    instructions on a load's way (the hit path inline in the block, a user
    page's lookup shorter); the interpreter's I-cache refills straight
    from the bus's RAM (`refill` and `bus_fetch` ~2.4% of the boot).
-2. **The dispatcher** (9-10% of the boot, ~400 clocks a turn; measured
-   above). Its turns since the stubs, by what ended the one before (the
-   host's desktop, 28.9 M; "Why chains end", above): the chain's 64
-   clocks 11.1 M (38%: 256 clocks on the host took them to 2.8 M, but
-   the instructions rose 10%, the idle loop found later, the 2026-12-07
-   lesson: measure on the board), no block at the PC 3.5 M, `jr k0; rfe`
-   3.4 M and JR targets not in the table 2.4 M (item 8), a block ended by
-   its COP0 3.1 M (MTC0 to Status or EntryHi that needn't end a block),
-   one instruction interpreted (a delay slot, an interrupt) 1.9 M. Its
-   lookup's PSRAM reads are a third of a turn (a small table of the last
-   blocks found in internal RAM, or the bucket's first block kept in the
-   table itself).
+2. **The dispatcher** (6.9% of the boot since the longer chains, 9-10%
+   before; ~400 clocks a turn; measured above). Its turns by what ended
+   the one before (the host's desktop, 19.8 M; "Why chains end" and
+   "Longer chains", above): no block at the PC 3.5 M, `jr k0; rfe` 3.4 M
+   and JR targets not in the table 2.5 M (item 8), a block ended by its
+   COP0 3.1 M (MTC0 to Status or EntryHi that needn't end a block), the
+   chain's time 3.1 M, one instruction interpreted (a delay slot, an
+   interrupt) 1.9 M (of the 3.1 M out of time on the host half end at
+   blocks that had 1,024 clocks, a sixth are the idle loop's checks that
+   pass it). A play's on the Tab5 (~200,000): out of time 51,000,
+   `jr k0; rfe` 43,000, COP0 38,000, interpreted 29,000, JR
+   misses 17,000: the COP0 exits two fifths. Its lookup's PSRAM reads are
+   a third of a turn (a small table of the last blocks found in internal
+   RAM, or the bucket's first block kept in the table itself).
 3. **MIPS registers kept in RISC-V registers** inside a block (each
    instruction loads and stores mips_t's now; 21.8 RISC-V instructions a
    MIPS instruction on the host): fewer instructions and smaller blocks,

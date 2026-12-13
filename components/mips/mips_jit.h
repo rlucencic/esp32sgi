@@ -73,6 +73,8 @@ enum {
     JIT_T_N = JIT_T_WHY + JIT_W_N
 };
 #define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
+#define JIT_CHAIN_FAR   1024            /* ... from a block where the wait check found no loop (JIT_NO_WAIT)
+                                           or in a stretch it would find quiet (mips_wait_quiet()) */
 #define JIT_JR_BITS     10
 #define JIT_JR          (1u << JIT_JR_BITS)     /* the indirect jumps' table's entries */
 
@@ -114,6 +116,7 @@ struct mips_jit {
     int nblocks;
     bool flush_pending;                 /* everything to drop at the next block (a new memory map) */
     uint8_t hot;                        /* runs before translating (JIT_HOT; tests: 0, at once) */
+    uint32_t chain, chain_far;          /* a chain's clocks (JIT_CHAIN, JIT_CHAIN_FAR; others to compare) */
     uint8_t max_insns;                  /* a block's instructions at most (JIT_MAX_INSNS; fewer to debug) */
     bool no_branch;                     /* branches left to the interpreter (to debug) */
     bool no_inline;                     /* loads and stores through the helpers, as before their routines (to compare) */

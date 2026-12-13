@@ -23,6 +23,10 @@ static inline uint32_t mips_ip_lines(const mips_t *m)
  * slot, a load in flight); 0 no */
 int mips_wait_check(mips_t *m);
 
+/* The check would find pc's stretch quiet now (no loop to pass there, found
+ * not long ago: MIPS_WAIT_NO_QUIET) */
+bool mips_wait_quiet(const mips_t *m, uint32_t pc);
+
 /* va's physical address as mips_peek_insn() and mips_peek_load() find it
  * (no exception, no state the CPU shows); false where the access would
  * fault. *cached: through the caches */

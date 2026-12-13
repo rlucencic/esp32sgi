@@ -811,12 +811,19 @@ Left in phase 6 (graphics):
     login ~170 s (~176), plays 158-253 ms of made-up sound (a mean of 207,
     220 before), `objectserver`'s burst 42 instructions a chain (~7) at
     about the same speed.
+  - [x] Longer chains where the wait check would find nothing (2026-12-13,
+    docs/jit-design-2026-12-06.md, "Longer chains"): the 64-clock chains
+    are there for IRIX's idle loop only; a chain starting at a block or
+    in a stretch where the check would find no loop runs 1,024 clocks.
+    The host's turns 28.9 -> 19.8 M with the instructions the same (256
+    clocks everywhere: +10%); on the Tab5 the dispatcher 9.6% -> 6.9% of
+    the boot, xdm's login ~165 s, plays 154-220 ms of made-up sound (a
+    mean of 194, 207 before).
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order): the loads' and stores' routines (SW waits on the emulated RAM's
-    own PSRAM writes; a load's hit path inline), the dispatcher (chains
-    longer than 64 clocks: on the host 256 took the turns out of time 11.1
-    -> 2.8 M but the instructions up 10%; COP0 writes that needn't end a
-    block; `objectserver`'s burst profiled again), MIPS registers kept in
+    own PSRAM writes; a load's hit path inline), the dispatcher (COP0
+    writes that needn't end a block and `jr k0; rfe`: two fifths of a
+    play's turns on the Tab5; `objectserver`'s burst profiled again), MIPS registers kept in
     RISC-V's within a block, the arena over a longer session (2.9 of 3.5 MB
     after 36 plays, then a flush at rest), a load's or store's record in one word, the FPU through
     C, what the JR table leaves (`jr k0; rfe`, its misses), the DSP's

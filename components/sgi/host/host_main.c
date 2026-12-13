@@ -78,6 +78,8 @@
  *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
  *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
  *   SGI_JITLOG=<ms>    the MIPS translator's counts that often (the console's J)
+ *   SGI_JITCHAIN=<clocks>[:<far>]  a chain of linked blocks' clocks (64), and
+ *                      from where the wait check would find no loop (1024)
  *   SGI_DSPPROF=<ms>   from then on the DSP's instructions counted by address:
  *                      the 40 commonest at the end, disassembled
  *   SGI_WAV=<file>     the DSP's sound (ip12_audio_read()) as a 16-bit stereo
@@ -1034,6 +1036,14 @@ int main(int argc, char **argv)
                                                                         the interpreter's run exactly) */
             if ((e = getenv("SGI_JITHOT"))) {
                 s_m.cpu.jit->hot = (uint8_t)atoi(e);
+            }
+            if ((e = getenv("SGI_JITCHAIN"))) {                     /* <clocks>[:<clocks from a block with no
+                                                                        wait loop>] a chain (to compare) */
+                char *far;
+                s_m.cpu.jit->chain = s_m.cpu.jit->chain_far = (uint32_t)strtoul(e, &far, 10);
+                if (*far == ':') {
+                    s_m.cpu.jit->chain_far = (uint32_t)strtoul(far + 1, NULL, 10);
+                }
             }
         }
     }
