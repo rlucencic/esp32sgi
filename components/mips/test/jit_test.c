@@ -31,7 +31,14 @@
  * The translated run goes in slices of 50-300 clocks, none to overrun its
  * end by more than a block (linked blocks go back to the dispatcher).
  * Exceptions go to a handler that returns past the instruction (past the
- * branch in a delay slot). The I-cache holds the program beforehand: the
+ * branch in a delay slot); interrupts (the programs' own: Cause's IP0) to
+ * EPC with IP0 cleared, each one's EPC added into a word of memory (where
+ * it was taken shows). Kernel programs open interrupt windows: IM0 and
+ * IEc on by MTC0 to Status or Cause in a block, MTC0 to Status or RFE (IEp
+ * on) in a JR's slot, IP0 pending half the time; TLBR at times makes ASID
+ * 5's entry EntryHi's; a loop of stores and a load with the caches
+ * isolated in odd passes or in even ones (blocks of both kinds at the
+ * same code). The I-cache holds the program beforehand: the
  * interpreter's clock is then the translator's rule (every cached fetch a
  * hit); code in kseg1 a quarter of the time (uncached fetches' waits).
  *
@@ -350,11 +357,14 @@ static void make_program(void)
                 0x10000001u,                            /* beq zero, zero, +1 */
                 0x00000000u,
                 0x8F030000u,                            /* lw r3, 0(r24) */
+                0x10000001u,                            /* beq zero, zero, +1 (the handler's way back after the
+                                                           load's fault: the JAL's block is the same in every pass) */
+                0x00000000u,
                 0x0C000000u,                            /* jal LAND_VA */
                 0x00000000u,
             };
             for (int q = 0; q < (int)(sizeof(seq) / sizeof(seq[0])); q++) {
-                s_prog[n + q] = q == 8 ? 0x0C000000u | ((LAND_VA >> 2) & 0x03FFFFFFu) : seq[q];
+                s_prog[n + q] = q == 10 ? 0x0C000000u | ((LAND_VA >> 2) & 0x03FFFFFFu) : seq[q];
                 s_seq_word[n + q] = true;
                 s_seq_inside[n + q] = q > 0;
             }
@@ -402,12 +412,75 @@ static void make_program(void)
             }
             s_prog[n + 1] = plain(n + 1);
             n += 2;
-        } else if (r == 15 && left >= 9 && !s_alt) {              /* COP0 sequences, whole (no branch lands inside:
+        } else if (r == 15 && left >= 10 && !s_alt) {             /* COP0 sequences, whole (no branch lands inside:
                                                            seq_inside, make_program's end) */
-            uint32_t x = dst(), y = 1 + (x % 15);
+            uint32_t x = dst(), y = 1 + (x % 15), z = 1 + (y % 15), v = 1 + (z % 15);
             int k = n;
-            uint32_t pick = below(4);
-            if (pick == 0) {                            /* Status written back: the block's end */
+            uint32_t pick = below(s_user ? 4 : 8);
+            if (pick == 7 && left < 15) {
+                pick = 0;
+            }
+            if (pick == 7) {                            /* (kernel mode) a loop of stores and a load through kseg0
+                                                           with the caches isolated in odd passes or in even ones:
+                                                           the same code in blocks of each kind, either first (IRIX's
+                                                           cache flushes, blocks for the isolated caches); the load
+                                                           at the word the byte store invalidates when isolated */
+                uint32_t w = 1 + (v % 15), a = 1 + (w % 15), u = 1 + (a % 15);
+                s_prog[k++] = 0x40006000u | x << 16;                            /* mfc0 x, Status */
+                s_prog[k++] = enc_i(0x0C, 20, z, 1);                            /* andi z, r20, 1 */
+                s_prog[k++] = enc_i(0x0E, z, z, below(2));                      /* xori z, z, 0 or 1 */
+                s_prog[k++] = enc_r(0, z, z, 16, 0x00);                         /* sll z, z, 16 (IsC) */
+                s_prog[k++] = enc_r(x, z, y, 0, 0x25);                          /* or y, x, z */
+                s_prog[k++] = 0x40806000u | y << 16;                            /* mtc0 y, Status */
+                s_prog[k++] = enc_i(0x0D, 0, w, 3);                             /* ori w, zero, 3 */
+                s_prog[k++] = enc_i(0x09, 16, a, mem_offset(4) & 0xFFF0u);      /* addiu a, r16, off */
+                s_prog[k++] = enc_i(0x2B, a, src(), 0);                         /* sw, 0(a) */
+                s_prog[k++] = enc_i(0x28, a, src(), 5);                         /* sb, 5(a) */
+                s_prog[k++] = enc_i(0x23, a, u, 4);                             /* lw u, 4(a) */
+                s_prog[k++] = enc_i(0x09, w, w, 0xFFFF);                        /* addiu w, w, -1 */
+                s_prog[k++] = enc_i(0x07, w, 0, (uint32_t)-5 & 0xFFFF);         /* bgtz w, the sw */
+                s_prog[k++] = enc_i(0x09, a, a, 12);                            /* addiu a, a, 12 */
+                s_prog[k++] = 0x40806000u | x << 16;                            /* mtc0 x, Status */
+            } else if (pick >= 4) {                            /* (kernel mode) a software interrupt pending half the
+                                                           time (IP0), with IM0 and IEc on: in the block (by MTC0 to
+                                                           Status or to Cause, whichever comes second: taken after
+                                                           it, the block on to the next instruction, then out;
+                                                           Status back after), by MTC0 to Status in a JR's slot or
+                                                           by RFE in a JR's slot (IEp on: taken at the target, in
+                                                           kernel mode), interrupts off before Cause there (IEc
+                                                           stays on from a pass before: the JR's table has the
+                                                           target from then); else the block goes on (JR: through
+                                                           the table) */
+                s_prog[k++] = 0x40006000u | x << 16;                            /* mfc0 x, Status */
+                s_prog[k++] = enc_i(0x0D, 0, y, below(2) ? 0x100 : 0);          /* ori y, zero, IP0 or 0 */
+                if (pick == 4) {
+                    if (below(2)) {
+                        s_prog[k++] = 0x40806800u | y << 16;                    /* mtc0 y, Cause */
+                        s_prog[k++] = enc_i(0x0D, x, z, 0x0101);                /* ori z, x, IM0 | IEc */
+                        s_prog[k++] = 0x40806000u | z << 16;                    /* mtc0 z, Status */
+                    } else {
+                        s_prog[k++] = enc_i(0x0D, x, z, 0x0101);                /* ori z, x, IM0 | IEc */
+                        s_prog[k++] = 0x40806000u | z << 16;                    /* mtc0 z, Status */
+                        s_prog[k++] = 0x40806800u | y << 16;                    /* mtc0 y, Cause */
+                    }
+                    s_prog[k++] = enc_r(src(), src(), v, 0, 0x21);              /* addu v (not x) */
+                    s_prog[k++] = 0x40806000u | x << 16;                        /* mtc0 x, Status */
+                } else {
+                    s_prog[k++] = enc_r(0, x, z, 6, 0x02);                      /* srl z, x, 6 */
+                    s_prog[k++] = enc_r(0, z, z, 6, 0x00);                      /* sll z, z, 6 (IEc, KUc off) */
+                    s_prog[k++] = 0x40806000u | z << 16;                        /* mtc0 z, Status */
+                    s_prog[k++] = 0x40806800u | y << 16;                        /* mtc0 y, Cause */
+                    s_prog[k++] = enc_i(0x0D, z, z, pick == 6 ? 0x0104 : 0x0101);   /* ori z, z, IM0 | IEp or IEc */
+                    if (pick == 6) {
+                        s_prog[k++] = 0x40806000u | z << 16;                    /* mtc0 z, Status */
+                        s_prog[k++] = enc_r(19, 0, 0, 0, 0x08);                 /* jr r19 (the loop's end) */
+                        s_prog[k++] = 0x42000010u;                              /* rfe */
+                    } else {
+                        s_prog[k++] = enc_r(19, 0, 0, 0, 0x08);                 /* jr r19 */
+                        s_prog[k++] = 0x40806000u | z << 16;                    /* mtc0 z, Status */
+                    }
+                }
+            } else if (pick == 0) {                     /* Status written back: on */
                 s_prog[k++] = 0x40006000u | x << 16;    /* mfc0 x, Status; nop; mtc0 x, Status */
                 s_prog[k++] = 0;
                 s_prog[k++] = 0x40806000u | x << 16;
@@ -511,7 +584,24 @@ static const uint32_t s_handler[] = {
     0x377B0090u,    /* ori k1, k1, 0x0090 */
     0x03600008u,    /* jr k1 (HOP_VA: the indirect jumps' table has it from kernel mode) */
     0x00000000u,    /* nop */
-    0x401A7000u,    /* HOP_VA: mfc0 k0, epc */
+    0x401B6800u,    /* HOP_VA: mfc0 k1, cause */
+    0x00000000u,    /* nop */
+    0x337B007Cu,    /* andi k1, k1, 0x7C */
+    0x1760000Cu,    /* bnez k1, +12 (not an interrupt) */
+    0x00000000u,    /* nop */
+    0x401A7000u,    /* mfc0 k0, epc: an interrupt (the program's IP0): EPC added up at 0x80040FF0 (where it
+                       was taken shows), Cause cleared, back to EPC */
+    0x3C1B8004u,    /* lui k1, 0x8004 */
+    0x8F7B0FF0u,    /* lw k1, 0xFF0(k1) */
+    0x00000000u,    /* nop */
+    0x035BD021u,    /* addu k0, k0, k1 */
+    0x3C1B8004u,    /* lui k1, 0x8004 */
+    0xAF7A0FF0u,    /* sw k0, 0xFF0(k1) */
+    0x401A7000u,    /* mfc0 k0, epc */
+    0x40806800u,    /* mtc0 zero, cause */
+    0x03400008u,    /* jr k0 */
+    0x42000010u,    /* rfe */
+    0x401A7000u,    /* mfc0 k0, epc */
     0x401B6000u,    /* mfc0 k1, status */
     0x00000000u,    /* nop */
     0x337B0008u,    /* andi k1, k1, 8 (KUp) */
@@ -648,7 +738,7 @@ int main(int argc, char **argv)
         return 2;
     }
     s.cpu.jit->hot = 0;
-    int failed = 0;
+    int failed = 0, intr_cases = 0;
     uint64_t insns_all = 0, blocks_all = 0;
     for (int c = 0; c < cases; c++) {
         if (c == cases / 2) {                           /* (the second half: no I-cache, code overwritten) */
@@ -666,6 +756,7 @@ int main(int argc, char **argv)
         for (uint32_t a = DATA_PA; a < DATA_PA + DATA_SIZE; a += 4) {
             put_word(a, rnd());
         }
+        put_word(DATA_PA + 0xFF0, 0);                   /* (the handler's sum of the interrupts' EPCs) */
         for (uint32_t k = 0; k < sizeof(s_handler) / 4; k++) {
             put_word(0x80 + 4 * k, s_handler[k]);
         }
@@ -752,6 +843,14 @@ int main(int argc, char **argv)
             s.cpu.tlb[4 + k].hi = s_user ? USER_VA + 0x1000u * (uint32_t)k : 0x80000000u + 0x1000u * (uint32_t)k;
             s.cpu.tlb[4 + k].lo = ((CODE_PA & ~0xFFFu) + 0x1000u * (uint32_t)k) | MIPS_LO_D | MIPS_LO_V | MIPS_LO_G;
         }
+        if (!s_user) {                                  /* (ASID 5's page, which TLBR at Index 10 makes EntryHi's:
+                                                           the ASID changed in kernel code without MTC0) */
+            s.cpu.tlb[10].hi = 0x00404000u | 5u << 6;
+            s.cpu.tlb[10].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V;
+            if (below(2)) {
+                s.cpu.index = 10u << 8;
+            }
+        }
         if (s_alt) {                                    /* (the landing's page by ASID; no TLB writes then) */
             s.cpu.tlb[8].hi = LAND_VA & ~0xFFFu;
             s.cpu.tlb[8].lo = (LAND0_PA & ~0xFFFu) | MIPS_LO_V;
@@ -826,6 +925,9 @@ int main(int argc, char **argv)
             mips_run(&s.cpu, s.cpu.clk + 200000);
         }
         take(&a);
+        if (s.ram[DATA_PA + 0xFF0] | s.ram[DATA_PA + 0xFF1] | s.ram[DATA_PA + 0xFF2] | s.ram[DATA_PA + 0xFF3]) {
+            intr_cases++;                               /* (the handler's sum of the interrupts' EPCs) */
+        }
         /* translated, from the same state */
         memcpy(s.ram, s_ram0, sizeof(s.ram));
         memcpy(cache_mem, s_cache0, sizeof(cache_mem));
@@ -892,7 +994,7 @@ int main(int argc, char **argv)
     char rep[512];
     mips_jit_report(&s.cpu, rep, sizeof(rep));
     printf("%d cases, %d different; %.1f%% of the translated runs' instructions in blocks; slices overran their end by "
-           "%llu clocks at most\n%s\n", cases, failed, insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0,
-           (unsigned long long)s_worst, rep);
+           "%llu clocks at most; %d with interrupts\n%s\n", cases, failed,
+           insns_all ? 100.0 * (double)blocks_all / (double)insns_all : 0.0, (unsigned long long)s_worst, intr_cases, rep);
     return failed ? 1 : 0;
 }

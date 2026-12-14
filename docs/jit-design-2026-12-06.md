@@ -1404,6 +1404,156 @@ play's turns on the board: out of time 51,000, `jr k0; rfe` 43,000, a
 block ended by its COP0 38,000, an instruction interpreted 29,000, JR
 targets not in the table 17,000.
 
+## COP0 without leaving the chain (2026-12-13)
+
+After the longer chains, a block ended by its COP0 instruction was the
+largest reason left on the board: on a play, 43,000 turns after `jr k0;
+rfe` and 38,000 after other COP0 ends of 199,000. Counted on the host
+by what each such instruction changed (a temporary classification in
+the calls the blocks make, filed under the exit that followed; the
+desktop's 400 s):
+
+| COP0 exit | count | the dispatcher needed |
+|---|---|---|
+| MTC0 to Status in a block, only IEc/IM/the KU-IE stack changed or nothing | 2.34 M | no |
+| MTC0 to Status in a JR's slot (`jr ra; mtc0 sr`: splx's return) | 1.70 M | no |
+| `jr k0; rfe`, no interrupt due after (1.23 M to user mode, 0.43 M to kernel) | 1.66 M | no: on through the JR table in the new mode |
+| MTC0 to EntryHi (in a block, 0.73 M; in a branch's slot, 0.12 M) | 0.85 M | no: the ASID into s6 again |
+| TLBR | 6,800 | no (EntryHi from the entry: the ASID again) |
+| MTC0 to Status that changed KUc, IsC or SwC, or left an interrupt due | 4,200 | yes |
+| RFE with an interrupt due after | 650 | yes |
+
+Now the blocks go on after them. What the chain holds from CP0 is taken
+again after an instruction that may change it: the ASID into s6 after
+MTC0 to EntryHi and TLBR, KUc into s7 after RFE. MTC0 to Status or Cause
+calls `mips_jit_c0_sr()`, RFE `mips_jit_c0_op()`, which say whether the
+dispatcher must take over (KUc, IsC or SwC changed: the routines' and
+the dispatcher's assumptions; or an interrupt due, which the interpreter
+takes before the next instruction): a side exit then (an out-of-line
+stub as an exception's, to the next instruction with the clocks pending
+added; in a JR's slot the JR's target, as before), else on. A JR with
+MTC0 to Status or RFE in its slot goes on through the JR table when the
+call allows (`s_rjr`, in the mode RFE left: s7 again first). RFE outside
+a JR's slot still ends the block, and MTC0 to Status or RFE in another
+branch's slot still leaves its exits unlinked (none seen). Cause is
+checked too: its software bits can make an interrupt due (IRIX's soft
+interrupts), which the translator had taken at the block's end.
+
+| the host's desktop (400 s) | before | now |
+|---|---|---|
+| turns | 19.79 M | 13.99 M |
+| ... after a COP0 (in a block / in a JR's slot) | 3.08 M / 3.36 M | 3,949 / 799 |
+| ... JR targets not in the table | 2.50 M | 3.59 M |
+| chains | 14.37 M | 8.62 M (106 instructions each, 64 before) |
+| RISC-V instructions | 22.86 G | 22.64 G |
+
+The JR table now also takes the exception returns: two thirds of them
+hit (the 1.1 M more misses are the rest: an EPC is any instruction, so
+the 1,024 entries are shared by many more targets; item 8).
+
+jit_test: the handler takes interrupts (Cause's IP0 cleared, back to
+EPC, which it adds into a word of memory: an interrupt taken a few
+instructions late leaves everything else the same, so where it was
+taken must show); kernel programs open interrupt windows (IP0 pending
+half the time, IM0 and IEc on by MTC0 to Status or to Cause, whichever
+comes second, then Status back), write Status in a JR's slot and RFE in
+a JR's slot with IEp on (interrupts off before Cause there: a window
+left open by an earlier pass took the interrupt at the Cause write, so
+the JR's slot never had one due while the table had its target); a TLB
+entry with ASID 5 that TLBR at Index 10 makes EntryHi's (all the others
+had ASID 0: TLBR never changed the ASID). 160-210 of 3000 cases take
+interrupts. Eleven plants fail cases: s6 not taken again after MTC0 to
+EntryHi or after TLBR, s7 not after RFE, an interrupt due or a mode
+change not said by `mips_jit_c0_sr()`, an interrupt not said after RFE,
+a JR's slot's check ignored, a side exit without its clocks or one
+instruction short, Cause not checked, no side exit in a block's body.
+Two of them passed until the tests above, and one plant first changed
+nothing (Cause's call swapped but still checked: the block tested a0,
+still `m`). The earlier plants as before, but one: the JR table's
+"RFE in the slot through the table" is the design now (its check is
+the plant above). The ASID sequence of 2026-12-13 now has a branch
+between its faulting load and its JAL: the handler's way back had
+started a block at the JAL itself, never the one linked in ASID 0's
+pass, so the V check's plant was caught in 0-3 cases a seed; now in
+every seed tried. IRIX in lockstep with the interpreter (40 s,
+1,016,597,939 instructions, the same final state).
+
+**The Tab5**: xdm's login 162.0 s after the reset (not at 155 s), the
+instructions 4-5 s ahead of the longer chains' build from ~140 s on;
+the dispatcher 6.9% -> 5.2% of core 1 over the boot, whose idle and
+disk waits (`ets_delay_us`) rose (19.4% -> 21.3%, 2.0% -> 6.2%: the
+boot waits on the SD card more). A play: the turns 199,000 -> 116,000,
+the chains 163,000 -> 82,000, the COP0 exits ~80, JR misses 17,000 ->
+25,000. The made-up sound over 24 plays from a cleared Console (the
+second and third series of twelve): 133-208 ms, a mean of 171, a median
+of 169 (the longer chains' build: 154-220 and a 383, a mean of 194, a
+median of 185). The first twelve after the login again met a flush
+(the arena 3,159 of 3,562 KB at the login): 184-498 ms.
+
+## Blocks for the caches isolated (2026-12-13)
+
+A play's start on the Tab5, profiled again after the COP0 step (0.45-1.05
+s after the command, its MIPS-bound phase): the shared routines 29.7%,
+the blocks 19.3%, C's CPU paths 13.9% (`refill` 5.7%), the machine 10.5%
+(waiting for the DSP 7.6%), the dispatcher 9.4%, `mips_step` 7.5%. Its
+steps (one instruction interpreted a turn) were 26,000 a play. Counted
+on the host by why (the desktop's 400 s): 1.90 M steps, 1.31 M with the
+caches isolated or swapped (the blocks' loads and stores assume
+neither), 0.42 M an interrupt's, 0.17 M a delay slot's. Nearly all of
+the first are two loops of IRIX's kernel, 0x800020a8 (IsC) and
+0x80002210 (IsC and SwC): eight `sw zero` an iteration over a cache's
+lines, ~27,000 iterations of each over the run, two whole caches cleared
+at the start of every other play (`SGI_JITLOG`'s counts every 20 ms of
+machine time: such a start's two busiest 100 ms took ~50,000 turns,
+30,800 of them steps; a start without one ~16,000). With SwC the
+interpreter's fetches went through the D-cache, missing: `refill`.
+
+Now such code runs in blocks of its own: translated with the caches
+isolated or swapped (`jit_rv_block()`'s `iso`), their loads and stores
+through the helpers (the interpreter's `load()` and `store()`, which
+know the isolation and the swap), no JR table; recorded with bit 0 of
+their physical address set, so the dispatcher finds them only in that
+mode and the ordinary blocks only out of it; linked only to blocks found
+in the same mode (a mode changes only at a side exit, never at a
+linkable one: the check is a guard no test reaches); out at the MTC0
+that ends the isolation (`mips_jit_c0_sr()`). Not in exact mode
+(`SGI_JITEXACT`): with SwC the interpreter's fetches fill the D-cache,
+which blocks don't, so its later loads' clocks differ; there the
+dispatcher steps as before (`SGI_JITNOISO` does that always, to
+compare). The host: the steps 1.90 -> 0.42 M, the turns 13.99 ->
+12.56 M, calls into C 0.88 M more (the helpers), the instructions
+951.2 -> 949.8 M.
+
+jit_test: kernel programs run a loop of SW, SB and LW through kseg0 with
+IsC on in the odd passes or the even ones (the same code in blocks of
+both kinds, either first), the load at the word the byte store
+invalidates when isolated. Plants fail cases: the stores inline, the
+loads inline (only once the load met an invalidated word: a hit reads
+the same isolated or not), the mode ignored in the lookup (only once
+the ordinary blocks came first: blocks through the helpers are right in
+either mode). The earlier plants as before (one's pattern updated). IRIX
+in lockstep as before (exact mode steps).
+
+`SGI_JITLOG` now stamps its lines with the machine's time (a turn of
+sgi_host's loop can pass several intervals; it had fallen 270 s behind
+by the end of a 352 s run).
+
+**The Tab5**: the boot as before (xdm's login 155.6 s after the reset,
+the instructions the COP0 build's to within a second: few flushes
+then). A play (`J` over a series): the steps 26,300 -> 13,700 (the rest
+the 10 s window's interrupts and delay slots). The made-up sound over
+24 plays from a cleared Console: 134-208 ms, a mean of 165, a median of
+165.5 (171 and 169). The profile of a play's start now ends its MIPS
+phase at ~0.85-0.95 s instead of ~1.05 s (`mips_step` 0.7%, `refill`
+under 0.5%; but the earlier profile had followed a flush, its plays
+translating 500-4,200 blocks each against ~35 here, so part of its
+interpreting was new code's), yet the made-up sound comes where it did,
+~42 then ~115 ms in the 0.2 s slots ending 1.0 and 1.2 s after the
+command. Core 0 over the same plays (0.3-1.9 s): 43-62% idle until 0.9
+s, then 1-15% (the DSP56001's core: `interrupts` 11.4%, `jit_words`
+7.1%, `jit_run` 5.6%, its blocks ~13%), core 1 waiting for it 70-83%:
+the made-up sound is now where the DSP's work starts, on core 0.
+
 ## Where it stands (2026-12-13)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -1433,9 +1583,11 @@ with `SGI_JITEXACT`):
 | The heat counters cleared | 12-10 | 4x fewer translations; no flush in 20 plays on the Tab5, the arena 2.9 of 3.5 MB after them |
 | Links through stubs | 12-13 | exits to another kuseg page and those leaving a load in flight linked, checked by a stub at each pass: the host's turns 37.2 -> 28.9 M, 28.3 -> 38.4 instructions a chain; `objectserver`'s burst ~7 -> 42 a chain; the Tab5's login ~6 s sooner |
 | Longer chains where no wait is found | 12-13 | 1,024 clocks instead of 64 from a block or stretch where the wait check would find no loop: the host's turns 28.9 -> 19.8 M, the instructions the same; the Tab5's dispatcher 9.6% -> 6.9% of the boot, a play's made-up sound a mean of 194 ms (207) |
+| COP0 without leaving the chain | 12-13 | MTC0 to Status, Cause and EntryHi, TLBR and `jr k0; rfe` go on in the chain (the ASID and KUc taken again; out only for a mode, the caches or an interrupt due): the host's turns 19.8 -> 14.0 M; a play's on the Tab5 199,000 -> 116,000, its made-up sound a mean of 171 ms (194); the dispatcher 5.2% of the boot |
+| Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171), now where the DSP's work starts on core 0 |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~165 s now (~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
+(12-06), ~5 min (12-08), ~156-162 s now (~165 s before COP0 went on in the chain, ~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
 3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
@@ -1468,18 +1620,20 @@ board waits on: the routines the blocks call and the code they run are.
    instructions on a load's way (the hit path inline in the block, a user
    page's lookup shorter); the interpreter's I-cache refills straight
    from the bus's RAM (`refill` and `bus_fetch` ~2.4% of the boot).
-2. **The dispatcher** (6.9% of the boot since the longer chains, 9-10%
-   before; ~400 clocks a turn; measured above). Its turns by what ended
-   the one before (the host's desktop, 19.8 M; "Why chains end" and
-   "Longer chains", above): no block at the PC 3.5 M, `jr k0; rfe` 3.4 M
-   and JR targets not in the table 2.5 M (item 8), a block ended by its
-   COP0 3.1 M (MTC0 to Status or EntryHi that needn't end a block), the
-   chain's time 3.1 M, one instruction interpreted (a delay slot, an
-   interrupt) 1.9 M (of the 3.1 M out of time on the host half end at
-   blocks that had 1,024 clocks, a sixth are the idle loop's checks that
-   pass it). A play's on the Tab5 (~200,000): out of time 51,000,
-   `jr k0; rfe` 43,000, COP0 38,000, interpreted 29,000, JR
-   misses 17,000: the COP0 exits two fifths. Its lookup's PSRAM reads are
+2. **The dispatcher** (5.2% of the boot since COP0 went on in the
+   chain, 6.9% before, 9-10% before the longer chains; ~400 clocks a
+   turn; measured above). Its turns by what ended the one before (the
+   host's desktop, 12.6 M; "Why chains end", "Longer chains", "COP0
+   without leaving the chain" and "Blocks for the caches isolated",
+   above): JR targets not in the table 3.6 M (item 8; 2.2 M with 4,096
+   entries, 48 KB more of the arena), no block at the PC 3.5 M, the
+   chain's time 2.8 M (half end at blocks that had 1,024 clocks, a sixth
+   are the idle loop's checks that pass it), exceptions 0.7 M, exits not
+   linked yet 0.8 M, one instruction interpreted (an interrupt, a delay
+   slot) 0.42 M. A play's 10 s on the Tab5 (~103,000, most of it at rest
+   after the play's start: the idle loop's checks are ~30,000): out of
+   time 43,000, JR misses 24,000, interpreted 14,000, no block 7,000.
+   Its lookup's PSRAM reads are
    a third of a turn (a small table of the last blocks found in internal
    RAM, or the bucket's first block kept in the table itself).
 3. **MIPS registers kept in RISC-V registers** inside a block (each
@@ -1505,12 +1659,24 @@ board waits on: the routines the blocks call and the code they run are.
    in the other.
 7. **The FPU through C** (stage 3's last item: the R3010's instructions
    end a block now).
-8. **What the JR table leaves** (15% of the turns): `jr k0; rfe` (the
-   mode changes: a table taken after the RFE with the new mode's checks)
-   and its misses (a larger table: 94% at 2,048 entries for the kernel's
-   in the simulation).
-9. **The DSP's headroom** (a play's start's second phase, ~20% of its
-   made-up sound; core 0 ~75-80% busy in steady playback): esp32emu's
-   DSP translator taking the SSI's fast interrupts in blocks
-   (`interrupts()` 13-15% of core 0), and the words it still hands to
-   the core (`jit_words` 8-10%).
+8. **What the JR table leaves** (a quarter of the turns since `jr k0;
+   rfe` goes through it, 2026-12-13): its misses, a third of the
+   exception returns among them (an EPC is any instruction: many more
+   targets for its 1,024 entries; a larger table: 94% at 2,048 entries
+   for the kernel's in the simulation, or the returns' own).
+9. **The DSP's headroom** (now where a play's made-up sound comes: core
+   0 saturated from ~0.9 s after the command, 1-15% idle, as the gaps
+   come; core 1 waiting for it; "Blocks for the caches isolated", above;
+   ~75-80% busy in steady playback): esp32emu's DSP translator taking
+   the SSI's fast interrupts in blocks (`interrupts()` 11-15% of core
+   0), and the words it still hands to the core (`jit_words` 7-10%).
+   esp32emu's: every emulator built on it shares the change. Tried
+   2026-12-14: a DSP block took the SSI's fast interrupts where a frame
+   stopped it (exact: esp32emu's runcheck, sgi_host's playback the same
+   to the sample), but the Tab5's core 0 and the made-up sound didn't
+   move: 55,000 of a play's ~440,000 frames came while a block ran, the
+   rest while hdsp.lod waits idle (a frame there ~1,270 P4 clocks,
+   esp32emu's `D`) or runs outside blocks (its DMA handler's patched
+   JMP: `jit_words`), so it was reverted. What a frame costs on those
+   paths, and the dispatcher's blocks of ~6 instructions (`jit_run`
+   ~8% of core 0), come first.

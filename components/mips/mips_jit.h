@@ -50,10 +50,12 @@ enum {
     JIT_W_PAGE_F,                       /* ... the next instruction (the block met its page's end) */
     JIT_W_FLIGHT,                       /* a fixed target, a load left in flight (without the stubs, or with a
                                            block-ending COP0 in the slot too) */
-    JIT_W_COP0_SLOT,                    /* a fixed target, a block-ending COP0 in the slot */
-    JIT_W_COP0,                         /* the block ended by a COP0 (cop0_ends()) */
+    JIT_W_COP0_SLOT,                    /* a fixed target, MTC0 to Status or Cause or RFE in the slot */
+    JIT_W_COP0,                         /* out after MTC0 to Status or Cause (a mode, the caches, an interrupt
+                                           due) or RFE not in a slot (c0_checked()) */
     JIT_W_JR_FLIGHT,                    /* a JR/JALR not through the table: a load in flight */
-    JIT_W_JR_COP0,                      /* ... a block-ending COP0 in its slot (jr k0; rfe) */
+    JIT_W_JR_COP0,                      /* ... MTC0 to Status or Cause or RFE in its slot, the mode changed or an
+                                           interrupt due */
     JIT_W_JR_OFF,                       /* ... the table off (SGI_JITNOJR) */
     JIT_W_EXC,                          /* an exception (a helper's or the code's) */
     JIT_W_EXACT,                        /* (exact mode) stopped where the interpreter would */
@@ -121,6 +123,8 @@ struct mips_jit {
     bool no_branch;                     /* branches left to the interpreter (to debug) */
     bool no_inline;                     /* loads and stores through the helpers, as before their routines (to compare) */
     bool no_jr;                         /* JR and JALR out to the dispatcher, as before the table (to compare) */
+    bool no_iso;                        /* the caches isolated or swapped: interpreted, as before blocks for them
+                                           (to compare) */
     bool no_xlink;                      /* exits to another kuseg page or with a load in flight out to the
                                            dispatcher, as before their stubs (to compare) */
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
@@ -149,7 +153,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j);
  * its first instruction can't be translated or it doesn't fit below
  * j->lim (j->top unchanged then); the registers the first instruction
  * reads in *reads0 */
-uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, uint32_t *reads0);
+uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, bool iso, uint32_t *reads0);
 /* An exit's slot (before its jal; its record's third word with JIT_SLOT_WORD) made a jump to entry, its block's
  * instructions (done) counted on the way; a dropped block's entry made a
  * jump to its pre-header, which leaves for the dispatcher at its PC */
@@ -189,6 +193,11 @@ uint32_t mips_jit_raise(mips_t *m, uint32_t code, uint32_t pcd);
 /* A COP0 operation in kernel mode (fn: TLBR, TLBWI, TLBWR, TLBP, RFE), the
  * clock up to date */
 void mips_jit_cop0(mips_t *m, uint32_t fn);
+/* MTC0 to Status or Cause, and a COP0 operation as mips_jit_cop0(), from a
+ * block: nonzero when the dispatcher must take over after it (KUc, IsC or
+ * SwC changed; an interrupt due) */
+uint32_t mips_jit_c0_sr(mips_t *m, int n, uint32_t v);
+uint32_t mips_jit_c0_op(mips_t *m, uint32_t fn);
 /* A fetch's physical address without side effects (false: the interpreter
  * takes the exception) */
 bool mips_jit_fetch_pa(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached);

@@ -198,7 +198,7 @@ static uint32_t code_used(const mips_jit_t *j)
     return (uint32_t)(j->lim == j->end ? (j->rt_lo - j->code0) + (j->top - j->rt_hi) : j->top - j->code0);
 }
 
-static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached)
+static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool cached, bool iso)
 {
     if (j->lim - j->top < JIT_BLOCK_ROOM && j->lim == j->rt_lo) {
         j->top = j->rt_hi;                              /* (below the routines full: on above them) */
@@ -209,7 +209,7 @@ static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa
     }
     uint8_t *at = j->top;
     uint32_t reads0;
-    uint32_t entry = jit_rv_block(m, j, va, pa, cached, &reads0);
+    uint32_t entry = jit_rv_block(m, j, va, pa, cached, iso, &reads0);
     if (!entry) {
         j->st.untranslatable++;
         return NULL;
@@ -218,7 +218,7 @@ static jit_block_t *translate(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa
     uint16_t me = (uint16_t)(j->nblocks + 1);
     jit_block_t *b = &j->blocks[j->nblocks++];
     b->va = va;
-    b->pa = pa;
+    b->pa = pa | iso;                                   /* (a block for the caches isolated: found only then) */
     b->entry = entry;
     b->reads0 = reads0 & ~JIT_NO_WAIT;
     uint32_t h = hash_va(va), hp = hash_page(pa);
@@ -241,6 +241,19 @@ static inline bool linked(uint32_t slot, uint32_t done)
 static inline bool irq_due(const mips_t *m)
 {
     return (m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM);
+}
+
+uint32_t mips_jit_c0_sr(mips_t *m, int n, uint32_t v)
+{
+    uint32_t sr = m->status;
+    mips_cp0_write(m, n, v);
+    return ((sr ^ m->status) & (MIPS_SR_KUC | MIPS_SR_ISC | MIPS_SR_SWC)) || irq_due(m);
+}
+
+uint32_t mips_jit_c0_op(mips_t *m, uint32_t fn)
+{
+    mips_jit_cop0(m, fn);
+    return fn == 0x10 && irq_due(m);                    /* (RFE: KUc the block takes again itself) */
 }
 
 /* The wait-loop skip's check after every MIPS_WAIT_EVERY instructions, as
@@ -292,13 +305,18 @@ void mips_jit_run(mips_t *m)
     uint32_t pend_flushes = 0;                          /* (the flushes then: its slot's code gone since if more) */
     uint32_t pend_jr = 0;                               /* (... or a JR's target the table didn't have) */
     uint32_t pend_how = 0;                              /* (... JIT_XPAGE, JIT_FLIGHT: through a stub) */
+    bool pend_iso = false;                              /* (... from a block for the caches isolated) */
     while (m->clk < m->until) {
         uint32_t link_slot = pend_slot, jr_target = pend_jr;
         pend_slot = pend_jr = 0;
         if (j->flush_pending) {
             flush_all(j);
         }
-        if (m->delay || (m->status & (MIPS_SR_ISC | MIPS_SR_SWC)) || irq_due(m)) {
+        bool iso = (m->status & (MIPS_SR_ISC | MIPS_SR_SWC)) != 0;
+        if (m->delay || irq_due(m) || (iso && (j->exact || j->no_iso))) {
+            /* (the caches isolated or swapped: blocks of their own, below,
+               but not when the run must be the interpreter's: its fetches
+               refill the cache that then holds data, which blocks don't) */
             uint64_t n = m->insns;
             j->st.turns[JIT_T_STEP]++;
             mips_step(m);
@@ -310,13 +328,13 @@ void mips_jit_run(mips_t *m)
         bool cached;
         jit_block_t *b = NULL;
         if (!(va & 3) && mips_jit_fetch_pa(m, va, &pa, &cached)) {
-            b = lookup(j, va, pa);
+            b = lookup(j, va, pa | iso);
             if (!b) {
                 uint8_t *h = &j->heat[hash_va(va) & (JIT_HEAT - 1)];
                 if (*h < j->hot) {
                     (*h)++;
                 } else {
-                    b = translate(m, j, va, pa, cached);
+                    b = translate(m, j, va, pa, cached, iso);
                     *h = 0;                             /* (translated, or not translatable here: the PCs
                                                            sharing the counter count from 0 again) */
                 }
@@ -341,7 +359,8 @@ void mips_jit_run(mips_t *m)
             m->r[m->ld_reg] = m->ld_val;
             m->ld_reg = 0;
         }
-        if (link_slot && pend_flushes == j->st.flushes && b->va == pend_target && !linked(link_slot, pend_done)) {
+        if (link_slot && pend_flushes == j->st.flushes && b->va == pend_target && pend_iso == iso &&
+            !linked(link_slot, pend_done)) {
             uint32_t to = b->entry;
             if (pend_how) {                             /* (checked at each pass: a stub; the target's first
                                                            instruction doesn't read a load in flight, above) */
@@ -358,7 +377,7 @@ void mips_jit_run(mips_t *m)
                 j->st.links++;
             }
         }
-        if (jr_target && b->va == jr_target) {          /* (the JR's target from the table from now on) */
+        if (jr_target && b->va == jr_target && !iso) {  /* (the JR's target from the table from now on) */
             jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
             e->va = b->va;
             e->pa = b->pa & ~0xFFFu;
@@ -380,6 +399,7 @@ void mips_jit_run(mips_t *m)
             pend_target = rec[0];
             pend_done = rec[1] & JIT_DONE;
             pend_how = rec[1] & (JIT_XPAGE | JIT_FLIGHT);
+            pend_iso = iso;
             looped = linked(pend_slot, pend_done);      /* (out because the chain's time ran out) */
             j->st.turns[looped ? JIT_T_TIME : JIT_T_UNLINKED]++;
         } else if (rec[1] & JIT_JRT) {

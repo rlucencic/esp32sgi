@@ -819,14 +819,40 @@ Left in phase 6 (graphics):
     clocks everywhere: +10%); on the Tab5 the dispatcher 9.6% -> 6.9% of
     the boot, xdm's login ~165 s, plays 154-220 ms of made-up sound (a
     mean of 194, 207 before).
+  - [x] COP0 without leaving the chain (2026-12-13, docs/jit-design-
+    2026-12-06.md, "COP0 without leaving the chain"): of the host's 6.5 M
+    turns after a block-ending COP0 only ~5,000 needed the dispatcher (a
+    mode or the caches changed, an interrupt due). MTC0 to Status, Cause
+    and EntryHi, TLBR and `jr k0; rfe` now go on in the chain (the ASID
+    and KUc taken again; a side exit when the call says so; the returns
+    through the JR table). The host's turns 19.8 -> 14.0 M; on the Tab5 a
+    play's 199,000 -> 116,000, its made-up sound 133-208 ms (a mean of
+    171, 194 before), xdm's login ~162 s. jit_test takes interrupts now.
+  - [x] Blocks for the caches isolated (2026-12-13, docs/jit-design-
+    2026-12-06.md, same name): IRIX's cache clears (IsC, SwC: two kernel
+    loops, a whole cache at the start of every other play) had run one
+    instruction a dispatcher turn; now in blocks of their own whose loads
+    and stores go through the interpreter's. The host's steps 1.90 ->
+    0.42 M; on the Tab5 a play's 26,300 -> 13,700, its made-up sound a
+    mean of 165 ms (171), its MIPS phase ~0.1 s shorter. The made-up
+    sound now comes where the DSP's work starts: core 0 saturated from
+    ~0.9 s after the command, core 1 waiting for it.
+  - [x] The SSI's fast interrupts inside the DSP's blocks (2026-12-14,
+    esp32emu): exact, but most of hdsp.lod's frames come while it waits
+    idle or runs outside blocks (55,000 of a play's ~440,000 inside):
+    core 0 and the made-up sound the same, reverted. esp32emu's runcheck
+    keeps hdsp.lod's vectors and a check of an interrupt writing code.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order): the loads' and stores' routines (SW waits on the emulated RAM's
-    own PSRAM writes; a load's hit path inline), the dispatcher (COP0
-    writes that needn't end a block and `jr k0; rfe`: two fifths of a
-    play's turns on the Tab5; `objectserver`'s burst profiled again), MIPS registers kept in
+    order; for a play's made-up sound the DSP's headroom, last below,
+    now comes first: what an SSI frame costs in hdsp.lod's idle wait and
+    outside blocks, the DSP dispatcher's short blocks): the loads' and stores' routines (SW waits on the emulated RAM's
+    own PSRAM writes; a load's hit path inline), the dispatcher (a play's
+    turns on the Tab5: out of time 43,000, interpreted 26,000, JR misses
+    24,000: 4,096 entries took the host's 3.6 -> 2.2 M; `objectserver`'s
+    burst profiled again), MIPS registers kept in
     RISC-V's within a block, the arena over a longer session (2.9 of 3.5 MB
     after 36 plays, then a flush at rest), a load's or store's record in one word, the FPU through
-    C, what the JR table leaves (`jr k0; rfe`, its misses), the DSP's
+    C, what the JR table leaves (its misses: the exception returns' too), the DSP's
     headroom for a play's second phase (esp32emu's translator taking the
     SSI's fast interrupts in blocks).
 

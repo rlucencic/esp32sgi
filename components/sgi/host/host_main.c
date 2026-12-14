@@ -78,6 +78,7 @@
  *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
  *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
  *   SGI_JITLOG=<ms>    the MIPS translator's counts that often (the console's J)
+ *   SGI_JITNOISO=1     the caches isolated or swapped: interpreted (to compare)
  *   SGI_JITCHAIN=<clocks>[:<far>]  a chain of linked blocks' clocks (64), and
  *                      from where the wait check would find no loop (1024)
  *   SGI_DSPPROF=<ms>   from then on the DSP's instructions counted by address:
@@ -1032,6 +1033,7 @@ int main(int argc, char **argv)
             s_m.cpu.jit->no_inline = getenv("SGI_JITNOINLINE") != NULL;
             s_m.cpu.jit->no_jr = getenv("SGI_JITNOJR") != NULL;
             s_m.cpu.jit->no_xlink = getenv("SGI_JITNOXLINK") != NULL;
+            s_m.cpu.jit->no_iso = getenv("SGI_JITNOISO") != NULL;
             s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
                                                                         the interpreter's run exactly) */
             if ((e = getenv("SGI_JITHOT"))) {
@@ -1191,11 +1193,15 @@ int main(int argc, char **argv)
 #ifdef MIPS_JIT
         if (jitlog_ms > 0 && s_m.cpu.jit && (double)s_m.cpu.clk >= next_jitlog * 1000.0 * s_m.clk_us) {
             char rep[400];
+            double now = (double)s_m.cpu.clk / s_m.clk_us / 1000.0;     /* (the machine's time: a turn of this
+                                                                           loop may pass several intervals) */
             mips_jit_report(&s_m.cpu, rep, sizeof(rep));
-            printf("[%9.3f ms] translator: %s\n", next_jitlog, rep);
+            printf("[%9.3f ms] translator: %s\n", now, rep);
             mips_jit_why(&s_m.cpu, rep, sizeof(rep));
-            printf("[%9.3f ms] translator %s\n", next_jitlog, rep);
-            next_jitlog += jitlog_ms;
+            printf("[%9.3f ms] translator %s\n", now, rep);
+            while (next_jitlog <= now) {
+                next_jitlog += jitlog_ms;
+            }
         }
 #endif
     }
