@@ -856,11 +856,28 @@ Left in phase 6 (graphics):
     share at rest 49 -> 46%, core 1's waits in the first 1.2 s 19.5 ->
     15.5%): the made-up sound the same (24 plays: medians 203 and 152 ms
     in two series, last round's 165.5).
+  - [x] A block's pages by base register (2026-12-15, tried, not kept:
+    docs/jit-design-2026-12-06.md, "A block's pages by base register"):
+    the burst at 0.7-1.0 s is IRIX busy starting `sfplay` (~2.5 M MIPS
+    instructions a second, as before it: it stops idling), two thirds of
+    its loads and stores after another through the same register in the
+    same run (bcopy, bzero, stack frames). A block's first access through
+    a register kept the page in a slot, the later ones used it: exact
+    (jit_test, twelve plants, IRIX in lockstep to 40 s), the host's
+    RISC-V instructions 24.1 -> 20.2 a MIPS instruction, but on the Tab5
+    the burst the same (~144 P4 clocks a MIPS instruction: 6-7 a RISC-V
+    instruction, the memory's) and the boot within the measurement's
+    grain (163.6-171.8 -> 160.0-167.8 s to xdm's login). Reverted;
+    jit_test keeps its ASID sequence, sgi_host its counts in SGI_JITLOG.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order; for a play's made-up sound the MIPS's burst at ~0.8-1.0 s
-    after the command, IRIX starting `sfplay` at ~2.9 M instructions a
-    second, then core 1's waits at its DSP syncs before it): the loads' and stores' routines (SW waits on the emulated RAM's
-    own PSRAM writes; a load's hit path inline), the dispatcher (a play's
+    order; for a play's made-up sound the MIPS's burst at ~0.7-1.0 s
+    after the command, IRIX starting `sfplay` at ~2.5 M instructions a
+    second, then core 1's waits at its DSP syncs before it): where the
+    burst's P4 clocks go in the memory before cutting instructions (the
+    code's fetches, the emulated RAM's streams through the L2, the
+    D-cache model's arrays; the call into a routine), the loads' and
+    stores' routines (SW waits on the emulated RAM's own PSRAM writes),
+    the dispatcher (a play's
     turns on the Tab5: out of time 43,000, interpreted 26,000, JR misses
     24,000: 4,096 entries took the host's 3.6 -> 2.2 M; `objectserver`'s
     burst profiled again), MIPS registers kept in

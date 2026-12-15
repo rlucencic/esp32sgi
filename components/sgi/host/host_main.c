@@ -78,6 +78,7 @@
  *   SGI_DSPTRACE=<n>   the DSP's first n instructions, disassembled
  *   SGI_DSPLOG=<ms>    the DSP's state that often (its registers, SRAM words 0-3)
  *   SGI_JITLOG=<ms>    the MIPS translator's counts that often (the console's J)
+ *                      and the instructions, rvsim's RISC-V instructions and calls into C so far
  *   SGI_JITNOISO=1     the caches isolated or swapped: interpreted (to compare)
  *   SGI_JITCHAIN=<clocks>[:<far>]  a chain of linked blocks' clocks (64), and
  *                      from where the wait check would find no loop (1024)
@@ -1228,6 +1229,9 @@ int main(int argc, char **argv)
             printf("[%9.3f ms] translator: %s\n", now, rep);
             mips_jit_why(&s_m.cpu, rep, sizeof(rep));
             printf("[%9.3f ms] translator %s\n", now, rep);
+            extern uint64_t rvsim_steps, rvsim_calls;
+            printf("[%9.3f ms] translator: %llu instructions, %llu RISC-V instructions run, %llu calls into C\n", now,
+                   (unsigned long long)s_m.cpu.insns, (unsigned long long)rvsim_steps, (unsigned long long)rvsim_calls);
             while (next_jitlog <= now) {
                 next_jitlog += jitlog_ms;
             }

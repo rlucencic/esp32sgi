@@ -36,9 +36,11 @@
  * it was taken shows). Kernel programs open interrupt windows: IM0 and
  * IEc on by MTC0 to Status or Cause in a block, MTC0 to Status or RFE (IEp
  * on) in a JR's slot, IP0 pending half the time; TLBR at times makes ASID
- * 5's entry EntryHi's; a loop of stores and a load with the caches
- * isolated in odd passes or in even ones (blocks of both kinds at the
- * same code). The I-cache holds the program beforehand: the
+ * 5's entry EntryHi's; loads or stores through one register around an
+ * ASID's change, the page ASID 5's uncached elsewhere (after an LWL put
+ * that mapping in the TLB's recent lookups); a loop of stores and a load
+ * with the caches isolated in odd passes or in even ones (blocks of both
+ * kinds at the same code). The I-cache holds the program beforehand: the
  * interpreter's clock is then the translator's rule (every cached fetch a
  * hit); code in kseg1 a quarter of the time (uncached fetches' waits).
  *
@@ -416,11 +418,48 @@ static void make_program(void)
                                                            seq_inside, make_program's end) */
             uint32_t x = dst(), y = 1 + (x % 15), z = 1 + (y % 15), v = 1 + (z % 15);
             int k = n;
-            uint32_t pick = below(s_user ? 4 : 8);
-            if (pick == 7 && left < 15) {
+            uint32_t pick = below(s_user ? 4 : 9);
+            if (pick >= 7 && left < 15) {
                 pick = 0;
             }
-            if (pick == 7) {                            /* (kernel mode) a loop of stores and a load through kseg0
+            if (pick == 8) {                            /* (kernel mode) two loads or two stores through r18, the
+                                                           ASID 5 in odd passes and 0 in even ones, an LWL through
+                                                           r18, two more through r18, ASID 0 again: its page is
+                                                           ASID 0's cached and ASID 5's uncached elsewhere
+                                                           (tlb[11]), and the LWL's lookup in C puts the new
+                                                           ASID's mapping in the TLB's recent lookups first. A
+                                                           translator that keeps an access's page for the next one
+                                                           through the same register must not across the MTC0, nor
+                                                           from the even pass's cached page (2026-12-15: tried,
+                                                           docs/jit-design-2026-12-06.md) */
+                static const uint8_t lops[] = { 0x20, 0x21, 0x23, 0x24, 0x25 }, sops[] = { 0x28, 0x29, 0x2B };
+                bool stores[2] = { below(2) != 0, below(2) != 0 };     /* (each pair loads or stores) */
+                for (int q = 0; q < 4; q++) {
+                    if (q == 2) {
+                        s_prog[k++] = 0x32810001u;                              /* andi r1, r20, 1 */
+                        s_prog[k++] = 0x00011180u;                              /* sll r2, r1, 6 */
+                        s_prog[k++] = 0x00010A00u;                              /* sll r1, r1, 8 */
+                        s_prog[k++] = 0x00220821u;                              /* addu r1, r1, r2: 320 or 0 */
+                        s_prog[k++] = 0x40815000u;                              /* mtc0 r1, EntryHi */
+                        s_prog[k++] = enc_i(0x22, 18, 1, (uint32_t)-(int32_t)(1 + below(0x7F)));    /* lwl r1, (r18):
+                                                           C's lookup puts the ASID's mapping of the page in the
+                                                           TLB's recent lookups, so the next access finds it there */
+                    }
+                    uint32_t op = stores[q / 2] ? sops[below(sizeof(sops))] : lops[below(sizeof(lops))];
+                    int size = (op == 0x23 || op == 0x2B) ? 4 : (op == 0x21 || op == 0x25 || op == 0x29) ? 2 : 1;
+                    uint32_t off = q != 2 && below(2) ? mem_offset(size)
+                                                      : (uint32_t)(-(int32_t)below(0x80)) & ~(uint32_t)(size - 1);
+                                                        /* (the third on r18's page) */
+                    s_prog[k++] = enc_i(op, 18, op >= 0x28 ? src() : 3 + 3 * (uint32_t)q + below(3), off);
+                }
+                s_prog[k++] = 0x40805000u;                                      /* mtc0 zero, EntryHi */
+                int at[4] = { k - 11, k - 10, k - 3, k - 2 };   /* (the four accesses) */
+                for (int q = 0; q < 4; q++) {           /* (what the loads read, kept: the last pass is ASID 5's;
+                                                           r16's random stores stay below +0x100) */
+                    uint32_t w = s_prog[at[q]];
+                    s_prog[k++] = enc_i(0x2B, 16, (w >> 26) >= 0x28 ? 0 : (w >> 16) & 31, 0x300 + 4 * (uint32_t)q);
+                }
+            } else if (pick == 7) {                            /* (kernel mode) a loop of stores and a load through kseg0
                                                            with the caches isolated in odd passes or in even ones:
                                                            the same code in blocks of each kind, either first (IRIX's
                                                            cache flushes, blocks for the isolated caches); the load
@@ -847,6 +886,8 @@ int main(int argc, char **argv)
                                                            the ASID changed in kernel code without MTC0) */
             s.cpu.tlb[10].hi = 0x00404000u | 5u << 6;
             s.cpu.tlb[10].lo = (DATA_PA + 0x4000) | MIPS_LO_D | MIPS_LO_V;
+            s.cpu.tlb[11].hi = 0x00400000u | 5u << 6;     /* (r18's page in ASID 5: uncached, elsewhere) */
+            s.cpu.tlb[11].lo = (DATA_PA + 0x6000) | MIPS_LO_N | MIPS_LO_D | MIPS_LO_V;
             if (below(2)) {
                 s.cpu.index = 10u << 8;
             }

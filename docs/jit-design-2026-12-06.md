@@ -1604,7 +1604,95 @@ So the next lever for the made-up sound is the MIPS's burst at a play's
 start, 0.8-1.0 s (IRIX starting `sfplay`), and core 1's waits at its
 DSP syncs before it.
 
-## Where it stands (2026-12-13)
+## A block's pages by base register (2026-12-15): tried, not kept
+
+**The burst, on the Tab5** (the measurement build, eight plays: the 100
+ms snapshots with core 1's profile from 0.62 s after the command, 1.6 s
+at 20 kHz; the routines named from their addresses, read off the board
+with OpenOCD: `s_rload`, `s_rstore`, ...): at 0.7-1.0 s the machine runs
+at 10-18% of real time while the MIPS runs ~2.5 M instructions a second,
+as it did before (0.1-0.6 s: ~2.4 M at 55-67%): IRIX stops idling there,
+busy starting `sfplay`; the board isn't slower. Core 1 over that stretch:
+the loads' and stores' routines 36.7% (LW 13.6, SW 13.1, LH 3.1), the
+blocks' own code 22.3%, the CPU's C paths 15.5% (`refill` 3.6, the TLB in
+C 2.9), the dispatcher 7.9%, translating 1.2%. By instruction: SW's
+samples lie evenly over its ~60 instructions (~1% each; the TLB's recent
+lookups ~24 of them, the byte swap 10, the RAM unit and code page 11);
+LW's 35-40% on its D-cache refills' reads of the emulated RAM, ~15% on
+its first two instructions (the call).
+
+**What the burst runs** (sgi_host on the desktop image over the serial
+console, `sfplay` typed at fixed times, every instruction's PC and word
+logged over the window by a scratch copy of host_main.c; /unix's ECOFF
+symbols): a play's start is ~1.0 M instructions in its first 100 ms of
+machine time, then ~165,000 every 0.5 s (its reads); 46% of them loads and
+stores: `ovbcopy` (bcopy's loop: 8 LW and 8 SW to 32 bytes) 25% of those,
+`blkclr` (bzero's: 8 `sw zero`) 6%, the rest of the kernel 42%, `sfplay`
+and its libraries 27%. Two thirds of them come after another load or
+store through the same base register in the same straight run, the
+register unchanged (79% in the half-second reads).
+
+**What was built**: a block's loads, or its stores, through one base
+register were a group, from its first until a COP0 instruction or
+SWL/SWR; a group of two or more got one of eight slots in mips_t (before
+`tlbc_key`, reached from s3; the site passed it in a3). The first access
+called a routine that translated as before and wrote the slot (the VPN,
+the physical address less the virtual one, for a store the bus's RAM's
+host address less it, once the store was known to go there: cached, D,
+RAM, no code on the page; uncached: the slot emptied); the later ones a
+routine that compared their VPN with the slot's and used it (a load: the
+D-cache's tag and data, a miss on to the refill; a store: the D-cache,
+RAM, the last word), else went the first's way. The slow paths' calls
+into C emptied every slot (C may change what they hold: a new memory
+map's RAM), so a slot from another block or an earlier run was never
+trusted. ~15 instructions instead of ~33 for a later user-mode LW, ~29
+instead of ~59 for a later SW.
+
+- **Exact**: jit_test 3000 + 1000 of 0 different (9,828 sites in groups,
+  4,430 firsts); twelve plants, eleven caught: the VPN's compare left out
+  (loads; stores: a crash), the slot's offsets wrong (both), a later
+  store's D-cache, the alignment (both), a later load's miss not
+  refilled, groups across COP0, and an uncached first not emptying its
+  slot (loads and stores) once jit_test had a sequence for it: two
+  accesses through r18, the ASID 5 in odd passes, an LWL through r18 (its
+  lookup in C puts ASID 5's mapping in the TLB's recent lookups, else the
+  first access misses there and the slow path empties the slots anyway),
+  two more, the page ASID 5's uncached elsewhere (`tlb[11]`). The twelfth,
+  the slot written before the code page's check, is equivalent: the
+  store then goes the slow way, which empties it. IRIX in lockstep
+  (`SGI_JITEXACT`, `SGI_FETCHHIT`, `SGI_NOWAIT`, LG1, `SGI_FAST`: the
+  translator runs only without the trace hook) to 40 s: 1,018,462,919
+  instructions, the interpreter's state.
+- **The host** (the serial login with three plays to 175 s, sgi_host's
+  `SGI_JITLOG` now with the instructions and rvsim's counts): 24.06 ->
+  20.19 RISC-V instructions a MIPS instruction, each play's second
+  24.1-25.0 -> 20.1-20.9; calls into C the same.
+- **The Tab5, the burst** (the same eight plays): the MIPS ~2.5 M
+  instructions a second there as before; the made-up sound over 0.7-1.2 s
+  265 -> 242 ms, inside the plays' spread; SW's share 13.1 -> 11.0% and
+  the blocks' own code 22.3 -> 25.2% (the PSRAM writes' wait moved, as
+  SW's one store did on 12-10); the later accesses' routines a quarter
+  (SW) to two fifths (LW) of their samples on their first two
+  instructions, the call; the instruction after a routine's return
+  (ra + 8, past the record) 11% of the blocks' samples, ~1.6 times its
+  share of their instructions.
+- **The Tab5, the boot** (the plain builds, each from a clean halt, xdm's
+  login found by the panel's pixels, checks ~8 s apart): Start to the
+  login 163.6-171.8 s before, 160.0-167.8 s with it; 5% more code a block
+  (3,114 KB for 17,655 blocks against 2,891 KB for 17,230).
+
+**So**: ~144 P4 clocks a MIPS instruction in the burst for 20-25 RISC-V
+instructions, 6-7 clocks each: the time is the memory's (PSRAM: the
+emulated RAM, the D-cache model's arrays, the arena's code through the
+L2 they share), not the instructions', and a sixth fewer instructions
+moved neither the burst nor the boot beyond the measurement's grain.
+Reverted; jit_test keeps the sequence, sgi_host the counts in
+`SGI_JITLOG`. Before cutting instructions again, count where the clocks
+go in the memory: the code's fetches (L1 and L2 misses), the emulated
+RAM's streams through the L2 the code needs too, the D-cache model's
+arrays.
+
+## Where it stands (2026-12-13; item 1 2026-12-15)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
 with `SGI_JITEXACT`):
@@ -1670,10 +1758,17 @@ board waits on: the routines the blocks call and the code they run are.
    the same: the wait moves, above), LW's its ~40 instructions and the
    call into it; the D-cache model in PSRAM costs ~0.7% of core 1. A
    miss's refill and uncached RAM are in the routines since 2026-12-10
-   (above: ~5% of core 1 out of C). What could still pay: fewer
-   instructions on a load's way (the hit path inline in the block, a user
-   page's lookup shorter); the interpreter's I-cache refills straight
-   from the bus's RAM (`refill` and `bus_fetch` ~2.4% of the boot).
+   (above: ~5% of core 1 out of C). Fewer instructions on a load's or
+   store's way don't pay on their own: a block's pages kept by base
+   register took a sixth of the RISC-V instructions away and moved
+   neither a play's start nor the boot ("A block's pages by base
+   register", 2026-12-15: ~6-7 P4 clocks a RISC-V instruction in the
+   burst, the memory's). What could: where those clocks go in the
+   memory first (the code's fetches, the emulated RAM's streams through
+   the L2, the D-cache model's arrays); the call into the routine (a
+   quarter to two fifths of a short routine's samples); the
+   interpreter's I-cache refills straight from the bus's RAM (`refill`
+   and `bus_fetch` ~2.4% of the boot).
 2. **The dispatcher** (5.2% of the boot since COP0 went on in the
    chain, 6.9% before, 9-10% before the longer chains; ~400 clocks a
    turn; measured above). Its turns by what ended the one before (the

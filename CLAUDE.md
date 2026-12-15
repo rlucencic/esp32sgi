@@ -78,8 +78,10 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   SGI_JITNOINLINE (loads and stores through the C helpers, to compare),
   SGI_JITNOXLINK (exits to another kuseg page or leaving a load in flight
   out to the dispatcher, as before their stubs), SGI_JITLOG=<ms> (the
-  translator's counts that often), SGI_JITCHAIN=<clocks>[:<far>] (a
-  chain's clocks, and where the wait check would find no loop),
+  translator's counts that often, with the instructions run and rvsim's
+  RISC-V instructions and calls into C: a window's cost),
+  SGI_JITCHAIN=<clocks>[:<far>] (a chain's clocks, and where the wait
+  check would find no loop),
   SGI_JITNOISO (the caches isolated or swapped: interpreted, as before
   their blocks);
   SGI_DSP=0 (no DSP56001), SGI_DSPTHREAD=1 (the DSP on a thread of its
@@ -441,6 +443,20 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   refilled the lead. Line the symptom up with each core's load and the
   machine's speed slice by slice; a core's profile alone can't say
   which one sets the pace.
+- **Count a translated instruction's clocks before cutting instructions**
+  (2026-12-15): two thirds of a play's start's loads and stores came
+  after another through the same register in the same block, so a
+  block's pages kept by base register (exact, twelve plants, IRIX in
+  lockstep) took a sixth of the host's RISC-V instructions away; on the
+  Tab5 the burst ran the same ~2.5 M MIPS instructions a second and the
+  boot moved within the measurement's grain: ~144 P4 clocks a MIPS
+  instruction for 20-25 RISC-V instructions, 6-7 clocks each, is the
+  memory's time (PSRAM: the emulated RAM, the D-cache model, the arena's
+  code through one L2), and the shorter routines only moved its waits
+  into the blocks. Divide the board's clocks by the host's instruction
+  count first; a count cut pays only where the clocks are instructions.
+  Reverted (docs/jit-design-2026-12-06.md, "A block's pages by base
+  register").
 - **A repeated measurement can change what it measures** (2026-12-13): 30
   plays in a row typed into IRIX's Console; from the 17th the window was
   full and each new prompt scrolled it, ~130 ms more made-up sound a play,
