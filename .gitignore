@@ -1,5 +1,6 @@
 build/
 build-tab5/
+build-ps/
 managed_components/
 sdkconfig
 sdkconfig.old

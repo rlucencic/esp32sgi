@@ -875,6 +875,28 @@ static void *dsp_worker(void *arg)
     return NULL;
 }
 
+#ifdef DSP56K_PATHSTAT
+/* The DSP's paths since the last look (a measurement build: esp32emu's dsp56k.h) */
+static void dsp_paths_text(char *text, size_t len)
+{
+    dsp56k_pathstat_t ps;
+    dsp56k_pathstat(&ps, true);
+    snprintf(text, len,
+             "runs %llu; frames: block %llu idle %llu wait %llu edge %llu out %llu step %llu; interrupts() idle %llu "
+             "(%llu taken) other %llu (%llu taken); clocks M: run %.1f frames %.1f int-idle %.1f int %.1f step %.1f "
+             "fast %.1f (blocks %.1f words %.1f)",
+             (unsigned long long)ps.runs, (unsigned long long)ps.frames[DSP56K_PS_F_BLOCK],
+             (unsigned long long)ps.frames[DSP56K_PS_F_IDLE], (unsigned long long)ps.frames[DSP56K_PS_F_WAIT],
+             (unsigned long long)ps.frames[DSP56K_PS_F_EDGE], (unsigned long long)ps.frames[DSP56K_PS_F_OUT],
+             (unsigned long long)ps.frames[DSP56K_PS_F_STEP], (unsigned long long)ps.int_calls[0],
+             (unsigned long long)ps.taken[0], (unsigned long long)ps.int_calls[1], (unsigned long long)ps.taken[1],
+             ps.clocks[DSP56K_PS_C_RUN] / 1e6, ps.clocks[DSP56K_PS_C_FRAMES] / 1e6,
+             ps.clocks[DSP56K_PS_C_INT_IDLE] / 1e6, ps.clocks[DSP56K_PS_C_INT] / 1e6, ps.clocks[DSP56K_PS_C_STEP] / 1e6,
+             ps.clocks[DSP56K_PS_C_FAST] / 1e6, ps.clocks[DSP56K_PS_C_BLOCKS] / 1e6,
+             ps.clocks[DSP56K_PS_C_WORDS] / 1e6);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -1188,6 +1210,13 @@ int main(int argc, char **argv)
                 printf("[%9.3f ms] DSP translator: %llu instructions in blocks, %llu by the core's code, %u blocks made\n",
                        next_dsplog, (unsigned long long)st.insns, (unsigned long long)st.helped, st.translations);
             }
+#ifdef DSP56K_PATHSTAT
+            {
+                char paths[512];
+                dsp_paths_text(paths, sizeof(paths));
+                printf("[%9.3f ms] DSPPATH %s\n", next_dsplog, paths);
+            }
+#endif
             next_dsplog += dsplog_ms;
         }
 #ifdef MIPS_JIT

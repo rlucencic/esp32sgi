@@ -1013,6 +1013,84 @@ static void dsp_bench(const char *args)
     }
 }
 
+#ifdef DSP56K_PATHSTAT
+/* A measurement build (esp32emu's dsp56k.h DSP56K_PATHSTAT): the DSP's paths every 100 ms */
+#define PS_RING 1024
+typedef struct {
+    int64_t us;
+    uint32_t gaps;                                      /* the speaker's made-up frames so far */
+    uint32_t pad;
+    dsp56k_pathstat_t ps;                               /* (cumulative: never cleared, no torn clears) */
+    uint64_t spins[2], wait_clk[2];                     /* core 1's waits for the DSP (periodic, other) */
+    uint64_t insns, cpu_clk;                            /* the MIPS's instructions and clock */
+} ps_snap_t;
+static ps_snap_t *s_ps_ring;
+static volatile uint32_t s_ps_n;
+static uint32_t s_ps_read;
+
+/* Every 100 ms (esp_timer's task): a snapshot of the DSP's paths */
+static void ps_tick(void *arg)
+{
+    ps_snap_t *e = &s_ps_ring[s_ps_n % PS_RING];
+    e->us = esp_timer_get_time();
+    e->gaps = speaker_missing_frames();
+    dsp56k_pathstat(&e->ps, false);
+    if (s_running) {
+        for (int i = 0; i < 2; i++) {
+            e->spins[i] = s_mach->hd.spins[i];
+            e->wait_clk[i] = s_mach->hd.wait_clk[i];
+        }
+        e->insns = s_mach->cpu.insns;
+        e->cpu_clk = s_mach->cpu.clk;
+    }
+    s_ps_n++;
+}
+
+/* The first call starts the snapshots; then those since the last look, one DSPPT line each: microseconds,
+ * made-up frames, frames by path (block idle wait edge out step), runs, interrupts() calls and taken
+ * (idle, other), clocks (run frames int-idle int step fast blocks words), core 1's spins and clocks
+ * waiting for the DSP (periodic, other), the MIPS's instructions and clock */
+static void ps_dump(void)
+{
+    if (!s_ps_ring) {
+        s_ps_ring = heap_caps_calloc(PS_RING, sizeof(ps_snap_t), MALLOC_CAP_SPIRAM);
+        static esp_timer_handle_t t;
+        const esp_timer_create_args_t a = { .callback = ps_tick, .name = "dsppath" };
+        if (s_ps_ring && esp_timer_create(&a, &t) == ESP_OK) {
+            esp_timer_start_periodic(t, 100000);
+        }
+        emu_console_printf("DSPPT started\n");
+        return;
+    }
+    uint32_t n = s_ps_n;
+    if (n - s_ps_read > PS_RING) {
+        s_ps_read = n - PS_RING;
+    }
+    for (; s_ps_read != n; s_ps_read++) {
+        const ps_snap_t *e = &s_ps_ring[s_ps_read % PS_RING];
+        const dsp56k_pathstat_t *p = &e->ps;
+        emu_console_printf("DSPPT %lld %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", (long long)e->us,
+                           (unsigned)e->gaps, (unsigned long long)p->frames[0], (unsigned long long)p->frames[1],
+                           (unsigned long long)p->frames[2], (unsigned long long)p->frames[3],
+                           (unsigned long long)p->frames[4], (unsigned long long)p->frames[5],
+                           (unsigned long long)p->runs, (unsigned long long)p->int_calls[0],
+                           (unsigned long long)p->taken[0], (unsigned long long)p->int_calls[1],
+                           (unsigned long long)p->taken[1]);
+        emu_console_printf("DSPPC %lld %llu %llu %llu %llu %llu %llu %llu %llu\n", (long long)e->us,
+                           (unsigned long long)p->clocks[0], (unsigned long long)p->clocks[1],
+                           (unsigned long long)p->clocks[2], (unsigned long long)p->clocks[3],
+                           (unsigned long long)p->clocks[4], (unsigned long long)p->clocks[5],
+                           (unsigned long long)p->clocks[6], (unsigned long long)p->clocks[7]);
+        emu_console_printf("DSPPW %lld %llu %llu %llu %llu %llu %llu %llu %llu\n", (long long)e->us,
+                           (unsigned long long)e->spins[0], (unsigned long long)e->spins[1],
+                           (unsigned long long)e->wait_clk[0], (unsigned long long)e->wait_clk[1],
+                           (unsigned long long)e->insns, (unsigned long long)e->cpu_clk,
+                           (unsigned long long)p->fast, (unsigned long long)p->masked);
+    }
+    emu_console_printf("DSPPT end\n");
+}
+#endif
+
 /*   T <text>   typed into what's shown (\n Return): serial port 1, or the
  *              Indigo's keyboard with LG1's picture shown
  *   Y          what serial port 1 printed last (up to 4 KB)
@@ -1113,6 +1191,11 @@ static bool console_command(const char *line)
                            (unsigned long long)s_mach->hd.posts, (unsigned long long)s_mach->hd.joins[0],
                            (unsigned long long)s_mach->hd.spins[0], (unsigned long long)s_mach->hd.joins[1],
                            (unsigned long long)s_mach->hd.spins[1]);
+#ifdef DSP56K_PATHSTAT
+        {
+            ps_dump();
+        }
+#endif
         return true;
     }
     if (line[0] == 'D' && (line[1] == 0 || line[1] == ' ')) {

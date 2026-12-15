@@ -189,6 +189,9 @@ typedef struct ip12 {
         uint32_t w_inval_lo, w_inval_hi;   /* DMA to memory: translated code there to drop (hi 0: none) */
         uint64_t posts;             /* runs posted (statistics) */
         uint64_t joins[2], spins[2];    /* waits for a posted run (the periodic sync's, the others'), their spins */
+#ifdef DSP56K_PATHSTAT
+        uint64_t wait_clk[2];           /* (a measurement build: the host CPU's clocks in those waits) */
+#endif
     } hd;
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F; the DSP's Y:$FFFC-$FFFF) */
     uint8_t lpt[16];                /* the parallel port's external registers (0x130-0x13F: latches) */

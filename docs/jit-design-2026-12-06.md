@@ -1554,6 +1554,56 @@ s, then 1-15% (the DSP56001's core: `interrupts` 11.4%, `jit_words`
 7.1%, `jit_run` 5.6%, its blocks ~13%), core 1 waiting for it 70-83%:
 the made-up sound is now where the DSP's work starts, on core 0.
 
+## A play's made-up sound, counted on both cores (2026-12-14)
+
+That last conclusion was wrong. A measurement build (`SGI_DSPPATH=1` in
+idf.py's environment: esp32emu's `DSP56K_PATHSTAT`; the console's `J`
+starts, then dumps, a snapshot every 100 ms from esp_timer's task) counts
+the DSP's SSI frames by where they come and core 0's clocks in
+`dsp56k_run()` by path, core 1's clocks waiting for the DSP at its syncs
+(`ip12.c`'s `wait_clk`), the MIPS's instructions and clock, and the
+speaker's made-up frames. Sliced by 0.2 s from the `sfplay` command
+(eight plays, host and board times lined up to ±0.05 s; the console
+itself answers up to 3 s late while core 0 is busy, so the snapshots
+come from a timer, not from `J`):
+
+| from the command | machine speed | DSP's share of core 0 | core 1 waiting for it | made-up ms |
+|---|---|---|---|---|
+| 0.0-0.8 s | 43-78% | 23-31% | 10-21% | ~2 |
+| 0.8-1.0 s | 15% | 15% | 3% | ~130 |
+| 1.0-1.2 s | 93% | 62% | 50% | ~70 |
+| 1.2-2.0 s | 122-132% | 78-84% | 67-73% | ~20 |
+
+The made-up sound is the machine time lost in the first 1.2 s (58% of
+real time on average: ~500 ms) less the speaker's 300 ms lead. Most of
+that is the MIPS's own (0.8-1.0 s: IRIX at ~2.9 M instructions a second,
+the DSP idle, core 1 not waiting); core 1 waiting at its syncs is the
+rest, ~1/3. The stretch the DSP limits (1.2-2.0 s, core 0 ~80%) runs
+faster than real time and makes up almost nothing: it only refills the
+lead. Core 0 being saturated there was true and beside the point.
+
+Where the frames come (the host's four plays and the board's alike):
+81-90% while hdsp.lod sits in its idle wait (`dsp56k_idle_until()`),
+6-12% inside a block, 3-7% at a block's entry or outside blocks. An idle
+frame cost ~1,430 P4 clocks: its two fast interrupts through
+`interrupts()` (three arbitrations, a dozen checks a word) and
+`dsp56k_run()`'s loop. esp32emu's `idle_frames()` now takes the idle
+wait's frames one after another without the run's loop (the requests in
+full once a frame, the SSI's flags between; hdsp.lod's vector forms by
+their decoded code, their memory on mapped pages): ~1,110 clocks a
+frame, `D`'s idle load 1,268 -> 862 a word (the plain build); core 0's
+DSP share at rest 49 -> 46%, core 1's waits in the first 1.2 s 19.5 ->
+15.5% of its time; the made-up sound the same (the measurement build's
+plays 1-8: a mean of 237 ms in the first 1.2 s against 219, plays
+varying 160-400 ms in both; the plain build's 24 from a cleared Console
+in two series: medians 203 and 152 ms, 128-585, three over 350, last
+round's 134-208 and 165.5). sgi_host's playback the same to the byte
+(91,372,581 DSP instructions).
+
+So the next lever for the made-up sound is the MIPS's burst at a play's
+start, 0.8-1.0 s (IRIX starting `sfplay`), and core 1's waits at its
+DSP syncs before it.
+
 ## Where it stands (2026-12-13)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -1584,7 +1634,8 @@ with `SGI_JITEXACT`):
 | Links through stubs | 12-13 | exits to another kuseg page and those leaving a load in flight linked, checked by a stub at each pass: the host's turns 37.2 -> 28.9 M, 28.3 -> 38.4 instructions a chain; `objectserver`'s burst ~7 -> 42 a chain; the Tab5's login ~6 s sooner |
 | Longer chains where no wait is found | 12-13 | 1,024 clocks instead of 64 from a block or stretch where the wait check would find no loop: the host's turns 28.9 -> 19.8 M, the instructions the same; the Tab5's dispatcher 9.6% -> 6.9% of the boot, a play's made-up sound a mean of 194 ms (207) |
 | COP0 without leaving the chain | 12-13 | MTC0 to Status, Cause and EntryHi, TLBR and `jr k0; rfe` go on in the chain (the ASID and KUc taken again; out only for a mode, the caches or an interrupt due): the host's turns 19.8 -> 14.0 M; a play's on the Tab5 199,000 -> 116,000, its made-up sound a mean of 171 ms (194); the dispatcher 5.2% of the boot |
-| Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171), now where the DSP's work starts on core 0 |
+| Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171) |
+| The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~156-162 s now (~165 s before COP0 went on in the chain, ~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
@@ -1605,7 +1656,10 @@ check now 4.5%, translating 2%, idle ~13%) and over a play's start's
 MIPS-bound first phase (above, at 2.56 MB without a flush: the routines
 36.6%, the blocks 19.6%, the dispatcher 11.8%, the wait check ~8% and the
 TLB in C ~5% before their steps, the DSP's waits 7.3%, the new code ~4%);
-its second phase is the DSP's on core 0 (item 9). The JR table took a
+its second phase is the DSP's on core 0 (item 9), but it runs faster
+than real time: the made-up sound is the first phase's, ~2/3 the
+MIPS's own work and ~1/3 core 1 waiting at its DSP syncs ("A play's
+made-up sound, counted on both cores", 2026-12-14). The JR table took a
 third of the dispatches and showed that their count isn't what the
 board waits on: the routines the blocks call and the code they run are.
 
@@ -1664,9 +1718,9 @@ board waits on: the routines the blocks call and the code they run are.
    exception returns among them (an EPC is any instruction: many more
    targets for its 1,024 entries; a larger table: 94% at 2,048 entries
    for the kernel's in the simulation, or the returns' own).
-9. **The DSP's headroom** (now where a play's made-up sound comes: core
-   0 saturated from ~0.9 s after the command, 1-15% idle, as the gaps
-   come; core 1 waiting for it; "Blocks for the caches isolated", above;
+9. **The DSP's headroom** (not where a play's made-up sound comes, after
+   all: "A play's made-up sound, counted on both cores", above; core 0
+   is saturated only once the machine runs faster than real time again;
    ~75-80% busy in steady playback): esp32emu's DSP translator taking
    the SSI's fast interrupts in blocks (`interrupts()` 11-15% of core
    0), and the words it still hands to the core (`jit_words` 7-10%).
@@ -1677,6 +1731,8 @@ board waits on: the routines the blocks call and the code they run are.
    move: 55,000 of a play's ~440,000 frames came while a block ran, the
    rest while hdsp.lod waits idle (a frame there ~1,270 P4 clocks,
    esp32emu's `D`) or runs outside blocks (its DMA handler's patched
-   JMP: `jit_words`), so it was reverted. What a frame costs on those
-   paths, and the dispatcher's blocks of ~6 instructions (`jit_run`
-   ~8% of core 0), come first.
+   JMP: `jit_words`), so it was reverted. Counted the same day: 81-90%
+   of the frames come to the idle wait; `idle_frames()` takes them
+   there, ~1,430 -> ~1,110 P4 clocks a frame. Left: the dispatcher's
+   blocks of ~6 instructions (`jit_run` ~8% of core 0) and the words
+   outside blocks.

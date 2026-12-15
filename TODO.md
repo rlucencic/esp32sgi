@@ -835,17 +835,31 @@ Left in phase 6 (graphics):
     and stores go through the interpreter's. The host's steps 1.90 ->
     0.42 M; on the Tab5 a play's 26,300 -> 13,700, its made-up sound a
     mean of 165 ms (171), its MIPS phase ~0.1 s shorter. The made-up
-    sound now comes where the DSP's work starts: core 0 saturated from
-    ~0.9 s after the command, core 1 waiting for it.
+    sound seemed to come where the DSP's work starts (core 0 saturated
+    from ~0.9 s after the command, core 1 waiting for it); counted, it
+    doesn't (the next item).
   - [x] The SSI's fast interrupts inside the DSP's blocks (2026-12-14,
     esp32emu): exact, but most of hdsp.lod's frames come while it waits
     idle or runs outside blocks (55,000 of a play's ~440,000 inside):
     core 0 and the made-up sound the same, reverted. esp32emu's runcheck
     keeps hdsp.lod's vectors and a check of an interrupt writing code.
+  - [x] A play's made-up sound counted on both cores (2026-12-14, a
+    measurement build: idf.py with SGI_DSPPATH=1; docs/jit-design-
+    2026-12-06.md, "A play's made-up sound, counted on both cores"): it
+    is the machine time lost in the first 1.2 s after the command (58%
+    of real time) less the 300 ms lead, ~2/3 the MIPS's own (0.8-1.0 s
+    at 15% of real time, core 1 not waiting) and ~1/3 core 1 waiting at
+    its DSP syncs; the DSP-bound stretch after it runs at ~128% and
+    makes up nothing. 81-90% of the SSI's frames come to hdsp.lod's idle
+    wait; esp32emu's `idle_frames()` takes them there (~1,430 -> ~1,110
+    P4 clocks a frame, `D`'s idle load 1,268 -> 862 a word, core 0's DSP
+    share at rest 49 -> 46%, core 1's waits in the first 1.2 s 19.5 ->
+    15.5%): the made-up sound the same (24 plays: medians 203 and 152 ms
+    in two series, last round's 165.5).
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
-    order; for a play's made-up sound the DSP's headroom, last below,
-    now comes first: what an SSI frame costs in hdsp.lod's idle wait and
-    outside blocks, the DSP dispatcher's short blocks): the loads' and stores' routines (SW waits on the emulated RAM's
+    order; for a play's made-up sound the MIPS's burst at ~0.8-1.0 s
+    after the command, IRIX starting `sfplay` at ~2.9 M instructions a
+    second, then core 1's waits at its DSP syncs before it): the loads' and stores' routines (SW waits on the emulated RAM's
     own PSRAM writes; a load's hit path inline), the dispatcher (a play's
     turns on the Tab5: out of time 43,000, interpreted 26,000, JR misses
     24,000: 4,096 entries took the host's 3.6 -> 2.2 M; `objectserver`'s

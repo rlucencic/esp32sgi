@@ -100,6 +100,15 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   stops it); without one, the menu after its diagnostics at ~31 s machine time:
   `SGI_TYPE='31000:\r;33000:5\r;35000:hinv\r'` reaches the command
   monitor in ~3 s on the PC.
+- A measurement build of the DSP's paths (2026-12-14): `SGI_DSPPATH=1`
+  in idf.py's environment, in a build folder of its own (`build-ps`,
+  `build-tab5/sdkconfig` copied: the define changes every file's flags);
+  the console's first `J` starts a snapshot every 100 ms (esp_timer's
+  task: the console answers late while core 0 is busy), the next ones
+  dump them as `DSPPT`/`DSPPC`/`DSPPW` lines (esp32emu's
+  `dsp56k_pathstat_t`, core 1's waits at its DSP syncs, the MIPS's
+  instructions and clock, the speaker's made-up frames); sgi_host
+  built with `-DDSP56K_PATHSTAT` prints `DSPPATH` with SGI_DSPLOG.
 - Tests: `make -C components/sgi/test test` (prom_test; chips_test: the
   8254, DP8573A, 93CS56, WD33C93A (alone and as an initiator on esp32emu's
   SCSI targets); machine_test: test PROMs `t_*.S` (t_scsi: HPC1.5's SCSI
@@ -422,6 +431,16 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   a block ran, the rest while hdsp.lod waited idle or ran outside
   blocks. Count where the events land (a counter per path, on the
   board) before building their fast path.
+- **A saturated core after the symptom isn't its cause** (2026-12-14):
+  a play's made-up sound came as core 0 (the DSP) went 1-15% idle, so
+  the DSP was taken for its cause and a round went into its frames.
+  Counted every 100 ms on both cores, with the machine's speed and the
+  speaker's made-up frames beside them, the sound was made earlier: the
+  machine at 15-60% of real time while the DSP used a third of core 0;
+  the saturated stretch after it ran at ~128% of real time and only
+  refilled the lead. Line the symptom up with each core's load and the
+  machine's speed slice by slice; a core's profile alone can't say
+  which one sets the pace.
 - **A repeated measurement can change what it measures** (2026-12-13): 30
   plays in a row typed into IRIX's Console; from the 17th the window was
   full and each new prompt scrolled it, ~130 ms more made-up sound a play,

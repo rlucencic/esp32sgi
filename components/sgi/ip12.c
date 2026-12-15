@@ -1511,6 +1511,22 @@ static uint64_t dsp_target(ip12_t *m)
     return m->hd.target;
 }
 
+#ifdef DSP56K_PATHSTAT
+/* (a measurement build: the host CPU's cycle counter) */
+static inline uint32_t ps_cycles(void)
+{
+#if defined(__riscv)
+    uint32_t c;
+    __asm__ volatile("csrr %0, cycle" : "=r"(c));
+    return c;
+#elif defined(__x86_64__) || defined(__i386__)
+    return (uint32_t)__builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+#endif
+
 /* The DSP the CPU's again: the posted run waited for (`periodic`: by the
  * periodic sync, for the statistics), what it left done */
 static void dsp_join_from(ip12_t *m, int periodic)
@@ -1520,12 +1536,18 @@ static void dsp_join_from(ip12_t *m, int periodic)
         return;
     }
     if (st == W_POSTED) {
+#ifdef DSP56K_PATHSTAT
+        uint32_t c0 = ps_cycles();
+#endif
         uint64_t spins = 0;
         while (__atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE) == W_POSTED) {
             spins++;
         }
         m->hd.joins[periodic ? 0 : 1]++;
         m->hd.spins[periodic ? 0 : 1] += spins;
+#ifdef DSP56K_PATHSTAT
+        m->hd.wait_clk[periodic ? 0 : 1] += (uint32_t)(ps_cycles() - c0);
+#endif
     }
     m->hd.w_state = W_CPU;
     if (m->hd.w_irq) {
