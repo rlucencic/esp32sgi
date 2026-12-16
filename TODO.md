@@ -873,7 +873,7 @@ Left in phase 6 (graphics):
     docs/jit-design-2026-12-06.md, "A block's pages by base register,
     again") and measured with 16 plays a boot (with, without, with): a
     play's made-up sound a median of 141 -> 103-109 ms, its burst 3.10 ->
-    3.24-3.31 M instructions a second, the routines' time halved: kept
+    3.24-3.31 M instructions a second, the blocks and routines 9% less: kept
     (`SGI_JITNOMEMO` in sgi_host to compare).
   - [x] The caches' words side by side (2026-12-16; docs/jit-design-2026-12-06.md,
     "Where the burst's clocks go" and "The caches' words side by side"):

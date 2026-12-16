@@ -1868,11 +1868,14 @@ build, 16 plays each and then the CPU-bound loads:
 
 The plays with it made up 73-130 ms but four (144-1,105), without
 109-182 ms but three (225-802); the run without matched the morning's
-(141 against 144 ms). The routines' time halved (111 -> 61-63 ms a
-million MIPS instructions), the blocks' own grew (57 -> 91: the groups'
-code in them). So the instructions did count once the D-cache model's
-data lines were gone, and the first trial's eight plays (and one boot)
-couldn't have shown a gain this size. The boot (the plain build, one
+(141 against 144 ms). Core 1 in the blocks and routines together 168 ->
+152-154 ms a million MIPS instructions (-9%); the routines alone, counted
+over their whole extent (the new ones reach ~0x2400 past the old range's
+end: by the samples' addresses), ~82,900 -> ~73,400 samples (-11%), not the
+half a profile named by the old build's routine offsets showed. So the
+instructions did count once the D-cache model's data lines were gone,
+and the first trial's eight plays (and one boot) couldn't have shown a
+gain this size. The boot (the plain build, one
 boot): xdm's login 149.2-156.7 s after Start, within the caches'
 change's 146-160 s.
 2026-12-13; item 1 2026-12-15 and 2026-12-16)
@@ -1908,7 +1911,7 @@ with `SGI_JITEXACT`):
 | Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171) |
 | The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
 | The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's burst 2.7 -> 3.16 M instructions a second, its made-up sound a median of 201-218 -> 144 ms (16 plays a boot, old-new-old) |
-| A block's pages by base register (again) | 12-16 | a block's later loads and stores through one register use its first's page: the routines' time halved, a play's burst 3.10 -> 3.24-3.31 M instructions a second, its made-up sound a median of 141 -> 103-109 ms |
+| A block's pages by base register (again) | 12-16 | a block's later loads and stores through one register use its first's page: core 1 in the blocks and routines 9% less, a play's burst 3.10 -> 3.24-3.31 M instructions a second, its made-up sound a median of 141 -> 103-109 ms |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~146-160 s now (~156-172 s before the caches'
@@ -1958,7 +1961,7 @@ board waits on: the routines the blocks call and the code they run are.
    data lines, now side by side ("The caches' words side by side": the
    CPU's own work 15-20% faster, a play's made-up sound ~30% less),
    and then the page by base register paid ("again", 2026-12-16: the
-   routines' time halved, the made-up sound a quarter less again).
+   blocks and routines 9% less, the made-up sound a quarter less again).
    What could: the code's fetches (0.6-0.7 lines
    from the L2 a MIPS instruction, 22% of core 1 in the burst), the
    emulated RAM's streams through the L2; the call into the routine (a
