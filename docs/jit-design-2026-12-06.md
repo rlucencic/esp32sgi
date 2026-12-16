@@ -1878,6 +1878,30 @@ and the first trial's eight plays (and one boot) couldn't have shown a
 gain this size. The boot (the plain build, one
 boot): xdm's login 149.2-156.7 s after Start, within the caches'
 change's 146-160 s.
+
+**Where a play's lost time is now** (the medians of each 0.1 s slice's
+lost time, plays 2-16 of two boots a build):
+
+| | 0-0.6 s | 0.6-1.1 s (the burst) |
+|---|---|---|
+| the old layout | 171 ms | 362 ms |
+| the caches' words side by side | 170 ms | 275 ms |
+| ... and the pages by base register | 155 ms | 213 ms |
+
+The two changes took 40% off the burst and little off the stretch
+before it, now nearly as large. There the MIPS runs 2.73 M instructions
+a second (2.43 before: +12%) but the machine only 64-73% of real time
+(61-66%): ~87% of it busy, ~13% IRIX's idle moments, which pass at the
+DSP's pace (core 1 spinning at the periodic syncs, ~2.2x real time;
+core 0 half idle, its DSP ~0.46 ms of a core an emulated millisecond at
+rest). A DSP twice as fast at rest would take ~40 ms more off a play
+there; the MIPS, ~10% of that stretch's loss for each 10% of its speed.
+Core 1's own split over the burst (30 plays): the shared routines 41%
+of its MIPS work (loads 11% of core 1: LW's ungrouped path 7.7%; stores
+10.6%: SW's later ones 4.6%, first 3.3%, plain 2.7%; a block's end 2.4%,
+a JR's 1.7%), the blocks' own code 26%, the dispatcher 9%, the CPU's
+other C 9% (the TLB in C ~3%, `refill` 1.7%, the helpers' loads and
+stores 1.4%), the interpreter 3%.
 2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep

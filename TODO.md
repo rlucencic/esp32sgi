@@ -895,7 +895,11 @@ Left in phase 6 (graphics):
     after the command, IRIX starting `sfplay` at ~2.5 M instructions a
     second, then core 1's waits at its DSP syncs before it (2026-12-16:
     those are IRIX's idle moments passing at the DSP's pace, ~2x real
-    time, core 0 half idle: only a faster DSP emulation shortens them);
+    time, core 0 half idle: only a faster DSP emulation shortens them;
+    since the caches' and base-register changes the stretch before the
+    burst, 0-0.6 s, loses ~155 ms a play and the burst ~213: a DSP twice
+    as fast at rest would take ~40 ms off the first, docs/jit-design-
+    2026-12-06.md "Where a play's lost time is now");
     a change's effect on it by 16 plays a boot, old-new-old (a play's
     made-up sound varies by ~100 ms); where
     the burst's P4 clocks go: docs/jit-design-2026-12-06.md, "Where the
