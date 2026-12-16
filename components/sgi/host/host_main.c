@@ -827,10 +827,12 @@ static void state(double secs)
            (double)c->clk / s_m.clk_us / 1000.0, secs, secs > 0 ? (double)c->insns / secs / 1e6 : 0.0);
 #ifdef MIPS_JIT
     if (c->jit) {
-        char rep[320];
+        char rep[400];
         mips_jit_report(c, rep, sizeof(rep));
         printf("translator: %s\n", rep);
         mips_jit_why(c, rep, sizeof(rep));
+        printf("translator: %s\n", rep);
+        mips_jit_groups(c, rep, sizeof(rep));
         printf("translator: %s\n", rep);
         extern uint64_t rvsim_steps, rvsim_calls;
         printf("translator: %llu RISC-V instructions run (%.2f a MIPS instruction), %llu calls into C (%.3f a MIPS "
@@ -1056,6 +1058,7 @@ int main(int argc, char **argv)
             s_m.cpu.jit->no_inline = getenv("SGI_JITNOINLINE") != NULL;
             s_m.cpu.jit->no_jr = getenv("SGI_JITNOJR") != NULL;
             s_m.cpu.jit->no_xlink = getenv("SGI_JITNOXLINK") != NULL;
+            s_m.cpu.jit->no_memo = getenv("SGI_JITNOMEMO") != NULL;
             s_m.cpu.jit->no_iso = getenv("SGI_JITNOISO") != NULL;
             s_m.cpu.jit->exact = getenv("SGI_JITEXACT") != NULL;     /* (with SGI_FETCHHIT and SGI_NOWAIT:
                                                                         the interpreter's run exactly) */
@@ -1229,6 +1232,8 @@ int main(int argc, char **argv)
             printf("[%9.3f ms] translator: %s\n", now, rep);
             mips_jit_why(&s_m.cpu, rep, sizeof(rep));
             printf("[%9.3f ms] translator %s\n", now, rep);
+            mips_jit_groups(&s_m.cpu, rep, sizeof(rep));
+            printf("[%9.3f ms] translator: %s\n", now, rep);
             extern uint64_t rvsim_steps, rvsim_calls;
             printf("[%9.3f ms] translator: %llu instructions, %llu RISC-V instructions run, %llu calls into C\n", now,
                    (unsigned long long)s_m.cpu.insns, (unsigned long long)rvsim_steps, (unsigned long long)rvsim_calls);

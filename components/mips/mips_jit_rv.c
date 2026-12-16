@@ -13,7 +13,11 @@
  * block at once. LB/LBU/LH/LHU/LW and SB/SH/SW go through routines in the
  * arena's middle first (jit_rv_routines(): every block within a jal's
  * reach of them): a D-cache hit, a miss refilled from the bus's RAM, an
- * uncached load of it, a store into it, without C. In kernel code (kseg0,
+ * uncached load of it, a store into it, without C. A block's loads, or its
+ * stores, through one base register are a group (groups()): its first
+ * translates the address and keeps the page in mips_t's jit_memo, the
+ * later ones in the same run of the block use it while their VPN is the
+ * same (s_rload_m, s_rstore_m). In kernel code (kseg0,
  * kseg1) also COP0's MFC0 (a load's delayed write),
  * MTC0, the TLB's operations and RFE (cop0_kind()): what the chain holds
  * from CP0 taken again after one that may change it (the ASID after MTC0
@@ -87,6 +91,20 @@ static uint32_t s_rjr;                                  /* (a JR's or JALR's end
                                                            the table, jit_jr_t) */
 static uint32_t s_rxchk;                                /* (a stub's: its target page's mapping, jit_rv_stub()) */
 static uint32_t s_rflight;                              /* (... the load in flight committed) */
+
+/* A block's pages by base register (mips_t's jit_memo, a3 at the group's
+   slot from the site): the loads' and stores' routines again for a
+   group's first access, which writes the slot ([0]: its VPN, the physical
+   address less the virtual one, a store's the bus's RAM's host address
+   less it), and for the later ones ([1]), which use it while their VPN is
+   the slot's (else as the first). A group: the block's loads, or its
+   stores, through one base register, between COP0's instructions (the
+   ASID, KUc and the TLB the same) and SWL/SWR (C's stores). Only with the
+   bus's RAM, a D-cache and its refills (s_memo) */
+static uint32_t s_rload_m[2][RL_N], s_rstore_m[2][RS_N];
+static bool s_memo;
+static int32_t o_memo;                                  /* (jit_memo from s3) */
+#define JIT_MEMO_NONE   0xFFFFFFFFu                     /* (a slot's VPN: none) */
 
 static inline uint32_t addr32(const void *p)
 {
@@ -230,6 +248,8 @@ typedef struct {
     bool in_flight;                                     /* the block leaves a load in flight (no link then) */
     struct { int label; bool raise, c0; uint32_t code, pcd, done, pend, pc; } stub[2 * JIT_MAX_INSNS];
     int nstub;
+    int8_t memo[JIT_MAX_INSNS];                         /* a load's or store's group's slot (-1: none; groups()) */
+    bool memo_first[JIT_MAX_INSNS];                     /* (... the group's first) */
 } tr_t;
 
 static uint32_t pcd(const tr_t *t, int i)
@@ -661,6 +681,75 @@ static void alu(tr_t *t, int i)
     }
 }
 
+/* A load or store through a routine (LB, LBU, LH, LHU, LW; SB, SH, SW) */
+static bool routine_access(const tr_t *t, uint32_t w)
+{
+    if (t->j->no_inline || t->iso) {
+        return false;
+    }
+    switch (OP(w)) {
+    case 0x20: case 0x21: case 0x23: case 0x24: case 0x25:
+        return true;
+    case 0x28: case 0x29: case 0x2B:
+        return s_rstore[0] != 0;
+    default:
+        return false;
+    }
+}
+
+/* The block's groups (s_rload_m, s_rstore_m): its loads, or its stores,
+   through one base register, from the first until a COP0 instruction or
+   SWL/SWR; those of two or more get a slot, in order, while there are
+   slots (MIPS_JIT_MEMO). A base register written in between stays in the
+   group: the later ones compare their VPN with the slot's anyway */
+static void groups(tr_t *t)
+{
+    int open[64], first[JIT_MAX_INSNS], count[JIT_MAX_INSNS], of[JIT_MAX_INSNS], ng = 0;
+    for (int i = 0; i < t->n; i++) {
+        t->memo[i] = -1;
+        t->memo_first[i] = false;
+        of[i] = -1;
+    }
+    if (!s_memo || t->j->no_memo) {
+        return;
+    }
+    for (int r = 0; r < 64; r++) {
+        open[r] = -1;
+    }
+    for (int i = 0; i < t->n; i++) {
+        uint32_t w = t->w[i];
+        int c = (t->ends_branch && i == t->n - 2) ? K_BRANCH : classify(w);
+        if (c == K_COP0 || OP(w) == 0x2A || OP(w) == 0x2E) {
+            for (int r = 0; r < 64; r++) {
+                open[r] = -1;
+            }
+            continue;
+        }
+        if ((c != K_LOAD && c != K_STORE) || !routine_access(t, w)) {
+            continue;
+        }
+        int key = (int)RS(w) * 2 + (c == K_STORE);
+        if (open[key] < 0) {
+            open[key] = ng;
+            first[ng] = i;
+            count[ng] = 0;
+            ng++;
+        }
+        of[i] = open[key];
+        count[of[i]]++;
+    }
+    int slot[JIT_MAX_INSNS], ns = 0;
+    for (int g = 0; g < ng; g++) {
+        slot[g] = count[g] >= 2 && ns < MIPS_JIT_MEMO ? ns++ : -1;
+    }
+    for (int i = 0; i < t->n; i++) {
+        if (of[i] >= 0 && slot[of[i]] >= 0) {
+            t->memo[i] = (int8_t)slot[of[i]];
+            t->memo_first[i] = first[of[i]] == i;
+        }
+    }
+}
+
 static void load_result(tr_t *t, int i, unsigned rt);
 
 static void load(tr_t *t, int i)
@@ -675,7 +764,14 @@ static void load(tr_t *t, int i)
         int a = get(A1, rs);
         addimm(A1, a, SIMM(w));
         int k = OP(w) == 0x20 ? RL_LB : OP(w) == 0x24 ? RL_LBU : OP(w) == 0x21 ? RL_LH : OP(w) == 0x25 ? RL_LHU : RL_LW;
-        jal_abs(RA, s_rload[k]);
+        uint32_t fn = s_rload[k];
+        if (t->memo[i] >= 0) {                          /* (its group's slot in a3) */
+            rv_addi(R, A3, S3, o_memo + 16 * t->memo[i]);
+            fn = s_rload_m[t->memo_first[i] ? 0 : 1][k];
+            t->j->st.memo_sites++;
+            t->j->st.memo_firsts += t->memo_first[i];
+        }
+        jal_abs(RA, fn);
         rv_word(R, pcd(t, i));
         rv_word(R, t->pend | (uint32_t)i << 16);
         goto placed;
@@ -746,7 +842,15 @@ static void store(tr_t *t, int i)
         } else {
             rv_mv(R, A2, X0);
         }
-        jal_abs(RA, s_rstore[OP(w) == 0x28 ? RS_SB : OP(w) == 0x29 ? RS_SH : RS_SW]);
+        int k = OP(w) == 0x28 ? RS_SB : OP(w) == 0x29 ? RS_SH : RS_SW;
+        uint32_t fn = s_rstore[k];
+        if (t->memo[i] >= 0) {                          /* (its group's slot in a3) */
+            rv_addi(R, A3, S3, o_memo + 16 * t->memo[i]);
+            fn = s_rstore_m[t->memo_first[i] ? 0 : 1][k];
+            t->j->st.memo_sites++;
+            t->j->st.memo_firsts += t->memo_first[i];
+        }
+        jal_abs(RA, fn);
         rv_word(R, pcd(t, i));
         rv_word(R, t->pend | (uint32_t)i << 16);
         return;
@@ -1045,6 +1149,7 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
         t->cost += (uint32_t)(m->clk - c0);
         m->clk = c0;
     }
+    groups(t);
     R->start = R->p = (uint32_t *)j->top;
     R->end = (uint32_t *)j->lim;
     R->full = false;
@@ -1232,6 +1337,13 @@ static void emit_slow(const void *helper, bool store, uint32_t exc_rec, uint32_t
     call(helper);
     rv_lbu(R, T0, o_exc, S0);
     rv_bnez(R, T0, exc);
+    if (s_memo) {                                       /* (the slots emptied: C may have changed what they hold,
+                                                           a new memory map's RAM) */
+        rv_li(R, T1, JIT_MEMO_NONE);
+        for (int g = 0; g < MIPS_JIT_MEMO; g++) {
+            rv_sw(R, T1, o_memo + 16 * g, S3);
+        }
+    }
     rv_lw(R, T0, 8, SP);                                /* (clk -= them) */
     rv_slli(R, T0, T0, 16);
     rv_srli(R, T0, T0, 16);
@@ -1302,6 +1414,7 @@ static void emit_clk_add(uint32_t n)
    k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
    word too); back to ra + 8. t0-t4 used */
 static void emit_bswap(int rd, int rs, int tmp, int mask);
+static void emit_store_body(const mips_bus_t *bus, int size, bool cached);
 
 /* rd = the D-cache's word for the physical address in pa: s4 + ((pa << 1)
    & s8), its tag at 0, its data at 4 (mips.h's mips_cword_t) */
@@ -1312,9 +1425,11 @@ static void emit_dword(int rd, int pa)
     rv_add(R, rd, rd, S4);
 }
 
-static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
+/* (`fill`: a group's first store, its slot at a3 written once the store
+   is known to go here: the VPN, t1 and t2 less a1) */
+static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached, bool fill)
 {
-    int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
+    int sh = 32 - (int)bus->ram_shift;
     emit_ram_unit(bus, slow);
     /* a page with code: code_bits[pa >> 15] bit (pa >> 12) & 7 (the byte
        first: none in its 32 KB, the common case, in four instructions) */
@@ -1324,6 +1439,33 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
     rv_lbu(R, T3, 0, T3);
     rv_bnez(R, T3, code);
     rv_place(R, no_code);
+    rv_slli(R, T3, T1, sh);                             /* (t2 RAM's byte: the unit's bytes + pa's offset in it) */
+    rv_srli(R, T3, T3, sh);
+    rv_add(R, T2, T2, T3);
+    if (fill) {
+        rv_srli(R, T3, A1, 12);
+        rv_sw(R, T3, 0, A3);
+        rv_sub(R, T3, T1, A1);
+        rv_sw(R, T3, 4, A3);
+        rv_sub(R, T3, T2, A1);
+        rv_sw(R, T3, 8, A3);
+    }
+    emit_store_body(bus, size, cached);
+    rv_place(R, code);                                  /* (code in the 32 KB: its page's bit) */
+    rv_srli(R, T4, T1, 12);
+    rv_andi(R, T4, T4, 7);
+    rv_srl(R, T3, T3, T4);
+    rv_andi(R, T3, T3, 1);
+    rv_bnez(R, T3, slow);
+    rv_jl(R, no_code);
+}
+
+/* (the stores' routines) the store at t1's physical address, t2 its byte
+   in the bus's RAM: the D-cache written through if `cached`, RAM, the
+   bus's last word; back to ra + 8. t0, t3, t4 used */
+static void emit_store_body(const mips_bus_t *bus, int size, bool cached)
+{
+    int lane = size == 1 ? 3 : 2;
     if (cached) {
         emit_dword(T0, T1);                             /* (the D-cache: t0 the word) */
         if (size == 4) {
@@ -1347,9 +1489,6 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
             rv_place(R, miss);
         }
     }
-    rv_slli(R, T3, T1, sh);                             /* (RAM: the unit's bytes + pa's offset in it) */
-    rv_srli(R, T3, T3, sh);
-    rv_add(R, T2, T2, T3);
     if (size == 4) {
         /* one store of the word's bytes reversed (an aligned word in an
            aligned unit): its four byte stores, into a line the P4's caches
@@ -1383,13 +1522,6 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
         }
     }
     rv_jalr(R, X0, RA, 8);
-    rv_place(R, code);                                  /* (code in the 32 KB: its page's bit) */
-    rv_srli(R, T4, T1, 12);
-    rv_andi(R, T4, T4, 7);
-    rv_srl(R, T3, T3, T4);
-    rv_andi(R, T3, T3, 1);
-    rv_bnez(R, T3, slow);
-    rv_jl(R, no_code);
 }
 
 /* rd = the word in rs with its bytes reversed (RAM's big-endian bytes b0-b3
@@ -1479,6 +1611,51 @@ static void emit_load_ram(const mips_t *m, int k, int slow)
     rv_jalr(R, X0, RA, 8);
 }
 
+/* (the routines) a1 aligned for an access of `size` bytes, else to slow */
+static void emit_align(int size, int slow)
+{
+    if (size > 1) {
+        rv_andi(R, T0, A1, size - 1);
+        rv_bnez(R, T0, slow);
+    }
+}
+
+/* (the loads' routines) the D-cache at t1's physical address: its word
+   (t0 there) to `miss` unless it holds the word, else the value (LB and
+   LH sign-extended) into a0 and back to ra + 8; `hit` placed on that path
+   (-1: none). t0, t2, t3 used */
+static void emit_dc_load(int k, int miss, int hit)
+{
+    emit_dword(T0, T1);
+    rv_lw(R, T2, 0, T0);
+    if (k == RL_LW) {
+        rv_ori(R, T3, T1, 1);                           /* (aligned already) */
+    } else {
+        rv_andi(R, T3, T1, -4);
+        rv_ori(R, T3, T3, 1);
+    }
+    rv_bcc(R, RV_BNE, T2, T3, miss);
+    if (hit >= 0) {
+        rv_place(R, hit);
+    }
+    rv_lw(R, A0, 4, T0);
+    if (k != RL_LW) {
+        bool byte = k == RL_LB || k == RL_LBU;
+        rv_andi(R, T3, T1, byte ? 3 : 2);
+        rv_xori(R, T3, T3, byte ? 3 : 2);
+        rv_slli(R, T3, T3, 3);
+        rv_srl(R, A0, A0, T3);
+        int sh = byte ? 24 : 16;
+        rv_slli(R, A0, A0, sh);
+        if (k == RL_LB || k == RL_LH) {
+            rv_srai(R, A0, A0, sh);
+        } else {
+            rv_srli(R, A0, A0, sh);
+        }
+    }
+    rv_jalr(R, X0, RA, 8);
+}
+
 bool jit_rv_routines(mips_t *m, mips_jit_t *j)
 {
     o_hi = (int32_t)offsetof(mips_t, hi);
@@ -1501,6 +1678,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     int32_t o_dtag = (int32_t)(offsetof(mips_t, dc) + offsetof(mips_cache_t, w));
     int32_t o_tlbc = (int32_t)offsetof(mips_t, tlbc_key);
     int32_t o_tlbc_lo = (int32_t)(offsetof(mips_t, tlbc_lo) - offsetof(mips_t, tlbc_key));
+    o_memo = (int32_t)offsetof(mips_t, jit_memo) - (int32_t)offsetof(mips_t, tlbc_key);
     if (!imm12(o_status) || !imm12(o_entryhi) || !imm12(o_dtag) || !imm12(o_tlbc_lo)) {
         return false;
     }
@@ -1663,43 +1841,18 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         (const void *)mips_jit_lhu, (const void *)mips_jit_lw,
     };
     bool refills = ram && m->dc.block <= 8;
+    s_memo = ram && refills && imm12(o_memo) && imm12(o_memo + 16 * MIPS_JIT_MEMO);
     for (int k = 0; k < RL_N; k++) {
         s_rload[k] = addr32(R->p);
         int slow = rv_new_label(R), miss = rv_new_label(R), hit = rv_new_label(R), uncached = rv_new_label(R);
-        if (k == RL_LW || k == RL_LH || k == RL_LHU) {
-            rv_andi(R, T0, A1, k == RL_LW ? 3 : 1);
-            rv_bnez(R, T0, slow);
-        }
+        int dc = rv_new_label(R);
+        emit_align(k == RL_LW ? 4 : (k == RL_LH || k == RL_LHU) ? 2 : 1, slow);
         emit_translate(slow, false, o_tlbc_lo, ram ? uncached : -1);
         if (!m->dc.w) {                                 /* (t1 the physical address) */
             rv_jl(R, slow);
         } else {
-            emit_dword(T0, T1);
-            rv_lw(R, T2, 0, T0);
-            if (k == RL_LW) {
-                rv_ori(R, T3, T1, 1);                   /* (aligned already) */
-            } else {
-                rv_andi(R, T3, T1, -4);
-                rv_ori(R, T3, T3, 1);
-            }
-            rv_bcc(R, RV_BNE, T2, T3, refills ? miss : slow);
-            rv_place(R, hit);
-            rv_lw(R, A0, 4, T0);
-            if (k != RL_LW) {
-                bool byte = k == RL_LB || k == RL_LBU;
-                rv_andi(R, T3, T1, byte ? 3 : 2);
-                rv_xori(R, T3, T3, byte ? 3 : 2);
-                rv_slli(R, T3, T3, 3);
-                rv_srl(R, A0, A0, T3);
-                int sh = byte ? 24 : 16;
-                rv_slli(R, A0, A0, sh);
-                if (k == RL_LB || k == RL_LH) {
-                    rv_srai(R, A0, A0, sh);
-                } else {
-                    rv_srli(R, A0, A0, sh);
-                }
-            }
-            rv_jalr(R, X0, RA, 8);
+            rv_place(R, dc);
+            emit_dc_load(k, refills ? miss : slow, hit);
             if (refills) {
                 rv_place(R, miss);
                 emit_refill(m, slow, hit);
@@ -1708,6 +1861,33 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
                 rv_place(R, uncached);                  /* (kseg1, the TLB's uncached pages: RAM alone) */
                 emit_load_ram(m, k, slow);
             }
+        }
+        if (s_memo) {
+            /* a group's first: as above, its slot written once the page is
+               known cached (uncached: emptied) */
+            int first = rv_new_label(R), unc = rv_new_label(R);
+            s_rload_m[0][k] = addr32(R->p);
+            emit_align(k == RL_LW ? 4 : (k == RL_LH || k == RL_LHU) ? 2 : 1, slow);
+            rv_place(R, first);
+            emit_translate(slow, false, o_tlbc_lo, unc);
+            rv_srli(R, T3, A1, 12);
+            rv_sw(R, T3, 0, A3);
+            rv_sub(R, T3, T1, A1);
+            rv_sw(R, T3, 4, A3);
+            rv_jl(R, dc);
+            rv_place(R, unc);
+            rv_li(R, T3, JIT_MEMO_NONE);
+            rv_sw(R, T3, 0, A3);
+            rv_jl(R, uncached);
+            /* a later one: the slot's page while the VPN is the same */
+            s_rload_m[1][k] = addr32(R->p);
+            emit_align(k == RL_LW ? 4 : (k == RL_LH || k == RL_LHU) ? 2 : 1, slow);
+            rv_lw(R, T1, 0, A3);
+            rv_srli(R, T2, A1, 12);
+            rv_bcc(R, RV_BNE, T1, T2, first);
+            rv_lw(R, T1, 4, A3);
+            rv_add(R, T1, A1, T1);
+            emit_dc_load(k, miss, -1);
         }
         rv_place(R, slow);
         emit_slow(lhelper[k], false, exc_rec, j->exit);
@@ -1725,14 +1905,37 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         int size = k == RS_SB ? 1 : k == RS_SH ? 2 : 4;
         s_rstore[k] = addr32(R->p);
         int slow = rv_new_label(R), uncached = rv_new_label(R);
-        if (size > 1) {
-            rv_andi(R, T0, A1, size - 1);
-            rv_bnez(R, T0, slow);
-        }
+        emit_align(size, slow);
         emit_translate(slow, true, o_tlbc_lo, uncached);
-        emit_store_ram(bus, size, slow, true);
+        emit_store_ram(bus, size, slow, true, false);
         rv_place(R, uncached);                          /* (kseg1, the TLB's uncached pages: RAM alone) */
-        emit_store_ram(bus, size, slow, false);
+        emit_store_ram(bus, size, slow, false, false);
+        if (s_memo) {
+            /* a group's first: as above, its slot written once the store is
+               known to go into the bus's RAM through the D-cache on a page
+               without code (uncached: emptied) */
+            int first = rv_new_label(R), unc = rv_new_label(R);
+            s_rstore_m[0][k] = addr32(R->p);
+            emit_align(size, slow);
+            rv_place(R, first);
+            emit_translate(slow, true, o_tlbc_lo, unc);
+            emit_store_ram(bus, size, slow, true, true);
+            rv_place(R, unc);
+            rv_li(R, T3, JIT_MEMO_NONE);
+            rv_sw(R, T3, 0, A3);
+            rv_jl(R, uncached);
+            /* a later one: the slot's page and RAM while the VPN is the same */
+            s_rstore_m[1][k] = addr32(R->p);
+            emit_align(size, slow);
+            rv_lw(R, T1, 0, A3);
+            rv_srli(R, T2, A1, 12);
+            rv_bcc(R, RV_BNE, T1, T2, first);
+            rv_lw(R, T1, 4, A3);
+            rv_add(R, T1, A1, T1);
+            rv_lw(R, T2, 8, A3);
+            rv_add(R, T2, A1, T2);
+            emit_store_body(bus, size, true);
+        }
         rv_place(R, slow);
         emit_slow(shelper[k], true, exc_rec, j->exit);
     }

@@ -72,6 +72,7 @@ enum {
 #define MIPS_TLB_ENTRIES    64
 #define MIPS_TLB_WIRED      8           /* Random never picks entries 0-7 */
 #define MIPS_TLB_CACHE      256         /* mips_t's table of recent lookups */
+#define MIPS_JIT_MEMO       8           /* mips_t's slots of a block's pages by base register (the translator's) */
 #define MIPS_TLB_BUCKETS    64          /* mips_t's index of the entries by VPN */
 #define MIPS_LO_N       0x00000800u     /* non-cacheable */
 #define MIPS_LO_D       0x00000400u     /* dirty: writable */
@@ -264,6 +265,15 @@ typedef struct mips {
        mips_tlb_changed(). Translated code reads it too (tlbc_lo right after
        tlbc_key). (Last: the fields translated code reaches through s0 stay
        within a 12-bit offset) */
+    /* (the translator's, MIPS_JIT builds) a block's pages by base register:
+       the first load or store through a register in a block writes its
+       group's slot (the VPN, the physical address and the bus's RAM's host
+       address less the virtual one; VPN ~0: none), the later ones in the
+       same block use it while their VPN is the same. No state the CPU
+       shows: a block's first access always writes it again, a call into C
+       from the loads' and stores' routines empties them all. (Right before
+       tlbc_key: translated code reaches it from s3) */
+    uint32_t jit_memo[MIPS_JIT_MEMO][4];
     uint32_t tlbc_key[MIPS_TLB_CACHE];  /* VPN | ASID (bits 0-5 clear; 1: empty) */
     uint32_t tlbc_lo[MIPS_TLB_CACHE];
     /* The TLB's entries by VPN (an index, no state the CPU shows): entry e
@@ -338,6 +348,8 @@ void mips_jit_flush(mips_t *m);
 void mips_jit_report(const mips_t *m, char *buf, int len);
 /* The dispatcher's turns by what ended the last one (mips_jit.h's JIT_T_*) as text */
 void mips_jit_why(const mips_t *m, char *buf, int len);
+/* The loads and stores translated in groups by base register (mips_t's jit_memo) as text */
+void mips_jit_groups(const mips_t *m, char *buf, int len);
 #else
 static inline void mips_jit_invalidate(mips_t *m, uint32_t pa, uint32_t bytes) { (void)m; (void)pa; (void)bytes; }
 static inline void mips_jit_flush(mips_t *m) { (void)m; }

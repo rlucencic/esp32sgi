@@ -909,7 +909,7 @@ static void status(emu_json_t *j, int section)
         return;
     }
     const sgi_model_info_t *m = sgi_model_info(settings.model);
-    char text[320];
+    char text[400];
     snprintf(text, sizeof(text), "%s (%s): %s, %u MB, %s, audio: the DSP56001 %s at %u Hz; boot PROM %s "
              "<span class=\"dim\">(no network yet: TODO.md)</span>", m->name, m->board, m->cpu,
              (unsigned)settings.ram_mb, settings.gfx ? "LG1 graphics" : "no graphics",
@@ -1320,11 +1320,13 @@ static bool console_command(const char *line)
         if (line[1] == ' ') {
             s_mach->cpu.jit_on = atoi(line + 2) != 0;
         }
-        char text[320];
+        char text[400];
         mips_jit_report(&s_mach->cpu, text, sizeof(text));
         emu_console_printf("translator: %s\n", text);
         mips_jit_why(&s_mach->cpu, text, sizeof(text));
         emu_console_printf("translator %s\n", text);
+        mips_jit_groups(&s_mach->cpu, text, sizeof(text));
+        emu_console_printf("translator: %s\n", text);
         dsp56k_jit_stats_t st;
         dsp56k_jit_stats(s_dsp, &st);
         emu_console_printf("the DSP's translator: %u blocks made, %u flushes, %llu runs of them, %llu instructions (%llu "

@@ -869,6 +869,12 @@ Left in phase 6 (graphics):
     instruction, the memory's) and the boot within the measurement's
     grain (163.6-171.8 -> 160.0-167.8 s to xdm's login). Reverted;
     jit_test keeps its ASID sequence, sgi_host its counts in SGI_JITLOG.
+    Taken back on 2026-12-16 over the caches' words side by side (below;
+    docs/jit-design-2026-12-06.md, "A block's pages by base register,
+    again") and measured with 16 plays a boot (with, without, with): a
+    play's made-up sound a median of 141 -> 103-109 ms, its burst 3.10 ->
+    3.24-3.31 M instructions a second, the routines' time halved: kept
+    (`SGI_JITNOMEMO` in sgi_host to compare).
   - [x] The caches' words side by side (2026-12-16; docs/jit-design-2026-12-06.md,
     "Where the burst's clocks go" and "The caches' words side by side"):
     the P4's cache counters (the measurement build's `DSPPM` lines, its

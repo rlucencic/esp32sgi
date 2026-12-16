@@ -93,6 +93,7 @@ bool mips_jit_init(mips_t *m, void *state, void *arena, uint32_t arena_bytes)
     j->max_insns = JIT_MAX_INSNS;
     flush_all(j);
     j->st.flushes = 0;
+    memset(m->jit_memo, 0xFF, sizeof(m->jit_memo));    /* (the slots empty: JIT_MEMO_NONE) */
     m->jit = j;
     m->jit_on = true;
     return true;
@@ -447,6 +448,13 @@ void mips_jit_run(mips_t *m)
            after other chains, and the scans repeated at the same blocks, were
            ~7% of the Tab5's core 1 at a play's start, 2026-12-10) */
     }
+}
+
+void mips_jit_groups(const mips_t *m, char *buf, int len)
+{
+    const mips_jit_t *j = m->jit;
+    snprintf(buf, (size_t)len, "%u loads and stores translated in groups by base register, %u of them a group's first",
+             j ? (unsigned)j->st.memo_sites : 0, j ? (unsigned)j->st.memo_firsts : 0);
 }
 
 void mips_jit_why(const mips_t *m, char *buf, int len)

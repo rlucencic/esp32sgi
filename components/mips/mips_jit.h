@@ -125,6 +125,8 @@ struct mips_jit {
     bool no_jr;                         /* JR and JALR out to the dispatcher, as before the table (to compare) */
     bool no_iso;                        /* the caches isolated or swapped: interpreted, as before blocks for them
                                            (to compare) */
+    bool no_memo;                       /* every load and store translates its address, as before a block's
+                                           pages by base register (mips_t's jit_memo; to compare) */
     bool no_xlink;                      /* exits to another kuseg page or with a load in flight out to the
                                            dispatcher, as before their stubs (to compare) */
     bool exact;                         /* (to debug) a block leaves where the interpreter would stop: the
@@ -138,6 +140,7 @@ struct mips_jit {
         uint32_t translations, flushes, drops, insns, code_bytes, untranslatable, links;
         uint32_t jr_misses, jr_fills;   /* (JR/JALR out to the dispatcher with JIT_JRT, entries filled) */
         uint32_t stubs;                 /* (links through a stub: JIT_XPAGE, JIT_FLIGHT) */
+        uint32_t memo_sites, memo_firsts;   /* (loads and stores translated in a group, its first ones: groups()) */
         uint64_t blocks_run, block_insns, interp_insns, interp_steps;
         uint32_t turns[JIT_T_N];        /* (the dispatcher's turns by what ended the last one) */
     } st;
