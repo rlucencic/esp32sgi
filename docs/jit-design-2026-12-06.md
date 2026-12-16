@@ -1902,7 +1902,53 @@ of its MIPS work (loads 11% of core 1: LW's ungrouped path 7.7%; stores
 a JR's 1.7%), the blocks' own code 26%, the dispatcher 9%, the CPU's
 other C 9% (the TLB in C ~3%, `refill` 1.7%, the helpers' loads and
 stores 1.4%), the interpreter 3%.
-2026-12-13; item 1 2026-12-15 and 2026-12-16)
+
+## What the RISC-V instructions are (2026-12-16)
+
+Before keeping MIPS registers in RISC-V registers within a block (item 3
+below), the host counted what that would take away: a scratch rvsim
+counting the blocks' and the routines' instructions, the blocks' loads
+and stores of `mips_t`'s registers (s0, offsets 0-127), and a register
+cache that lives across calls into the loads' and stores' routines and
+is emptied at any other jump or call (sgi_host's serial login and three
+plays to 175 s, the build with the pages by base register):
+
+| a MIPS instruction | the boot | the plays (0-1.5 s) |
+|---|---|---|
+| RISC-V instructions in the blocks' own code | 4.49 | 4.47 |
+| ... in the shared routines | 15.99 | 16.17 |
+| the blocks' loads / stores of m->r[] | 0.97 / 0.53 | 0.97 / 0.52 |
+| ... with the register cache | 0.40 / 0.50 | 0.39 / 0.49 |
+
+So a register cache would take ~0.6 of ~20.5 RISC-V instructions a
+MIPS instruction away (3%): not item 3's promise; not built. The
+routines run three quarters of them (the whole run, by routine and
+word):
+
+| routine | RISC-V a MIPS instruction | calls a MIPS instruction | a call |
+|---|---|---|---|
+| LW (not grouped; its refills) | 3.29 | 0.076 | 43.0 |
+| SW, a group's later one | 2.90 | 0.100 | 28.9 |
+| SW, a group's first | 1.72 | 0.025 | 69.1 |
+| SW (not grouped) | 1.48 | 0.025 | 59.6 |
+| a block's end | 1.10 | 0.158 | 7.0 |
+| LW, later / first | 1.05 / 0.86 | 0.067 / 0.027 | 15.7 / 31.7 |
+| a JR's end | 0.84 | 0.028 | 29.7 |
+| LBU | 0.70 | 0.019 | 37.7 |
+| the prologue and exit | 0.48 | 0.009 | 51.0 |
+
+15% of LW's calls refill the D-cache from RAM: 77 instructions, eight
+words each byte-swapped (the emulated RAM's big-endian bytes into the
+model's host-order words: nine instructions a word without Zbb, which
+the P4 lacks: `-march=rv32imafc_zicsr_zifencei_xesppie`); every SW
+swaps its word too (10 of a later one's 29). The swaps come to ~2.5
+RISC-V instructions a MIPS instruction, ~12% (and the C's own byte
+assembly in `refill()` and the bus besides): the emulated RAM in
+host-order words would take them away, a change of the machine's RAM
+everywhere (the bus, HPC1.5's DMA, the wait check, the refills, the
+routines, the tests).
+
+## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
 with `SGI_JITEXACT`):
@@ -2012,7 +2058,9 @@ board waits on: the routines the blocks call and the code they run are.
    instruction loads and stores mips_t's now; 21.8 RISC-V instructions a
    MIPS instruction on the host): fewer instructions and smaller blocks,
    written back before every call and exit; the blocks' own code is
-   13-14% of the boot.
+   13-14% of the boot. Counted 2026-12-16 ("What the RISC-V instructions
+   are"): ~3% of the instructions; not worth it. The routines' byte
+   swaps (~12%: the emulated RAM in host-order words) are more.
 4. **The caches' syncs**: through the L1 caches only since 2026-12-10
    (above: critical sections 7.1% -> 3.9% of a play's start); a
    translation and the links made right after it in one critical section
