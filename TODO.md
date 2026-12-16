@@ -869,16 +869,33 @@ Left in phase 6 (graphics):
     instruction, the memory's) and the boot within the measurement's
     grain (163.6-171.8 -> 160.0-167.8 s to xdm's login). Reverted;
     jit_test keeps its ASID sequence, sgi_host its counts in SGI_JITLOG.
+  - [x] The caches' words side by side (2026-12-16; docs/jit-design-2026-12-06.md,
+    "Where the burst's clocks go" and "The caches' words side by side"):
+    the P4's cache counters (the measurement build's `DSPPM` lines, its
+    console's `Q`) showed core 1 reading a data line into its L1 for
+    every MIPS instruction in a play's burst, two for each load and store:
+    the emulated caches' tags and data in two arrays 32 KB apart. Now a
+    word's tag and data share a line (`mips_cword_t`): exact (jit_test,
+    seven plants caught, IRIX in lockstep to 40 s); on the Tab5 the data
+    lines 0.94 -> 0.18 a MIPS instruction in the burst, a csh loop 3.5 ->
+    4.1 M instructions a second (15-20% less time lost on it and on
+    `repeat 20 /bin/true`, two boots against one), xdm's login 146-157
+    s after Start (164-172 the day before); a play's start the same:
+    core 1 now waits at its DSP syncs where it worked.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order; for a play's made-up sound the MIPS's burst at ~0.7-1.0 s
     after the command, IRIX starting `sfplay` at ~2.5 M instructions a
-    second, then core 1's waits at its DSP syncs before it; where its P4
-    clocks go, counted 2026-12-16: docs/jit-design-2026-12-06.md, "Where
-    the burst's clocks go": core 1 22% waiting on fetches, 25% on data,
-    ~1 data line read into the L1 a MIPS instruction, the L2's hits
+    second, then core 1's waits at its DSP syncs before it; since the
+    caches' words went side by side (2026-12-16) the burst's slow slices
+    have core 1 spinning in `dsp_join_from()` 12% and its MIPS work down
+    to ~65%: the DSP's handover holds it as much as the MIPS does; where
+    the burst's P4 clocks go: docs/jit-design-2026-12-06.md, "Where the
+    burst's clocks go": core 1 22% waiting on fetches, ~1 data line read
+    a MIPS instruction before the change, 0.18 after, the L2's hits
     twice PSRAM's cost, ~53 RISC-V instructions a MIPS instruction of
-    which ~30 in C): the emulated D-cache's tag and data side by side (one
-    P4 line an access, not two), the C side's instructions, the code's
+    which ~30 in C): the DSP's syncs in the burst (which accesses force
+    them, how long core 1 waits for each run and why: the run's length
+    or the handover's latency), the C side's instructions, the code's
     fetches (hot paths dense), the call into a routine, the loads' and
     stores' routines (SW waits on the emulated RAM's own PSRAM writes),
     the dispatcher (a play's

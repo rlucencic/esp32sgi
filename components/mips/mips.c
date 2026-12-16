@@ -126,13 +126,11 @@ static void setup_cache(mips_cache_t *c, uint32_t words, uint32_t block, uint32_
     if (block > words) {
         block = words;
     }
-    c->tag = *mem;
-    c->data = *mem + words;
+    c->w = (mips_cword_t *)*mem;
     *mem += 2 * words;
     c->mask = words - 1;
     c->block = block;
-    memset(c->tag, 0, words * 4);
-    memset(c->data, 0, words * 4);
+    memset(c->w, 0, words * sizeof(mips_cword_t));
 }
 
 void mips_init(mips_t *m, const mips_model_t *model, const mips_bus_t *bus, void *cache_mem)
@@ -501,10 +499,10 @@ bool mips_peek_insn(const mips_t *m, uint32_t va, uint32_t *insn, uint32_t *pa_o
         *pa_out = pa;
     }
     const mips_cache_t *c = m->icur;
-    if (cached && c->tag) {
+    if (cached && c->w) {
         uint32_t i = (pa >> 2) & c->mask;
-        if (c->tag[i] == (pa | 1)) {
-            *insn = c->data[i];                         /* (what the CPU runs) */
+        if (c->w[i].tag == (pa | 1)) {
+            *insn = c->w[i].data;                       /* (what the CPU runs) */
             return true;
         }
     }
@@ -520,13 +518,13 @@ bool mips_peek_load(const mips_t *m, uint32_t va, int size, uint32_t *value)
         return false;
     }
     const mips_cache_t *c = m->dcur;
-    if (cached && c->tag) {
+    if (cached && c->w) {
         /* a hit only: a miss would refill the line, which a skip leaves out */
         uint32_t i = (pa >> 2) & c->mask;
-        if (c->tag[i] != ((pa & ~3u) | 1)) {
+        if (c->w[i].tag != ((pa & ~3u) | 1)) {
             return false;
         }
-        w = c->data[i];
+        w = c->w[i].data;
     } else if (m->bus.peek(m->bus.ctx, pa & ~3u, &w)) {
         return false;
     }
@@ -553,8 +551,8 @@ static bool refill(mips_t *m, mips_cache_t *c, uint32_t pa, bool fetch, uint32_t
                 uint32_t a = base + 4 * k;
                 uint32_t w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
                 uint32_t i = (a >> 2) & c->mask;
-                c->tag[i] = a | 1;
-                c->data[i] = w;
+                c->w[i].tag = a | 1;
+                c->w[i].data = w;
                 if (a == want) {
                     *word = w;
                 }
@@ -571,8 +569,8 @@ static bool refill(mips_t *m, mips_cache_t *c, uint32_t pa, bool fetch, uint32_t
             return false;
         }
         uint32_t i = (a >> 2) & c->mask;
-        c->tag[i] = a | 1;
-        c->data[i] = w;
+        c->w[i].tag = a | 1;
+        c->w[i].data = w;
         if (a == want) {
             *word = w;
         }
@@ -592,10 +590,10 @@ static bool fetch(mips_t *m, uint32_t va, uint32_t *insn)
         return false;
     }
     mips_cache_t *c = m->icur;
-    if (cached && c->tag) {
+    if (cached && c->w) {
         uint32_t i = (pa >> 2) & c->mask;
-        if (c->tag[i] == (pa | 1)) {
-            *insn = c->data[i];
+        if (c->w[i].tag == (pa | 1)) {
+            *insn = c->w[i].data;
             return true;
         }
         uint64_t c0 = m->clk;
@@ -626,20 +624,20 @@ static bool load(mips_t *m, uint32_t va, int size, uint32_t *out)
            would have hit ([R30xx] ch. 5; [R3051] §5) */
         uint32_t w = 0;
         m->status |= MIPS_SR_CM;
-        if (c->tag) {
+        if (c->w) {
             uint32_t i = (pa >> 2) & c->mask;
-            w = c->data[i];
-            if (c->tag[i] == ((pa & ~3u) | 1)) {
+            w = c->w[i].data;
+            if (c->w[i].tag == ((pa & ~3u) | 1)) {
                 m->status &= ~MIPS_SR_CM;
             }
         }
         *out = extract(w, pa, size);
         return true;
     }
-    if (cached && c->tag) {
+    if (cached && c->w) {
         uint32_t i = (pa >> 2) & c->mask, w;
-        if (c->tag[i] == ((pa & ~3u) | 1)) {
-            w = c->data[i];
+        if (c->w[i].tag == ((pa & ~3u) | 1)) {
+            w = c->w[i].data;
         } else if (!refill(m, c, pa, false, &w)) {
             mips_exception(m, MIPS_EXC_DBE, false);
             return false;
@@ -666,26 +664,26 @@ static bool store(mips_t *m, uint32_t va, int size, uint32_t v)
     if (m->status & MIPS_SR_ISC) {
         /* isolated: the cache only, a word written with its tag, a partial
            word invalidating the entry */
-        if (c->tag) {
+        if (c->w) {
             uint32_t i = (pa >> 2) & c->mask;
             if (size == 4) {
-                c->tag[i] = pa | 1;
-                c->data[i] = v;
+                c->w[i].tag = pa | 1;
+                c->w[i].data = v;
             } else {
-                c->tag[i] = 0;
+                c->w[i].tag = 0;
             }
         }
         return true;
     }
-    if (cached && c->tag) {
+    if (cached && c->w) {
         /* write-through: a word always updates the cache, a partial word
            only a hit (merged) ([R30xx] ch. 5) */
         uint32_t i = (pa >> 2) & c->mask;
         if (size == 4) {
-            c->tag[i] = pa | 1;
-            c->data[i] = v;
-        } else if (c->tag[i] == ((pa & ~3u) | 1)) {
-            c->data[i] = merge(c->data[i], pa, size, v);
+            c->w[i].tag = pa | 1;
+            c->w[i].data = v;
+        } else if (c->w[i].tag == ((pa & ~3u) | 1)) {
+            c->w[i].data = merge(c->w[i].data, pa, size, v);
         }
     }
     m->bus.write(m->bus.ctx, pa, size, v);

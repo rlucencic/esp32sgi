@@ -157,8 +157,8 @@ int shim_fpu_line(shim_t *t) { return t->cpu.fpu_line; }
 int shim_ld_reg(shim_t *t) { return t->cpu.ld_reg; }
 uint32_t shim_ld_val(shim_t *t) { return t->cpu.ld_val; }
 /* A cache entry: d 1 the D-cache, 0 the I-cache (not swapped) */
-uint32_t shim_cache_tag(shim_t *t, int d, uint32_t i) { mips_cache_t *c = d ? &t->cpu.dc : &t->cpu.ic; return c->tag ? c->tag[i & c->mask] : 0; }
-uint32_t shim_cache_data(shim_t *t, int d, uint32_t i) { mips_cache_t *c = d ? &t->cpu.dc : &t->cpu.ic; return c->tag ? c->data[i & c->mask] : 0; }
+uint32_t shim_cache_tag(shim_t *t, int d, uint32_t i) { mips_cache_t *c = d ? &t->cpu.dc : &t->cpu.ic; return c->w ? c->w[i & c->mask].tag : 0; }
+uint32_t shim_cache_data(shim_t *t, int d, uint32_t i) { mips_cache_t *c = d ? &t->cpu.dc : &t->cpu.ic; return c->w ? c->w[i & c->mask].data : 0; }
 
 /* One instruction; the exception it took (its ExcCode), else -1 */
 int shim_step(shim_t *t)

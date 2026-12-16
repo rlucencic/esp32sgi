@@ -1038,7 +1038,7 @@ uint32_t jit_rv_block(mips_t *m, mips_jit_t *j, uint32_t va, uint32_t pa, bool c
     /* an uncached fetch's wait: what the machine's fetch adds (plain memory:
        no other side effect) */
     t->cost = 1;
-    if (!cached || !m->icur->tag) {
+    if (!cached || !m->icur->w) {
         uint64_t c0 = m->clk;
         uint32_t x;
         m->bus.fetch(m->bus.ctx, pa, &x);
@@ -1303,6 +1303,15 @@ static void emit_clk_add(uint32_t n)
    word too); back to ra + 8. t0-t4 used */
 static void emit_bswap(int rd, int rs, int tmp, int mask);
 
+/* rd = the D-cache's word for the physical address in pa: s4 + ((pa << 1)
+   & s8), its tag at 0, its data at 4 (mips.h's mips_cword_t) */
+static void emit_dword(int rd, int pa)
+{
+    rv_slli(R, rd, pa, 1);
+    rv_and(R, rd, rd, S8);
+    rv_add(R, rd, rd, S4);
+}
+
 static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cached)
 {
     int lane = size == 1 ? 3 : 2, sh = 32 - (int)bus->ram_shift;
@@ -1316,27 +1325,24 @@ static void emit_store_ram(const mips_bus_t *bus, int size, int slow, bool cache
     rv_bnez(R, T3, code);
     rv_place(R, no_code);
     if (cached) {
-        rv_and(R, T0, T1, S8);                          /* (the D-cache: t0 the tag) */
-        rv_add(R, T0, T0, S4);
+        emit_dword(T0, T1);                             /* (the D-cache: t0 the word) */
         if (size == 4) {
             rv_ori(R, T3, T1, 1);
             rv_sw(R, T3, 0, T0);
-            rv_add(R, T0, T0, S5);
-            rv_sw(R, A2, 0, T0);
+            rv_sw(R, A2, 4, T0);
         } else {
             int miss = rv_new_label(R);
             rv_lw(R, T3, 0, T0);
             rv_andi(R, T4, T1, -4);
             rv_ori(R, T4, T4, 1);
             rv_bcc(R, RV_BNE, T3, T4, miss);
-            rv_add(R, T0, T0, S5);
             rv_andi(R, T3, T1, lane);
             rv_xori(R, T3, T3, lane);
             rv_add(R, T0, T0, T3);
             if (size == 1) {
-                rv_sb(R, A2, 0, T0);
+                rv_sb(R, A2, 4, T0);
             } else {
-                rv_sh(R, A2, 0, T0);
+                rv_sh(R, A2, 4, T0);
             }
             rv_place(R, miss);
         }
@@ -1403,7 +1409,7 @@ static void emit_bswap(int rd, int rs, int tmp, int mask)
 }
 
 /* (the loads' routines) a D-cache miss at t1's physical address (cached;
-   t0 its word's tag) refilled from the bus's RAM as mips.c's refill()
+   t0 its word in the cache) refilled from the bus's RAM as mips.c's refill()
    does: the block's words read into the cache (tags and host-order data),
    the bus's read wait for each added to m->clk; then on to `hit`, t0 and
    t1 kept. Outside the bus's RAM to slow. t2-t6, a2-a5 used */
@@ -1416,17 +1422,15 @@ static void emit_refill(const mips_t *m, int slow, int hit)
     rv_srli(R, T3, T3, sh);
     rv_andi(R, T3, T3, -4 * words);
     rv_add(R, T2, T2, T3);
-    rv_andi(R, T5, T1, -4 * words);                     /* (t5 its first word's tag, t4 where it goes, t6 its data) */
-    rv_and(R, T4, T5, S8);
-    rv_add(R, T4, T4, S4);
-    rv_add(R, T6, T4, S5);
+    rv_andi(R, T5, T1, -4 * words);                     /* (t5 its first word's tag, t4 where it goes) */
+    emit_dword(T4, T5);
     rv_ori(R, T5, T5, 1);
     rv_li(R, A5, 0xFF00);
     for (int k = 0; k < words; k++) {
         rv_lw(R, A2, 4 * k, T2);
         emit_bswap(A3, A2, A4, A5);
-        rv_sw(R, A3, 4 * k, T6);
-        rv_sw(R, T5, 4 * k, T4);
+        rv_sw(R, A3, 8 * k + 4, T4);
+        rv_sw(R, T5, 8 * k, T4);
         if (k + 1 < words) {
             rv_addi(R, T5, T5, 4);
         }
@@ -1494,7 +1498,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     }
     o_status = (int32_t)offsetof(mips_t, status);
     o_entryhi = (int32_t)offsetof(mips_t, entryhi);
-    int32_t o_dtag = (int32_t)(offsetof(mips_t, dc) + offsetof(mips_cache_t, tag));
+    int32_t o_dtag = (int32_t)(offsetof(mips_t, dc) + offsetof(mips_cache_t, w));
     int32_t o_tlbc = (int32_t)offsetof(mips_t, tlbc_key);
     int32_t o_tlbc_lo = (int32_t)(offsetof(mips_t, tlbc_lo) - offsetof(mips_t, tlbc_key));
     if (!imm12(o_status) || !imm12(o_entryhi) || !imm12(o_dtag) || !imm12(o_tlbc_lo)) {
@@ -1504,7 +1508,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
        with its table (units of a page at least, all below the pages
        translated code can come from) and a D-cache */
     const mips_bus_t *bus = &m->bus;
-    bool ram = bus->ram && m->dc.tag && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
+    bool ram = bus->ram && m->dc.w && bus->ram_shift >= 12 && bus->ram_shift < 32 && bus->ram_units &&
                ((uint64_t)bus->ram_units << bus->ram_shift) <= JIT_PHYS_PAGES * 4096ull;
     /* the indirect jumps' table first (16-byte entries, aligned: one lui
        reaches all three words) */
@@ -1520,10 +1524,10 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     /* the prologue (a0 m, a1 the block): ra, s0-s11 kept; what doesn't
        change inside a chain (CP0's moves aren't translated, an exception
        leaves it) for the loads' and stores' routines: s3 the TLB's recent
-       lookups, s4 the D-cache's tags, s5 its data less its tags, s6 the
-       ASID, s7 KUc, s8 the mask of a word's offset in the D-cache's arrays,
-       s9 the bus's RAM units, s10 the translator's pages with code
-       (code_bits), s11 the bus's last word */
+       lookups, s4 the D-cache's words (tag and data side by side), s5
+       unused, s6 the ASID, s7 KUc, s8 the mask of a word's offset there
+       (pa << 1), s9 the bus's RAM units, s10 the translator's pages with
+       code (code_bits), s11 the bus's last word */
     j->enter = addr32(R->p);
     rv_addi(R, SP, SP, -64);
     rv_sw(R, RA, 60, SP);
@@ -1535,14 +1539,13 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
     rv_li(R, T0, (uint32_t)o_tlbc);
     rv_add(R, S3, S0, T0);
     rv_lw(R, S4, o_dtag, S0);
-    rv_li(R, S5, (m->dc.mask + 1) * 4);
     rv_lw(R, T0, o_entryhi, S0);
     rv_slli(R, T0, T0, 20);
     rv_srli(R, T0, T0, 26);
     rv_slli(R, S6, T0, 6);
     rv_lw(R, T0, o_status, S0);
     rv_andi(R, S7, T0, (int32_t)MIPS_SR_KUC);
-    rv_li(R, S8, m->dc.mask * 4);
+    rv_li(R, S8, m->dc.mask * 8);
     if (ram) {
         rv_li(R, S9, addr32(bus->ram));
         rv_li(R, S10, addr32(j->code_bits));
@@ -1668,11 +1671,10 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
             rv_bnez(R, T0, slow);
         }
         emit_translate(slow, false, o_tlbc_lo, ram ? uncached : -1);
-        if (!m->dc.tag) {                               /* (t1 the physical address) */
+        if (!m->dc.w) {                                 /* (t1 the physical address) */
             rv_jl(R, slow);
         } else {
-            rv_and(R, T0, T1, S8);
-            rv_add(R, T0, T0, S4);
+            emit_dword(T0, T1);
             rv_lw(R, T2, 0, T0);
             if (k == RL_LW) {
                 rv_ori(R, T3, T1, 1);                   /* (aligned already) */
@@ -1682,8 +1684,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
             }
             rv_bcc(R, RV_BNE, T2, T3, refills ? miss : slow);
             rv_place(R, hit);
-            rv_add(R, T0, T0, S5);
-            rv_lw(R, A0, 0, T0);
+            rv_lw(R, A0, 4, T0);
             if (k != RL_LW) {
                 bool byte = k == RL_LB || k == RL_LBU;
                 rv_andi(R, T3, T1, byte ? 3 : 2);

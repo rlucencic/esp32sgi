@@ -80,14 +80,16 @@ static uint32_t s_frame_rem;
  */
 #define RUNTIME_INTERNAL    (180 * 1024)
 
+/* (aligned to the P4's cache line: the caches' words, a tag and its data,
+ * each in one) */
 static void *internal_first(size_t bytes, bool *internal)
 {
     void *p = NULL;
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= bytes + RUNTIME_INTERNAL) {
-        p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        p = heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     *internal = p != NULL;
-    return p ? p : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+    return p ? p : heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM);
 }
 
 /* The DSP56001 on core 0 (ip12.h's dsp_wake): its runs posted by the CPU,

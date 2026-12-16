@@ -720,7 +720,7 @@ static void take(result_t *r)
     r->dev_hash = s.dev_hash;
     r->last = s.last;
     r->ram_hash = hash_bytes(s.ram + DATA_PA, DATA_SIZE);
-    r->dtag_hash = hash_bytes(s.cpu.dc.tag, (s.cpu.dc.mask + 1) * 4) ^ hash_bytes(s.cpu.dc.data, (s.cpu.dc.mask + 1) * 4);
+    r->dtag_hash = hash_bytes(s.cpu.dc.w, (s.cpu.dc.mask + 1) * sizeof(mips_cword_t));
 }
 
 static int compare(const result_t *a, const result_t *b, int c)
@@ -910,25 +910,25 @@ int main(int argc, char **argv)
         /* the caches: the I-cache holds the program and the handler, the
            D-cache empty */
         memset(cache_mem, 0, sizeof(cache_mem));
-        for (int k = 0; k < s_nprog && s.cpu.ic.tag; k++) {
+        for (int k = 0; k < s_nprog && s.cpu.ic.w; k++) {
             uint32_t pa = CODE_PA + 4u * (uint32_t)k, i = (pa >> 2) & s.cpu.ic.mask;
-            s.cpu.ic.tag[i] = pa | 1;
-            s.cpu.ic.data[i] = s_prog[k];
+            s.cpu.ic.w[i].tag = pa | 1;
+            s.cpu.ic.w[i].data = s_prog[k];
         }
         for (uint32_t pa = DATA_PA; pa < DATA_PA + 0x1000; pa += 4) {   /* (the D-cache holds the first 4 KB of data) */
             uint32_t i = (pa >> 2) & s.cpu.dc.mask;
-            bus_peek(NULL, pa, &s.cpu.dc.data[i]);
-            s.cpu.dc.tag[i] = pa | 1;
+            bus_peek(NULL, pa, &s.cpu.dc.w[i].data);
+            s.cpu.dc.w[i].tag = pa | 1;
         }
-        for (uint32_t k = 0; k < 0x80 / 4 + sizeof(s_handler) / 4 && s.cpu.ic.tag; k++) {    /* (the vectors, the handler) */
+        for (uint32_t k = 0; k < 0x80 / 4 + sizeof(s_handler) / 4 && s.cpu.ic.w; k++) {    /* (the vectors, the handler) */
             uint32_t pa = 4 * k, i = (pa >> 2) & s.cpu.ic.mask;
-            bus_peek(NULL, pa, &s.cpu.ic.data[i]);
-            s.cpu.ic.tag[i] = pa | 1;
+            bus_peek(NULL, pa, &s.cpu.ic.w[i].data);
+            s.cpu.ic.w[i].tag = pa | 1;
         }
-        for (int k = 0; s_alt && k < 4 && s.cpu.ic.tag; k++) {             /* (the landings) */
+        for (int k = 0; s_alt && k < 4 && s.cpu.ic.w; k++) {             /* (the landings) */
             uint32_t pa = (k < 2 ? LAND0_PA : LAND5_PA) + 4u * (uint32_t)(k & 1), i = (pa >> 2) & s.cpu.ic.mask;
-            bus_peek(NULL, pa, &s.cpu.ic.data[i]);
-            s.cpu.ic.tag[i] = pa | 1;
+            bus_peek(NULL, pa, &s.cpu.ic.w[i].data);
+            s.cpu.ic.w[i].tag = pa | 1;
         }
         s.dev_count = 0;
         s.dev_hash = 0;
@@ -959,7 +959,7 @@ int main(int argc, char **argv)
                 if (ntr <= 4) {
                     printf("interpreter: from clock %llx: after %d: PC %08x clock %llx, I-tag at 80010000 %08x\n",
                            (unsigned long long)s_cpu0.clk, ntr, s.cpu.pc, (unsigned long long)s.cpu.clk,
-                           s.cpu.ic.tag ? s.cpu.ic.tag[(CODE_PA >> 2) & s.cpu.ic.mask] : 0);    /* (none: the second half) */
+                           s.cpu.ic.w ? s.cpu.ic.w[(CODE_PA >> 2) & s.cpu.ic.mask].tag : 0);    /* (none: the second half) */
                 }
             }
         } else {

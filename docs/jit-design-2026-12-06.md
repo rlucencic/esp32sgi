@@ -1742,7 +1742,54 @@ side by side (one line an access instead of two; or smaller tags); the C
 side's instructions (where its ~30 a MIPS instruction go); the code's
 fetches (a block's hot path dense, its exits and stubs apart).
 
-## Where it stands (2026-12-13; item 1 2026-12-15)
+## The caches' words side by side (2026-12-16)
+
+Each word of the emulated caches now keeps its tag and its data next to
+each other (mips.h's `mips_cword_t`, `mips_cache_t.w`), not in two
+arrays 32 KB apart: an access reads one P4 line instead of two. The
+interpreter, the wait check and the translator's routines changed with
+it: s4 points at the D-cache's words, a word's offset is `(pa << 1) &
+s8` (s8 the mask << 3), its data at 4 from its tag (s5, the data's
+distance, is free); a hit runs as many RISC-V instructions as before
+(a shift more, an add less). The Tab5 allocates the caches aligned to
+the cache line (`internal_first()`, 64 bytes). Exact: jit_test 3000 and
+1000 (arena 8 MB) without a difference; seven bugs planted in the new
+code (the mask's scale, a byte store's lane and offset, the refill's
+stride and tags, SW's and a load's data offset), each caught in the
+first two programs; IRIX in lockstep to 40 s (`SGI_JITEXACT`,
+`SGI_FETCHHIT`, `SGI_NOWAIT` against the interpreter): 1,018,462,919
+instructions, 260,370 exceptions, as before the change.
+
+On the Tab5 (the measurement build's counters):
+
+| | old | new |
+|---|---|---|
+| a play's burst (0.7-1.0 s, eight plays): data lines read into the L1 a MIPS instruction | 0.94 | 0.18 |
+| ... written back | 0.71 | 0.07 |
+| ... clocks waiting on data a MIPS instruction | 33.5 | 22.8 |
+| ... core 1's instructions a clock | 0.39 | 0.44 |
+| ... MIPS instructions a second | 2.65 M | 2.55 M |
+| a csh loop (`while ($i < 400)`, `@ i++`: 39.8 M instructions, three runs a boot): real time lost to machine time | 7.14-7.25 s | 5.90-6.27 s (two boots) |
+| ... MIPS instructions a second while busy | 3.42-3.65 M | 4.01-4.18 M |
+| ... data lines a MIPS instruction | 0.59-0.60 | 0.10 |
+| `repeat 20 /bin/true` (15 M instructions: exec, the kernel): real time lost, the steady runs | 1.81-1.83 s | 1.45-1.52 s |
+| Start to xdm's login (the plain build) | 163.6-171.8 s (2026-12-15) | 145.9-153.4, 148.6-156.7 s |
+
+So the CPU's own work is 15-20% faster where it is the CPU's alone,
+the boot ~15 s shorter, but a play's start isn't: its burst ran as many MIPS instructions a
+second and made up as much sound (plays 2-8: lost time a median of 371
+ms in the first 1.5 s before, 342 now, within the plays' spread). Core
+1's profile over the burst's slow slices (speed under 30%) says where
+the time went: the translated code and its routines 52% -> 41%, but
+core 1 spinning in `dsp_join_from()` for the DSP's run on core 0 5.7%
+-> 11.9%, and idle (the emulation task paced by the sound's lead in
+the slices where the burst begins or ends) 12% -> 15%. The burst is
+now held as much by the DSP's handover as by the MIPS's work: what
+it frees goes into the wait at the next sync. Kept: the boot, the
+desktop and programs gain; the play's start needs the DSP's side
+(its runs at the syncs IRIX's accesses force, the handover's latency).
+
+## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
 with `SGI_JITEXACT`):
@@ -1774,9 +1821,11 @@ with `SGI_JITEXACT`):
 | COP0 without leaving the chain | 12-13 | MTC0 to Status, Cause and EntryHi, TLBR and `jr k0; rfe` go on in the chain (the ASID and KUc taken again; out only for a mode, the caches or an interrupt due): the host's turns 19.8 -> 14.0 M; a play's on the Tab5 199,000 -> 116,000, its made-up sound a mean of 171 ms (194); the dispatcher 5.2% of the boot |
 | Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171) |
 | The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
+| The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's start the same: its time went to core 1's waits at the DSP's syncs |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~156-162 s now (~165 s before COP0 went on in the chain, ~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
+(12-06), ~5 min (12-08), ~146-157 s now (~156-172 s before the caches'
+words went side by side, ~165 s before COP0 went on in the chain, ~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
 3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
@@ -1806,16 +1855,22 @@ board waits on: the routines the blocks call and the code they run are.
    12.6%: its refills ~3.7%, the TLB's lookup ~3%, the call ~2.4%):
    SW's time is the emulated RAM's writes into PSRAM (one store or four
    the same: the wait moves, above), LW's its ~40 instructions and the
-   call into it; the D-cache model in PSRAM costs ~0.7% of core 1. A
+   call into it; the D-cache model in PSRAM cost ~0.7% of core 1 by
+   the samples after its tag's load (the cache counters said much more:
+   a stall lands on whatever instruction next needs the line). A
    miss's refill and uncached RAM are in the routines since 2026-12-10
    (above: ~5% of core 1 out of C). Fewer instructions on a load's or
    store's way don't pay on their own: a block's pages kept by base
    register took a sixth of the RISC-V instructions away and moved
    neither a play's start nor the boot ("A block's pages by base
    register", 2026-12-15: ~6-7 P4 clocks a RISC-V instruction in the
-   burst, the memory's). What could: where those clocks go in the
-   memory first (the code's fetches, the emulated RAM's streams through
-   the L2, the D-cache model's arrays); the call into the routine (a
+   burst, the memory's). Counted since (2026-12-16, "Where the burst's
+   clocks go"): the D-cache model's two arrays were most of core 1's
+   data lines, now side by side ("The caches' words side by side": the
+   CPU's own work 15-20% faster; a play's start held by the DSP's
+   handover instead). What could: the code's fetches (0.6-0.7 lines
+   from the L2 a MIPS instruction, 22% of core 1 in the burst), the
+   emulated RAM's streams through the L2; the call into the routine (a
    quarter to two fifths of a short routine's samples); the
    interpreter's I-cache refills straight from the bus's RAM (`refill`
    and `bus_fetch` ~2.4% of the boot).

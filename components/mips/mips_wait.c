@@ -210,10 +210,10 @@ static inline __attribute__((always_inline)) bool read_insn(const mips_t *m, rea
         *pa_out = pa;
     }
     const mips_cache_t *c = m->icur;
-    if (rd->cached && c->tag) {
+    if (rd->cached && c->w) {
         uint32_t i = (pa >> 2) & c->mask;
-        if (c->tag[i] == (pa | 1)) {
-            *insn = c->data[i];                         /* (what the CPU runs) */
+        if (c->w[i].tag == (pa | 1)) {
+            *insn = c->w[i].data;                       /* (what the CPU runs) */
             return true;
         }
     }

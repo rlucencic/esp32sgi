@@ -178,12 +178,18 @@ typedef struct {
 } mips_wait_t;
 
 /* A cache: per word its physical address | 1 while valid (0 invalid) and
- * its data
+ * its data, side by side (since 2026-12-16: an access reads one of the
+ * host's cache lines, not one in each of two arrays; the Tab5's core 1
+ * read a data line into its L1 for every MIPS instruction at a play's
+ * start, docs/jit-design-2026-12-06.md)
  */
 typedef struct {
-    uint32_t *tag;
-    uint32_t *data;
-    uint32_t mask;                      /* words - 1 (no cache: tag NULL) */
+    uint32_t tag, data;
+} mips_cword_t;
+
+typedef struct {
+    mips_cword_t *w;                    /* the words (8-byte aligned) */
+    uint32_t mask;                      /* words - 1 (no cache: w NULL) */
     uint32_t block;                     /* refill words */
 } mips_cache_t;
 
@@ -269,7 +275,8 @@ typedef struct mips {
     uint32_t tlb_vpn[2 * MIPS_TLB_BUCKETS];
 } mips_t;
 
-/* The bytes the caches need (the machine provides them, aligned to 4) */
+/* The bytes the caches need (the machine provides them, aligned to 8 at
+ * least: a word's tag and data then share one of the host's cache lines) */
 uint32_t mips_cache_bytes(const mips_model_t *model);
 /* Power-on: registers 0, the caches invalid, TLB entries that match nothing
  * (VPNs in kseg0), then the reset exception. cache_mem: mips_cache_bytes()
