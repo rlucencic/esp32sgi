@@ -11,7 +11,7 @@ its command monitor on serial port 1 or, with LG1 graphics, on the screen
 with the Indigo's keyboard; SCSI disks, the CD-ROM and the floppy work;
 IRIX 5.3 installs from its CD and runs its X desktop (xdm, 4Dwm, GL's
 demos) and its sound (the DSP56001: `sfplay` in real time) in sgi_host
-and on the Tab5 (Start to xdm's login in ~146-157 s since 2026-12-16; sdlsgi builds the same
+and on the Tab5 (Start to xdm's login in ~146-160 s since 2026-12-16; sdlsgi builds the same
 machine and plays its sound), its network on the host (phases 1-5 done, 6 and 7 under way: `TODO.md`). Open: the CPU's
 speed while busy (the translating core: `docs/jit-design-2026-12-06.md`
 "Where it stands", what's done and what's next), the DSP translator's
@@ -468,11 +468,17 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   P4's own cache counters (the measurement build's `DSPPM` lines) showed
   a data line read into the L1 for every MIPS instruction in a play's
   burst, two for each load and store: the model's tags and data 32 KB
-  apart. Side by side, CPU-bound loads ran 15-20% faster on the Tab5
-  and the boot ~15 s shorter; the play's burst didn't (not yet
-  explained). Measure a CPU change on a load that is the CPU's alone too
-  (a csh loop typed into the Console: within 3% across boots) before
-  reading the symptom's window as no gain.
+  apart. Side by side, CPU-bound loads ran 15-20% faster on the Tab5,
+  the boot ~15 s shorter and a play's made-up sound ~30% less.
+- **Compare enough plays: one is ~100 ms either way** (2026-12-16):
+  eight plays a build on two boots said the caches' change left a
+  play's burst as it was (one slow play, 815 ms lost, in the new
+  build's eight), and the docs said so; three boots (old, new, old) of
+  16 plays each gave medians of 201, 144 and 218 ms made up, the burst
+  2.7 -> 3.16 M instructions a second, the plays barely overlapping. A
+  CPU-bound load (a csh loop typed into the Console, within 3% across
+  boots) had shown the gain at once: measure a CPU change there first,
+  and a play's start with 16 plays a boot, old-new-old, by medians.
 - **A profile's slices lined up by console times can blame the wrong
   phase** (2026-12-16): sampled, the play's burst had core 1 in
   `dsp_join_from()` 12% after the caches' change (6% before), read as

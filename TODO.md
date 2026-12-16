@@ -879,24 +879,22 @@ Left in phase 6 (graphics):
     seven plants caught, IRIX in lockstep to 40 s); on the Tab5 the data
     lines 0.94 -> 0.18 a MIPS instruction in the burst, a csh loop 3.5 ->
     4.1 M instructions a second (15-20% less time lost on it and on
-    `repeat 20 /bin/true`, two boots against one), xdm's login 146-157
-    s after Start (164-172 the day before); a play's start the same,
-    core 1 running ~16% more RISC-V instructions a MIPS instruction
-    through it (not the DSP's syncs: 1-6% of the burst in both runs;
-    not flushes or interpretation): not yet explained.
+    `repeat 20 /bin/true`, two boots against one), xdm's login 146-160
+    s after Start (164-172 the day before); a play's burst 2.7 -> 3.16
+    M instructions a second and its made-up sound a median of 201-218
+    -> 144 ms (three boots, old-new-old, 16 plays each: eight plays a
+    build had hidden it in their spread).
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order; for a play's made-up sound the MIPS's burst at ~0.7-1.0 s
     after the command, IRIX starting `sfplay` at ~2.5 M instructions a
     second, then core 1's waits at its DSP syncs before it (2026-12-16:
     those are IRIX's idle moments passing at the DSP's pace, ~2x real
     time, core 0 half idle: only a faster DSP emulation shortens them);
-    why the burst's MIPS rate didn't rise with the caches' words side by
-    side while CPU-bound loads gained 15-20% (core 1's RISC-V
-    instructions a MIPS instruction 53 -> 62 there: an A/B over more
-    plays, old-new-old, and where the extra instructions run); where
+    a change's effect on it by 16 plays a boot, old-new-old (a play's
+    made-up sound varies by ~100 ms); where
     the burst's P4 clocks go: docs/jit-design-2026-12-06.md, "Where the
     burst's clocks go": core 1 22% waiting on fetches, ~1 data line read
-    a MIPS instruction before the change, 0.18 after, the L2's hits
+    a MIPS instruction before the caches' change, 0.18 after, the L2's hits
     twice PSRAM's cost, ~53 RISC-V instructions a MIPS instruction of
     which ~30 in C): the C side's instructions, the code's
     fetches (hot paths dense), the call into a routine, the loads' and

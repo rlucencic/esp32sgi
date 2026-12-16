@@ -1773,23 +1773,33 @@ On the Tab5 (the measurement build's counters):
 | ... MIPS instructions a second while busy | 3.42-3.65 M | 4.01-4.18 M |
 | ... data lines a MIPS instruction | 0.59-0.60 | 0.10 |
 | `repeat 20 /bin/true` (15 M instructions: exec, the kernel): real time lost, the steady runs | 1.81-1.83 s | 1.45-1.52 s |
-| Start to xdm's login (the plain build) | 163.6-171.8 s (2026-12-15) | 145.9-153.4, 148.6-156.7 s |
+| Start to xdm's login (the plain build) | 163.6-171.8 s (2026-12-15) | 145.9-153.4, 148.6-156.7, 153.0-160.4 s |
 
 So the CPU's own work is 15-20% faster where it is the CPU's alone,
-the boot ~15 s shorter, but a play's start isn't: its burst ran as many MIPS instructions a
-second and made up as much sound (plays 2-8: lost time a median of 371
-ms in the first 1.5 s before, 342 now, within the plays' spread), with
-core 1 retiring ~16% more RISC-V instructions a MIPS instruction all
-through the start (53 -> 62 in the burst, ~58 -> ~66 before it). Not
-the DSP: the machine's own counts of core 1's waits at its DSP syncs
-(`DSPPW`) are 1-6% of the burst in both runs. (A profile of the burst's
-slow slices first said otherwise, `dsp_join_from()` 5.7% -> 11.9%: its
-samples are lined up with the snapshots by console times, up to 0.2 s
-off, and took in the catch-up after the burst, where core 1 waits for
-the DSP ~50%.) Not flushes or more interpretation either: on the new
-build a play's `J` counts show no flush and 11,700-14,300 interpreted
-turns, as before. Unexplained so far; kept for the boot, the desktop and
-programs.
+and the boot ~15 s shorter. A play's start too, once enough plays were
+compared: three boots (old, new, old), 16 profiled plays each, the
+medians of plays 2-16 (the first after the login apart):
+
+| | old (A) | new | old (C) |
+|---|---|---|---|
+| made-up sound a play | 201 ms | 144 ms | 218 ms |
+| real time lost in the first 1.5 s | 348 ms | 286 ms | 433 ms |
+| the burst (0.7-1.0 s): MIPS instructions a second | 2.71 M | 3.16 M | 2.69 M |
+| ... core 1's RISC-V instructions a MIPS instruction | 52.9 | 52.2 | 51.3 |
+| core 1 in the translated code, ms a million MIPS instructions | 70 | 57 | 71 |
+| ... in the shared routines | 118 | 110 | 122 |
+| ... in the CPU's other C | 28 | 23 | 30 |
+
+The new build's plays made up 102-176 ms but two (255, 462); the old
+builds' 158-288 ms but four (315-618). The first comparison, eight
+plays a build on two boots, had said the burst's rate was the same and
+core 1 ran ~16% more RISC-V instructions a MIPS instruction: one slow
+play (815 ms lost) and a spread of ~100 ms a play over eight. Not the
+DSP either way: the machine's own counts of core 1's waits at its DSP
+syncs (`DSPPW`) are 1-6% of the burst in both builds (a profile of the
+burst's slow slices had put 12% in `dsp_join_from()`: its samples are
+lined up with the snapshots by console times, up to 0.2 s off, and took
+in the catch-up after the burst, where core 1 waits for the DSP ~50%).
 
 **The DSP's syncs over a play's start** (the same counts): before the
 burst (0.1-0.6 s, the machine at ~65%) core 1 waits 11-15% at the
@@ -1836,10 +1846,10 @@ with `SGI_JITEXACT`):
 | COP0 without leaving the chain | 12-13 | MTC0 to Status, Cause and EntryHi, TLBR and `jr k0; rfe` go on in the chain (the ASID and KUc taken again; out only for a mode, the caches or an interrupt due): the host's turns 19.8 -> 14.0 M; a play's on the Tab5 199,000 -> 116,000, its made-up sound a mean of 171 ms (194); the dispatcher 5.2% of the boot |
 | Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171) |
 | The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
-| The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's start the same (core 1 ran more RISC-V instructions a MIPS instruction there: not yet explained) |
+| The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's burst 2.7 -> 3.16 M instructions a second, its made-up sound a median of 201-218 -> 144 ms (16 plays a boot, old-new-old) |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
-(12-06), ~5 min (12-08), ~146-157 s now (~156-172 s before the caches'
+(12-06), ~5 min (12-08), ~146-160 s now (~156-172 s before the caches'
 words went side by side, ~165 s before COP0 went on in the chain, ~170 s before the longer chains, ~176 s before the stubs, 261 s before the room and COP0 steps,
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
@@ -1882,8 +1892,8 @@ board waits on: the routines the blocks call and the code they run are.
    burst, the memory's). Counted since (2026-12-16, "Where the burst's
    clocks go"): the D-cache model's two arrays were most of core 1's
    data lines, now side by side ("The caches' words side by side": the
-   CPU's own work 15-20% faster; a play's start not, for a reason not
-   yet found). What could: the code's fetches (0.6-0.7 lines
+   CPU's own work 15-20% faster, a play's made-up sound ~30% less).
+   What could: the code's fetches (0.6-0.7 lines
    from the L2 a MIPS instruction, 22% of core 1 in the burst), the
    emulated RAM's streams through the L2; the call into the routine (a
    quarter to two fifths of a short routine's samples); the
