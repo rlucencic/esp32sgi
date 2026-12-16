@@ -468,11 +468,20 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   P4's own cache counters (the measurement build's `DSPPM` lines) showed
   a data line read into the L1 for every MIPS instruction in a play's
   burst, two for each load and store: the model's tags and data 32 KB
-  apart. Side by side, CPU-bound loads ran 15-20% faster on the Tab5.
-  The play's burst didn't: core 1's freed time went into its waits for
-  the DSP on core 0. Measure a CPU change on a load that is the CPU's
-  alone too (a csh loop typed into the Console: within 3% across
-  boots) before reading the symptom's window as no gain.
+  apart. Side by side, CPU-bound loads ran 15-20% faster on the Tab5
+  and the boot ~15 s shorter; the play's burst didn't (not yet
+  explained). Measure a CPU change on a load that is the CPU's alone too
+  (a csh loop typed into the Console: within 3% across boots) before
+  reading the symptom's window as no gain.
+- **A profile's slices lined up by console times can blame the wrong
+  phase** (2026-12-16): sampled, the play's burst had core 1 in
+  `dsp_join_from()` 12% after the caches' change (6% before), read as
+  its time moving into the DSP's waits and written up so; the machine's
+  own counts of those waits (`DSPPW`, at the syncs themselves) said 1-6%
+  in both builds: the samples, placed by when the console's lines came
+  (up to 0.2 s late), took in the catch-up after the burst, where core 1
+  waits ~50%. Check a profile's story against counts kept in the
+  machine before writing it down.
 - **A repeated measurement can change what it measures** (2026-12-13): 30
   plays in a row typed into IRIX's Console; from the 17th the window was
   full and each new prompt scrolled it, ~130 ms more made-up sound a play,

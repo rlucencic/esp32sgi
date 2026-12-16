@@ -1778,16 +1778,31 @@ On the Tab5 (the measurement build's counters):
 So the CPU's own work is 15-20% faster where it is the CPU's alone,
 the boot ~15 s shorter, but a play's start isn't: its burst ran as many MIPS instructions a
 second and made up as much sound (plays 2-8: lost time a median of 371
-ms in the first 1.5 s before, 342 now, within the plays' spread). Core
-1's profile over the burst's slow slices (speed under 30%) says where
-the time went: the translated code and its routines 52% -> 41%, but
-core 1 spinning in `dsp_join_from()` for the DSP's run on core 0 5.7%
--> 11.9%, and idle (the emulation task paced by the sound's lead in
-the slices where the burst begins or ends) 12% -> 15%. The burst is
-now held as much by the DSP's handover as by the MIPS's work: what
-it frees goes into the wait at the next sync. Kept: the boot, the
-desktop and programs gain; the play's start needs the DSP's side
-(its runs at the syncs IRIX's accesses force, the handover's latency).
+ms in the first 1.5 s before, 342 now, within the plays' spread), with
+core 1 retiring ~16% more RISC-V instructions a MIPS instruction all
+through the start (53 -> 62 in the burst, ~58 -> ~66 before it). Not
+the DSP: the machine's own counts of core 1's waits at its DSP syncs
+(`DSPPW`) are 1-6% of the burst in both runs. (A profile of the burst's
+slow slices first said otherwise, `dsp_join_from()` 5.7% -> 11.9%: its
+samples are lined up with the snapshots by console times, up to 0.2 s
+off, and took in the catch-up after the burst, where core 1 waits for
+the DSP ~50%.) Not flushes or more interpretation either: on the new
+build a play's `J` counts show no flush and 11,700-14,300 interpreted
+turns, as before. Unexplained so far; kept for the boot, the desktop and
+programs.
+
+**The DSP's syncs over a play's start** (the same counts): before the
+burst (0.1-0.6 s, the machine at ~65%) core 1 waits 11-15% at the
+periodic syncs and 2.5-3% at those IRIX's accesses force, while core
+0 is 48-68% idle (its profile over six plays): the DSP isn't short of
+time there. At rest every periodic sync waits (~10,800 in a play's 11
+s, ~10,000 spins, ~0.3 ms, each; the accesses' ~2,700 about as long):
+whenever IRIX idles, the wait-loop skip reaches the next sync at once
+and the DSP's run of the emulated millisecond (~0.46 ms of core 0 at
+rest) sets the machine's pace, about twice real time. So the waits
+before the burst are those idle moments passing at the DSP's pace
+(2026-12-14's ~1/3 of the made-up sound); only a faster DSP emulation
+shortens them, not the handover.
 
 ## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
@@ -1821,7 +1836,7 @@ with `SGI_JITEXACT`):
 | COP0 without leaving the chain | 12-13 | MTC0 to Status, Cause and EntryHi, TLBR and `jr k0; rfe` go on in the chain (the ASID and KUc taken again; out only for a mode, the caches or an interrupt due): the host's turns 19.8 -> 14.0 M; a play's on the Tab5 199,000 -> 116,000, its made-up sound a mean of 171 ms (194); the dispatcher 5.2% of the boot |
 | Blocks for the caches isolated | 12-13 | IRIX's cache clears (IsC, SwC) in blocks of their own, loads and stores through the helpers: the host's steps 1.90 -> 0.42 M; a play's on the Tab5 26,300 -> 13,700, its made-up sound a mean of 165 ms (171) |
 | The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
-| The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's start the same: its time went to core 1's waits at the DSP's syncs |
+| The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's start the same (core 1 ran more RISC-V instructions a MIPS instruction there: not yet explained) |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~146-157 s now (~156-172 s before the caches'
@@ -1867,8 +1882,8 @@ board waits on: the routines the blocks call and the code they run are.
    burst, the memory's). Counted since (2026-12-16, "Where the burst's
    clocks go"): the D-cache model's two arrays were most of core 1's
    data lines, now side by side ("The caches' words side by side": the
-   CPU's own work 15-20% faster; a play's start held by the DSP's
-   handover instead). What could: the code's fetches (0.6-0.7 lines
+   CPU's own work 15-20% faster; a play's start not, for a reason not
+   yet found). What could: the code's fetches (0.6-0.7 lines
    from the L2 a MIPS instruction, 22% of core 1 in the burst), the
    emulated RAM's streams through the L2; the call into the routine (a
    quarter to two fifths of a short routine's samples); the
