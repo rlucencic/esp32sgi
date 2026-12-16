@@ -885,6 +885,12 @@ Left in phase 6 (graphics):
     caught, IRIX's interpreter run the same old and new to 175 s with
     plays, the translator in lockstep with it there); on the Tab5 a csh
     loop ~5% faster, a play's made-up sound a median of 98 -> 80-85 ms.
+  - [x] The JR table 4,096 entries (2026-12-16; docs/jit-design-2026-12-06.md,
+    "The dispatcher's turns"): half the dispatcher's turns in a csh loop
+    were JR targets the 1,024-entry table missed; 4,096 entries took the
+    host's misses 4.5 -> 2.6 per 1,000 MIPS instructions (a hashed index
+    and longer chains nothing), the Tab5's turns in the loop 13.0 ->
+    10.4, the loop ~3% faster.
   - [x] The caches' words side by side (2026-12-16; docs/jit-design-2026-12-06.md,
     "Where the burst's clocks go" and "The caches' words side by side"):
     the P4's cache counters (the measurement build's `DSPPM` lines, its

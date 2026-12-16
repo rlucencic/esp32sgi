@@ -1788,7 +1788,7 @@ bool jit_rv_routines(mips_t *m, mips_jit_t *j)
         uint32_t tab = addr32(j->jr);
         int32_t lo = (int32_t)(tab << 20) >> 20;        /* (-2048..2032: the entry's words reach lo + 8) */
         rv_slli(R, T0, S1, 30 - JIT_JR_BITS);
-        rv_srli(R, T0, T0, 28 - JIT_JR_BITS);           /* ((va >> 2) & (JIT_JR - 1)) * 16 */
+        rv_srli(R, T0, T0, 28 - JIT_JR_BITS);           /* (JIT_JR_INDEX(va) * 16) */
         rv_lui(R, T2, (tab - (uint32_t)lo) >> 12);
         rv_add(R, T0, T0, T2);
         rv_lw(R, T2, lo, T0);

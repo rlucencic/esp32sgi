@@ -1997,6 +1997,49 @@ other costs (the TLB's lookup, the D-cache, PSRAM's writes) staying.
 The boot (the plain build, one boot): xdm's login 152.9-160.0 s after
 Start, within the 146-160 s before.
 
+## The dispatcher's turns; the JR table 4,096 entries (2026-12-16)
+
+Core 1 over a csh loop on the Tab5 (the plain build with the RAM's
+host-order words, `while ($i < 1000)`, three profiles of 1.6 s, the
+routines named by the live build's addresses read with OpenOCD): the
+blocks 32.8%, the routines 41.5% (LW 8.2, SW's later 4.6, plain 4.4,
+first 3.6, a block's end 5.7, a JR's end 3.5, the stubs 1.9, the
+prologue and exit 1.2), the dispatcher 9.1%, the TLB in C 6.3%
+(`peek_translate` 2.3, `tlb_search` 2.3, `tlb_translate` 1.7). The
+dispatcher's turns by reason over the loop (`J` before and after):
+13.0 per 1,000 MIPS instructions, JR targets missed 6.6 (half), the
+chain's time 2.9, a stub's page not in the TLB's recent lookups 1.9,
+an instruction interpreted 1.4, unlinked 0.8.
+
+The JR table was 1,024 entries indexed by the target's bits 2-11 (the
+page offset). sgi_host's serial login and plays to 175 s, the turns
+and JR misses per 1,000 MIPS instructions:
+
+| | turns | JR misses |
+|---|---|---|
+| 1,024 entries | 14.4 | 4.5 |
+| 1,024, the index xor bits 12-21 | 14.6 | 4.6 |
+| 4,096 entries | 13.1 | 2.6 |
+| 4,096, the index hashed | 12.7 | 2.6 |
+| 1,024, chains from quiet code 4,096 clocks (`SGI_JITCHAIN=64:4096`) | 14.3 | 4.6 |
+
+Kept: 4,096 entries (48 KB more of the arena), the plain index. The
+hash's first version made JR misses five times worse while jit_test
+passed (a miss only costs a turn): the generated code's shifts carried
+the shifted copy's bits 10-11 into the entry's offset, which the C
+macro's `>> 2` dropped; a test of the emitted instructions against the
+macro over random addresses found it at once (and with it fixed, the
+hash took nothing away). On the Tab5 over the csh loop: turns 13.0 ->
+10.4 per 1,000, JR misses 6.6 -> 4.9; the loop lost 5.43-5.66 s
+(5.54-5.98 on the previous build's two boots, earlier the same day);
+xdm's login 146.3-153.0 s after Start.
+
+What's left of the JR misses (the host's run, each classified by the
+dispatcher as the routine saw it): no block at the target yet 40%, the
+table's entry another target's 39%, the target's page not in the TLB's
+recent lookups 21%. A turn is ~400-600 P4 clocks: all JR misses are ~3
+clocks of a CPU-bound MIPS instruction's ~110 on the board.
+
 ## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -2032,6 +2075,7 @@ with `SGI_JITEXACT`):
 | The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's burst 2.7 -> 3.16 M instructions a second, its made-up sound a median of 201-218 -> 144 ms (16 plays a boot, old-new-old) |
 | A block's pages by base register (again) | 12-16 | a block's later loads and stores through one register use its first's page: core 1 in the blocks and routines 9% less, a play's burst 3.10 -> 3.24-3.31 M instructions a second, its made-up sound a median of 141 -> 103-109 ms |
 | The emulated RAM in host-order words | 12-16 | no byte swap in the loads' and stores' routines or the refills: the host's RISC-V instructions 20.2 -> 17.9 a MIPS instruction; on the Tab5 a csh loop ~5% faster, a play's made-up sound a median of 98 -> 80-85 ms |
+| The JR table 4,096 entries | 12-16 | the dispatcher's turns in a csh loop on the Tab5 13.0 -> 10.4 per 1,000 MIPS instructions, the loop ~3% faster |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~146-160 s now (~156-172 s before the caches'

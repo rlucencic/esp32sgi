@@ -77,11 +77,17 @@ enum {
 #define JIT_CHAIN       64              /* clocks a chain of linked blocks runs before the dispatcher looks again */
 #define JIT_CHAIN_FAR   1024            /* ... from a block where the wait check found no loop (JIT_NO_WAIT)
                                            or in a stretch it would find quiet (mips_wait_quiet()) */
-#define JIT_JR_BITS     10
+/* (4,096 entries since 2026-12-16, 1,024 before: the host's JR misses
+   4.5 -> 2.6 per 1,000 MIPS instructions, the dispatcher's turns 9-12%
+   fewer; the address's higher bits mixed into the index took none away) */
+#ifndef JIT_JR_BITS
+#define JIT_JR_BITS     12
+#endif
 #define JIT_JR          (1u << JIT_JR_BITS)     /* the indirect jumps' table's entries */
+#define JIT_JR_INDEX(va)    (((va) >> 2) & (JIT_JR - 1))
 
-/* An indirect jump's target and its block (the table by (va >> 2) &
- * (JIT_JR - 1), in the arena with the shared routines): taken by a JR's or
+/* An indirect jump's target and its block (the table by JIT_JR_INDEX(),
+ * in the arena with the shared routines): taken by a JR's or
  * JALR's end (mips_jit_rv.c's s_rjr) while the target's page maps to pa's
  * (kseg0 and kseg1 in kernel mode by arithmetic, kuseg through the TLB's
  * recent lookups); empty: va and pa 1 */

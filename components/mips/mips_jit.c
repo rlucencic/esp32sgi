@@ -153,7 +153,7 @@ static void drop_page(mips_jit_t *j, uint32_t pa)
         }
         jit_rv_kill(b->entry);                          /* (links into it go back to the dispatcher; a stub's
                                                            load in flight stays so) */
-        jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
+        jit_jr_t *e = &j->jr[JIT_JR_INDEX(b->va)];
         if (e->entry == b->entry) {
             e->va = e->pa = 1;                          /* (it would only jump to the dispatcher now) */
         }
@@ -379,7 +379,7 @@ void mips_jit_run(mips_t *m)
             }
         }
         if (jr_target && b->va == jr_target && !iso) {  /* (the JR's target from the table from now on) */
-            jit_jr_t *e = &j->jr[(b->va >> 2) & (JIT_JR - 1)];
+            jit_jr_t *e = &j->jr[JIT_JR_INDEX(b->va)];
             e->va = b->va;
             e->pa = b->pa & ~0xFFFu;
             e->entry = b->entry;
