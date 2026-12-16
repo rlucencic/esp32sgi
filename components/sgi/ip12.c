@@ -1525,12 +1525,32 @@ static inline uint32_t ps_cycles(void)
     return 0;
 #endif
 }
+
+/* (... the core running the CPU: its instructions retired and clocks so far, read by the snapshots on the other
+ * core; nothing on the host) */
+static inline void ps_core_counts(ip12_t *m)
+{
+#if defined(__riscv)
+    uint32_t i, c;
+    __asm__ volatile("csrr %0, minstret" : "=r"(i));
+    __asm__ volatile("csrr %0, cycle" : "=r"(c));
+    m->hd.c1_insns += (uint32_t)(i - m->hd.c1_last[0]);
+    m->hd.c1_cycles += (uint32_t)(c - m->hd.c1_last[1]);
+    m->hd.c1_last[0] = i;
+    m->hd.c1_last[1] = c;
+#else
+    (void)m;
+#endif
+}
 #endif
 
 /* The DSP the CPU's again: the posted run waited for (`periodic`: by the
  * periodic sync, for the statistics), what it left done */
 static void dsp_join_from(ip12_t *m, int periodic)
 {
+#ifdef DSP56K_PATHSTAT
+    ps_core_counts(m);
+#endif
     uint32_t st = __atomic_load_n(&m->hd.w_state, __ATOMIC_ACQUIRE);
     if (st == W_CPU) {
         return;

@@ -29,6 +29,8 @@
 #include "esp_random.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "soc/cache_reg.h"
+#include "soc/soc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -1015,7 +1017,55 @@ static void dsp_bench(const char *args)
 
 #ifdef DSP56K_PATHSTAT
 /* A measurement build (esp32emu's dsp56k.h DSP56K_PATHSTAT): the DSP's paths every 100 ms */
-#define PS_RING 1024
+#define PS_RING 256                                     /* (25.6 s: dump within that; ~140 KB of PSRAM) */
+/* ... and the P4's cache counters (soc/cache_reg.h): L1's ICache0 and ICache1 (the cores' fetches) hits,
+ * misses, conflicts, reads from the L2; the L1 DCache's bus 0 and bus 1 hits, misses, conflicts, reads and
+ * write-backs; the L2's the same for those four buses */
+static const uint32_t s_ps_cc_reg[] = {
+    CACHE_L1_IBUS0_ACS_HIT_CNT_REG, CACHE_L1_IBUS0_ACS_MISS_CNT_REG, CACHE_L1_IBUS0_ACS_CONFLICT_CNT_REG,
+    CACHE_L1_IBUS0_ACS_NXTLVL_RD_CNT_REG,
+    CACHE_L1_IBUS1_ACS_HIT_CNT_REG, CACHE_L1_IBUS1_ACS_MISS_CNT_REG, CACHE_L1_IBUS1_ACS_CONFLICT_CNT_REG,
+    CACHE_L1_IBUS1_ACS_NXTLVL_RD_CNT_REG,
+    CACHE_L1_DBUS0_ACS_HIT_CNT_REG, CACHE_L1_DBUS0_ACS_MISS_CNT_REG, CACHE_L1_DBUS0_ACS_CONFLICT_CNT_REG,
+    CACHE_L1_DBUS0_ACS_NXTLVL_RD_CNT_REG, CACHE_L1_DBUS0_ACS_NXTLVL_WR_CNT_REG,
+    CACHE_L1_DBUS1_ACS_HIT_CNT_REG, CACHE_L1_DBUS1_ACS_MISS_CNT_REG, CACHE_L1_DBUS1_ACS_CONFLICT_CNT_REG,
+    CACHE_L1_DBUS1_ACS_NXTLVL_RD_CNT_REG, CACHE_L1_DBUS1_ACS_NXTLVL_WR_CNT_REG,
+    CACHE_L2_IBUS0_ACS_HIT_CNT_REG, CACHE_L2_IBUS0_ACS_MISS_CNT_REG, CACHE_L2_IBUS0_ACS_CONFLICT_CNT_REG,
+    CACHE_L2_IBUS0_ACS_NXTLVL_RD_CNT_REG,
+    CACHE_L2_IBUS1_ACS_HIT_CNT_REG, CACHE_L2_IBUS1_ACS_MISS_CNT_REG, CACHE_L2_IBUS1_ACS_CONFLICT_CNT_REG,
+    CACHE_L2_IBUS1_ACS_NXTLVL_RD_CNT_REG,
+    CACHE_L2_DBUS0_ACS_HIT_CNT_REG, CACHE_L2_DBUS0_ACS_MISS_CNT_REG, CACHE_L2_DBUS0_ACS_CONFLICT_CNT_REG,
+    CACHE_L2_DBUS0_ACS_NXTLVL_RD_CNT_REG, CACHE_L2_DBUS0_ACS_NXTLVL_WR_CNT_REG,
+    CACHE_L2_DBUS1_ACS_HIT_CNT_REG, CACHE_L2_DBUS1_ACS_MISS_CNT_REG, CACHE_L2_DBUS1_ACS_CONFLICT_CNT_REG,
+    CACHE_L2_DBUS1_ACS_NXTLVL_RD_CNT_REG, CACHE_L2_DBUS1_ACS_NXTLVL_WR_CNT_REG,
+};
+#define PS_CC_N (sizeof(s_ps_cc_reg) / sizeof(s_ps_cc_reg[0]))
+static uint64_t s_ps_cc_sum[PS_CC_N];                   /* (the counters added up, each cleared when read: they
+                                                           stop at 0xFFFFFFFF; the "miss" ones count the clocks
+                                                           a miss waits, the "rd" ones the lines it reads) */
+
+static void ps_cache_on(void)
+{
+    REG_SET_BIT(CACHE_L1_CACHE_ACS_CNT_CTRL_REG, CACHE_L1_IBUS0_CNT_ENA | CACHE_L1_IBUS1_CNT_ENA |
+                CACHE_L1_DBUS0_CNT_ENA | CACHE_L1_DBUS1_CNT_ENA);
+    REG_SET_BIT(CACHE_L2_CACHE_ACS_CNT_CTRL_REG, CACHE_L2_IBUS0_CNT_ENA | CACHE_L2_IBUS1_CNT_ENA |
+                CACHE_L2_DBUS0_CNT_ENA | CACHE_L2_DBUS1_CNT_ENA);
+}
+
+static void ps_cache_read(uint64_t *out)
+{
+    for (unsigned i = 0; i < PS_CC_N; i++) {
+        s_ps_cc_sum[i] += REG_READ(s_ps_cc_reg[i]);
+        if (out) {
+            out[i] = s_ps_cc_sum[i];
+        }
+    }
+    REG_SET_BIT(CACHE_L1_CACHE_ACS_CNT_CTRL_REG, CACHE_L1_IBUS0_CNT_CLR | CACHE_L1_IBUS1_CNT_CLR |
+                CACHE_L1_DBUS0_CNT_CLR | CACHE_L1_DBUS1_CNT_CLR);
+    REG_SET_BIT(CACHE_L2_CACHE_ACS_CNT_CTRL_REG, CACHE_L2_IBUS0_CNT_CLR | CACHE_L2_IBUS1_CNT_CLR |
+                CACHE_L2_DBUS0_CNT_CLR | CACHE_L2_DBUS1_CNT_CLR);
+}
+
 typedef struct {
     int64_t us;
     uint32_t gaps;                                      /* the speaker's made-up frames so far */
@@ -1023,6 +1073,8 @@ typedef struct {
     dsp56k_pathstat_t ps;                               /* (cumulative: never cleared, no torn clears) */
     uint64_t spins[2], wait_clk[2];                     /* core 1's waits for the DSP (periodic, other) */
     uint64_t insns, cpu_clk;                            /* the MIPS's instructions and clock */
+    uint64_t c1_insns, c1_cycles;                       /* core 1's instructions retired and clocks */
+    uint64_t cc[PS_CC_N];                               /* the cache counters */
 } ps_snap_t;
 static ps_snap_t *s_ps_ring;
 static volatile uint32_t s_ps_n;
@@ -1042,7 +1094,10 @@ static void ps_tick(void *arg)
         }
         e->insns = s_mach->cpu.insns;
         e->cpu_clk = s_mach->cpu.clk;
+        e->c1_insns = s_mach->hd.c1_insns;
+        e->c1_cycles = s_mach->hd.c1_cycles;
     }
+    ps_cache_read(e->cc);
     s_ps_n++;
 }
 
@@ -1056,10 +1111,13 @@ static void ps_dump(void)
         s_ps_ring = heap_caps_calloc(PS_RING, sizeof(ps_snap_t), MALLOC_CAP_SPIRAM);
         static esp_timer_handle_t t;
         const esp_timer_create_args_t a = { .callback = ps_tick, .name = "dsppath" };
+        ps_cache_on();
+        ps_cache_read(NULL);
         if (s_ps_ring && esp_timer_create(&a, &t) == ESP_OK) {
             esp_timer_start_periodic(t, 100000);
         }
-        emu_console_printf("DSPPT started\n");
+        emu_console_printf(s_ps_ring ? "DSPPT started\n" : "DSPPT no memory for the snapshots (%u KB)\n",
+                           (unsigned)(PS_RING * sizeof(ps_snap_t) >> 10));
         return;
     }
     uint32_t n = s_ps_n;
@@ -1086,8 +1144,102 @@ static void ps_dump(void)
                            (unsigned long long)e->wait_clk[0], (unsigned long long)e->wait_clk[1],
                            (unsigned long long)e->insns, (unsigned long long)e->cpu_clk,
                            (unsigned long long)p->fast, (unsigned long long)p->masked);
+        /* DSPPM: core 1's instructions and clocks, then the cache counters (s_ps_cc_reg's order), a few to a
+           line (the console keeps 256 bytes of one) */
+        emu_console_printf("DSPPM %lld c %llu %llu\n", (long long)e->us, (unsigned long long)e->c1_insns,
+                           (unsigned long long)e->c1_cycles);
+        for (unsigned i = 0; i < PS_CC_N; i += 9) {
+            char line[240];
+            int k = snprintf(line, sizeof(line), "DSPPM %lld %u", (long long)e->us, i);
+            for (unsigned q = i; q < i + 9 && q < PS_CC_N; q++) {
+                k += snprintf(line + k, sizeof(line) - (size_t)k, " %llu", (unsigned long long)e->cc[q]);
+            }
+            emu_console_printf("%s\n", line);
+        }
     }
     emu_console_printf("DSPPT end\n");
+}
+
+/* Q (before Start): the memory's latencies on core 1, a load at a time down a chain of 64-byte lines in random
+ * order (PSRAM and internal RAM, from the L1's size up), and a store to a word of each line in turn; the cache
+ * counters' changes for the largest (which bus counts core 1) */
+static void lat_task(void *arg)
+{
+    static const uint32_t sizes[] = { 8u << 10, 48u << 10, 128u << 10, 256u << 10, 512u << 10, 1u << 20 };
+    static const uint32_t caps[] = { MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL };
+    ps_cache_on();
+    for (int c = 0; c < 2; c++) {
+        for (unsigned z = 0; z < sizeof(sizes) / sizeof(sizes[0]); z++) {
+            uint32_t size = sizes[z], lines = size / 64;
+            if (c == 1 && size > (128u << 10)) {
+                continue;
+            }
+            uint8_t *b = heap_caps_aligned_alloc(64, size, caps[c]);
+            uint32_t *order = heap_caps_malloc(lines * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+            if (!b || !order) {
+                emu_console_printf("LAT %s %u KB: no memory\n", c ? "internal" : "PSRAM", (unsigned)(size >> 10));
+                heap_caps_free(b);
+                heap_caps_free(order);
+                continue;
+            }
+            for (uint32_t i = 0; i < lines; i++) {
+                order[i] = i;
+            }
+            for (uint32_t i = lines - 1; i > 0; i--) {
+                uint32_t j = esp_random() % (i + 1), t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+            for (uint32_t i = 0; i < lines; i++) {
+                *(uint8_t **)(b + 64 * order[i]) = b + 64 * order[(i + 1) % lines];
+            }
+            uint32_t n = lines < 65536 ? 65536 : lines;
+            uint8_t **p = (uint8_t **)(b + 64 * order[0]);
+            for (uint32_t i = 0; i < lines; i++) {          /* (once round: warm) */
+                p = (uint8_t **)*p;
+            }
+            uint64_t before[PS_CC_N], after[PS_CC_N];
+            ps_cache_read(before);
+            uint32_t c0, c1, i0, i1;
+            __asm__ volatile("csrr %0, cycle" : "=r"(c0));
+            __asm__ volatile("csrr %0, minstret" : "=r"(i0));
+            for (uint32_t i = 0; i < n; i++) {
+                p = (uint8_t **)*p;
+            }
+            __asm__ volatile("csrr %0, cycle" : "=r"(c1));
+            __asm__ volatile("csrr %0, minstret" : "=r"(i1));
+            ps_cache_read(after);
+            uint32_t s0, s1;
+            __asm__ volatile("csrr %0, cycle" : "=r"(s0));
+            for (uint32_t r = 0; r < 4; r++) {
+                for (uint32_t i = 0; i < lines; i++) {
+                    ((volatile uint32_t *)(b + 64 * i))[1 + (r & 7)] = i;
+                }
+            }
+            __asm__ volatile("csrr %0, cycle" : "=r"(s1));
+            emu_console_printf("LAT %s %u KB: %u.%02u clocks a load (%u instructions), %u.%02u a store%s\n",
+                               c ? "internal" : "PSRAM", (unsigned)(size >> 10), (unsigned)((c1 - c0) / n),
+                               (unsigned)((c1 - c0) % n * 100 / n), (unsigned)((i1 - i0) / n),
+                               (unsigned)((s1 - s0) / (4 * lines)), (unsigned)((s1 - s0) % (4 * lines) * 100 / (4 * lines)),
+                               p ? "" : "!");
+            {                                           /* (which buses count core 1's loads and stores) */
+                char line[240];
+                int k = snprintf(line, sizeof(line), "LATCC %s %u KB:", c ? "internal" : "PSRAM",
+                                 (unsigned)(size >> 10));
+                for (unsigned q = 0; q < PS_CC_N; q++) {
+                    if (after[q] != before[q] && k < (int)sizeof(line) - 16) {
+                        k += snprintf(line + k, sizeof(line) - (size_t)k, " %u:%llu", q,
+                                      (unsigned long long)(after[q] - before[q]));
+                    }
+                }
+                emu_console_printf("%s\n", line);
+            }
+            heap_caps_free(b);
+            heap_caps_free(order);
+        }
+    }
+    emu_console_printf("LAT END\n");
+    vTaskDelete(NULL);
 }
 #endif
 
@@ -1202,6 +1354,14 @@ static bool console_command(const char *line)
         dsp_bench(line + 1);
         return true;
     }
+#ifdef DSP56K_PATHSTAT
+    if (!strcmp(line, "Q")) {
+        if (s_running || xTaskCreatePinnedToCore(lat_task, "latency", 4096, NULL, 5, NULL, 1) != pdPASS) {
+            emu_console_printf("Q: before Start only\n");
+        }
+        return true;
+    }
+#endif
     if (!strcmp(line, "Y")) {
         unsigned n = s_tty_pos < sizeof(s_tty_ring) ? s_tty_pos : (unsigned)sizeof(s_tty_ring);
         for (unsigned i = s_tty_pos - n; i != s_tty_pos; i++) {

@@ -872,10 +872,14 @@ Left in phase 6 (graphics):
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order; for a play's made-up sound the MIPS's burst at ~0.7-1.0 s
     after the command, IRIX starting `sfplay` at ~2.5 M instructions a
-    second, then core 1's waits at its DSP syncs before it): where the
-    burst's P4 clocks go in the memory before cutting instructions (the
-    code's fetches, the emulated RAM's streams through the L2, the
-    D-cache model's arrays; the call into a routine), the loads' and
+    second, then core 1's waits at its DSP syncs before it; where its P4
+    clocks go, counted 2026-12-16: docs/jit-design-2026-12-06.md, "Where
+    the burst's clocks go": core 1 22% waiting on fetches, 25% on data,
+    ~1 data line read into the L1 a MIPS instruction, the L2's hits
+    twice PSRAM's cost, ~53 RISC-V instructions a MIPS instruction of
+    which ~30 in C): the emulated D-cache's tag and data side by side (one
+    P4 line an access, not two), the C side's instructions, the code's
+    fetches (hot paths dense), the call into a routine, the loads' and
     stores' routines (SW waits on the emulated RAM's own PSRAM writes),
     the dispatcher (a play's
     turns on the Tab5: out of time 43,000, interpreted 26,000, JR misses

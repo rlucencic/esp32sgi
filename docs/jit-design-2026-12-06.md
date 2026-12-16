@@ -1692,6 +1692,56 @@ go in the memory: the code's fetches (L1 and L2 misses), the emulated
 RAM's streams through the L2 the code needs too, the D-cache model's
 arrays.
 
+## Where the burst's clocks go (2026-12-16)
+
+The measurement build (`SGI_DSPPATH=1`) now also reads the P4's cache
+counters (soc/cache_reg.h: L1 ICache0 and ICache1, the L1 DCache's buses
+0 and 1, the L2's four, each read and cleared every 100 ms: they stop at
+0xFFFFFFFF, they don't wrap) and core 1's `minstret` and `cycle` at its
+DSP syncs (`DSPPM` lines), and its console's `Q` (before Start) times a
+chain of loads on core 1 through 64-byte lines in random order:
+
+| where the line is | clocks a load |
+|---|---|
+| the L1 (8, 48 KB) | 3.0 |
+| the L2 (128, 256 KB) | 11.0-11.5 |
+| PSRAM (512 KB) | 207-233 (a store ~215-294: the line read first) |
+
+The same runs read the counters: core 1's loads count on the DCache's
+bus 1 and its fetches on ICache1; an access's "miss" counter grows by
+the clocks it waits (8 a load at 128 KB, ~203 at 512 KB, ~98% of the
+run's clocks), its "rd" counter by the lines read from the next level.
+
+**The burst** (0.7-1.0 s after the command, eight plays; the machine at
+14% of real time, 2.65 M MIPS instructions a second), core 1's 360 M
+clocks a second:
+
+| | clocks a second | share | a MIPS instruction |
+|---|---|---|---|
+| fetches waiting (ICache1's "miss") | 78 M | 22% | 0.68 lines read from the L2, 0.09 of them from PSRAM |
+| data waiting (bus 1's "miss") | 89 M | 25% | 0.94 lines read, 0.09 from PSRAM; 0.71 written back |
+| ... of all that, the L2 waiting on PSRAM | 53 M | 15% | |
+| ... the L1's misses the L2 served | 114 M | 32% | ~25-30 clocks each (11 at rest: both cores and the display share it) |
+| instructions (140 M a second, 0.39 a clock) | ~193 M | 54% | ~53 RISC-V instructions |
+
+So: (1) the misses the L2 serves cost twice what PSRAM does; (2) core 1
+reads a data line into its L1 for every MIPS instruction, two for each of
+its loads and stores (0.46 a MIPS instruction), though most of those
+touch a word next to the last one: the emulated D-cache's tag and data
+arrays (32 KB each, two lines for one access) are as large as the P4's
+whole L1 DCache (64 KB, both cores'); (3) ~53 RISC-V instructions a MIPS
+instruction on core 1, of which the translated code and its routines
+are ~20-25 (the host's count): the rest is C (the dispatcher, the
+interpreter, the C helpers, the DSP syncs). Samples don't gather on a
+line's first instruction (4.5-7%, 6.25% even): the fetch waits aren't
+visible that way. At rest (the desktop idle, 92% of real time) the same
+counts a MIPS instruction: 0.92 fetch lines, 0.60 data lines.
+
+What could pay, by these counts: the emulated D-cache's tag and data
+side by side (one line an access instead of two; or smaller tags); the C
+side's instructions (where its ~30 a MIPS instruction go); the code's
+fetches (a block's hot path dense, its exits and stubs apart).
+
 ## Where it stands (2026-12-13; item 1 2026-12-15)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep

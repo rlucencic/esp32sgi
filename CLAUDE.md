@@ -109,8 +109,13 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   task: the console answers late while core 0 is busy), the next ones
   dump them as `DSPPT`/`DSPPC`/`DSPPW` lines (esp32emu's
   `dsp56k_pathstat_t`, core 1's waits at its DSP syncs, the MIPS's
-  instructions and clock, the speaker's made-up frames); sgi_host
-  built with `-DDSP56K_PATHSTAT` prints `DSPPATH` with SGI_DSPLOG.
+  instructions and clock, the speaker's made-up frames; since 2026-12-16
+  `DSPPM` lines: core 1's instructions retired and clocks, the P4's L1
+  and L2 cache counters, read and cleared each 100 ms: "miss" counts the
+  clocks a miss waits, "rd" the lines read); sgi_host built with
+  `-DDSP56K_PATHSTAT` prints `DSPPATH` with SGI_DSPLOG. Its console's `Q`
+  (before Start) times loads through the L1, the L2 and PSRAM on core 1
+  (3, ~11, ~210 clocks) and shows which cache counters count them.
 - Tests: `make -C components/sgi/test test` (prom_test; chips_test: the
   8254, DP8573A, 93CS56, WD33C93A (alone and as an initiator on esp32emu's
   SCSI targets); machine_test: test PROMs `t_*.S` (t_scsi: HPC1.5's SCSI
