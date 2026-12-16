@@ -1700,7 +1700,20 @@ bool ip12_dsp_work(ip12_t *m)
         return false;
     }
     m->hd.w_running = true;
+#if defined(DSP56K_PATHSTAT) && defined(__riscv)
+    uint32_t i0, c0;
+    __asm__ volatile("csrr %0, minstret" : "=r"(i0));
+    __asm__ volatile("csrr %0, cycle" : "=r"(c0));
+#endif
     dsp_run_to(m, m->hd.w_target);
+#if defined(DSP56K_PATHSTAT) && defined(__riscv)
+    uint32_t i1, c1;
+    __asm__ volatile("csrr %0, minstret" : "=r"(i1));
+    __asm__ volatile("csrr %0, cycle" : "=r"(c1));
+    m->hd.w_calls++;
+    m->hd.w_clk += (uint32_t)(c1 - c0);
+    m->hd.w_insns += (uint32_t)(i1 - i0);
+#endif
     m->hd.w_running = false;
     __atomic_store_n(&m->hd.w_state, W_DONE, __ATOMIC_RELEASE);
     return true;

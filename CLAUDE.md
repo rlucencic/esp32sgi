@@ -114,7 +114,10 @@ bash -c '. ~/.espressif/tools/activate_idf_v5.5.6.sh >/dev/null 2>&1; \
   instructions and clock, the speaker's made-up frames; since 2026-12-16
   `DSPPM` lines: core 1's instructions retired and clocks, the P4's L1
   and L2 cache counters, read and cleared each 100 ms: "miss" counts the
-  clocks a miss waits, "rd" the lines read); sgi_host built with
+  clocks a miss waits, "rd" the lines read; and `DSPPH` lines: the runs
+  posted, core 1's joins at the periodic sync and at its accesses,
+  `ip12_dsp_work()`'s runs on core 0 with their P4 clocks and
+  instructions retired, the DSP task's wakes); sgi_host built with
   `-DDSP56K_PATHSTAT` prints `DSPPATH` with SGI_DSPLOG. Its console's `Q`
   (before Start) times loads through the L1, the L2 and PSRAM on core 1
   (3, ~11, ~210 clocks) and shows which cache counters count them.

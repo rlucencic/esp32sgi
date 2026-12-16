@@ -195,6 +195,8 @@ typedef struct ip12 {
         uint64_t c1_insns, c1_cycles;   /* (... the CPU's core's instructions retired and clocks, at its DSP
                                            syncs: the Tab5's core 1) */
         uint32_t c1_last[2];
+        uint64_t w_calls, w_clk, w_insns;   /* (... the DSP's core's runs posted to it, their clocks and
+                                               instructions retired: the Tab5's core 0) */
 #endif
     } hd;
     uint8_t mdac[4];                /* the headphone gain MDACs (0xD30-0xD3F; the DSP's Y:$FFFC-$FFFF) */

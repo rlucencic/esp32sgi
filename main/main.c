@@ -105,6 +105,9 @@ static void *internal_first(size_t bytes, bool *internal)
 
 static TaskHandle_t s_dsp_task;
 static volatile uint32_t s_dsp_sleeping;
+#ifdef DSP56K_PATHSTAT
+static volatile uint32_t s_dsp_wakes;                   /* (a measurement build: the task's wakes from a block) */
+#endif
 
 static void dsp_task(void *arg)
 {
@@ -122,6 +125,9 @@ static void dsp_task(void *arg)
             __atomic_store_n(&s_dsp_sleeping, 1, __ATOMIC_SEQ_CST);
             if (!(s_mach && ip12_dsp_pending(s_mach))) {
                 ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#ifdef DSP56K_PATHSTAT
+                s_dsp_wakes++;
+#endif
             }
             __atomic_store_n(&s_dsp_sleeping, 0, __ATOMIC_SEQ_CST);
             slept = esp_timer_get_time();
@@ -1077,6 +1083,9 @@ typedef struct {
     uint64_t insns, cpu_clk;                            /* the MIPS's instructions and clock */
     uint64_t c1_insns, c1_cycles;                       /* core 1's instructions retired and clocks */
     uint64_t cc[PS_CC_N];                               /* the cache counters */
+    uint64_t posts, joins[2], w_calls, w_clk, w_insns;  /* the handover: runs posted, joined (periodic, other),
+                                                           run on core 0 with its clocks and instructions */
+    uint32_t wakes;                                     /* the DSP task's wakes from a block */
 } ps_snap_t;
 static ps_snap_t *s_ps_ring;
 static volatile uint32_t s_ps_n;
@@ -1098,7 +1107,14 @@ static void ps_tick(void *arg)
         e->cpu_clk = s_mach->cpu.clk;
         e->c1_insns = s_mach->hd.c1_insns;
         e->c1_cycles = s_mach->hd.c1_cycles;
+        e->posts = s_mach->hd.posts;
+        e->joins[0] = s_mach->hd.joins[0];
+        e->joins[1] = s_mach->hd.joins[1];
+        e->w_calls = s_mach->hd.w_calls;
+        e->w_clk = s_mach->hd.w_clk;
+        e->w_insns = s_mach->hd.w_insns;
     }
+    e->wakes = s_dsp_wakes;
     ps_cache_read(e->cc);
     s_ps_n++;
 }
@@ -1146,6 +1162,12 @@ static void ps_dump(void)
                            (unsigned long long)e->wait_clk[0], (unsigned long long)e->wait_clk[1],
                            (unsigned long long)e->insns, (unsigned long long)e->cpu_clk,
                            (unsigned long long)p->fast, (unsigned long long)p->masked);
+        /* DSPPH: the handover (runs posted, joined periodic and other, run on core 0 with its clocks and
+           instructions retired, the task's wakes from a block) */
+        emu_console_printf("DSPPH %lld %llu %llu %llu %llu %llu %llu %u\n", (long long)e->us,
+                           (unsigned long long)e->posts, (unsigned long long)e->joins[0],
+                           (unsigned long long)e->joins[1], (unsigned long long)e->w_calls,
+                           (unsigned long long)e->w_clk, (unsigned long long)e->w_insns, (unsigned)e->wakes);
         /* DSPPM: core 1's instructions and clocks, then the cache counters (s_ps_cc_reg's order), a few to a
            line (the console keeps 256 bytes of one) */
         emu_console_printf("DSPPM %lld c %llu %llu\n", (long long)e->us, (unsigned long long)e->c1_insns,

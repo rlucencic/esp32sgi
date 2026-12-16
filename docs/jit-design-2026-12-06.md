@@ -2040,6 +2040,67 @@ table's entry another target's 39%, the target's page not in the TLB's
 recent lookups 21%. A turn is ~400-600 P4 clocks: all JR misses are ~3
 clocks of a CPU-bound MIPS instruction's ~110 on the board.
 
+## The DSP on core 0 by path; the idle frames' vectors worked out once (2026-12-16)
+
+The measurement build (`SGI_DSPPATH=1`) counts core 0's side of the
+handover too now (`DSPPH` lines: the runs posted, the CPU's waits for
+them at the periodic sync and at its accesses, `ip12_dsp_work()`'s runs
+on core 0 with their P4 clocks and instructions retired, the DSP task's
+wakes from its block). IRIX at the desktop for 29 s, then six plays (a
+seventh met `objectserver`: left out), the DSP's P4 time on core 0 per
+emulated millisecond by path:
+
+| | at rest | a play's 0-0.6 s | steady playback (3-10 s) |
+|---|---|---|---|
+| the idle wait's frames (`idle_frames()`) | 221.5 us (42%) | 131.9 (31%) | 117.3 (24%) |
+| blocks | 106.5 | 115.1 (27%) | 138.0 |
+| words outside blocks | 73.6 | 76.1 (18%) | 92.4 |
+| other interrupts | 55.4 | 47.0 (11%) | 53.4 |
+| the dispatcher | 42.1 | 37.9 (9%) | 50.5 |
+| the run's loop, the frame callback, step() | 13.6 | 10.0 | 15.3 |
+| outside `dsp56k_run()` (the DMA, the handover) | 9.0 | 7.2 | 12.6 |
+| all (share of core 0) | 522 us (51%) | 425 (31%) | 480 (48%) |
+
+The handover is cheap: ~0.93 runs posted an emulated ms, ~1.03 runs on
+core 0, the task woken ~140 times a second, 2% of the DSP's time
+outside its run; it was left alone. Core 0 ran at an IPC of 0.67 at
+rest (0.53 at a play's start), its L1 instruction misses 18% of its
+clocks at rest. Frames: 83 an emulated ms at rest, 44 while playing
+(22.05 kHz), 89-90% of them at the idle wait, ~1,085 P4 clocks each at
+rest and ~1,200 at a play's start. In a play's first 0.6 s core 1
+waits at its DSP syncs 17% of real time (the machine at 73% of real
+time): a DSP twice as fast there would take ~50 ms off a play, ~half
+those waits.
+
+The idle frame's cost: `D`'s idle load (the plain build) ran 182
+RISC-V instructions a DSP instruction, ~730 a frame, ~850 P4 clocks a
+word; sampled by line, the two fast interrupts 65% of it, the requests
+12%, the frame callback's chain 14%, the wait's tail 7%, spread evenly
+with no hot spot. esp32emu's `idle_frames()` now works each vector's
+two words out once a call (`idle_vec_t`: the page, the words, the
+level, the fields; checked against the words at each interrupt, made
+again when they differ, dropped when the levels change), with the
+SSI's data register by its own code and the second word by its form:
+exact (esp32emu's tests, runcheck's 5,000 programs both ways, eight
+plants caught once runcheck had cases for a vector rewriting itself and
+a second word storing or loading its own Rn; sgi_host's IRIX playback
+old against new, three plays over 182 s: the same WAV to the byte, the
+same MIPS and DSP instruction counts). On the Tab5: `D` 182 -> 170
+instructions a DSP instruction (two flashes each), an idle frame 1,085
+-> 1,018 P4 clocks at rest and 1,201 -> 1,142 at a play's start, the
+DSP 522 -> 496 us an emulated ms at rest (core 0 51 -> 48%) and 425 ->
+418 at a play's start: ~2% of the DSP's time there, within the plays'
+spread (a play's made-up sound 132, 130, 101, 116, 63, 73 ms before;
+64, 45, 61, 62, 45 after, and a 765 ms one most likely `objectserver`).
+
+What's left for the DSP: the idle frame rewritten whole (the state in
+locals, the requests' look and the callback trimmed: ~300 instructions
+a frame instead of ~680, an estimated 15-20 ms a play, core 0 at rest
+~51 -> ~40%); hdsp.lod's own code in the translator (bus accesses from
+blocks: the words outside blocks, 18%; blocks across JSR, RTS and Jcc:
+the dispatcher, 9%). The MIPS's own work is still the larger part of a
+play's made-up sound.
+
 ## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
 **Done**, each exact against the interpreter (jit_test; IRIX in lockstep
@@ -2076,6 +2137,7 @@ with `SGI_JITEXACT`):
 | A block's pages by base register (again) | 12-16 | a block's later loads and stores through one register use its first's page: core 1 in the blocks and routines 9% less, a play's burst 3.10 -> 3.24-3.31 M instructions a second, its made-up sound a median of 141 -> 103-109 ms |
 | The emulated RAM in host-order words | 12-16 | no byte swap in the loads' and stores' routines or the refills: the host's RISC-V instructions 20.2 -> 17.9 a MIPS instruction; on the Tab5 a csh loop ~5% faster, a play's made-up sound a median of 98 -> 80-85 ms |
 | The JR table 4,096 entries | 12-16 | the dispatcher's turns in a csh loop on the Tab5 13.0 -> 10.4 per 1,000 MIPS instructions, the loop ~3% faster |
+| The idle frames' vectors worked out once (esp32emu) | 12-16 | core 0 counted by path (the handover cheap; frames 42% of the DSP at rest, 31% at a play's start); `D` 182 -> 170 RISC-V instructions a DSP instruction, core 0's DSP share at rest 51 -> 48%, a play's start ~2% of the DSP |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~146-160 s now (~156-172 s before the caches'
@@ -2195,4 +2257,10 @@ board waits on: the routines the blocks call and the code they run are.
    of the frames come to the idle wait; `idle_frames()` takes them
    there, ~1,430 -> ~1,110 P4 clocks a frame. Left: the dispatcher's
    blocks of ~6 instructions (`jit_run` ~8% of core 0) and the words
-   outside blocks.
+   outside blocks. Counted by path on 2026-12-16 ("The DSP on core 0 by
+   path", above): at a play's start the frames 31% of the DSP, blocks
+   27%, words outside blocks 18%, other interrupts 11%, the dispatcher
+   9%; the handover cheap. The vectors' words worked out once took an
+   idle frame 7% cheaper; next, in that order: the idle frame rewritten
+   whole (~15-20 ms a play estimated), bus accesses from blocks, blocks
+   across JSR/RTS/Jcc.

@@ -906,6 +906,30 @@ Left in phase 6 (graphics):
     M instructions a second and its made-up sound a median of 201-218
     -> 144 ms (three boots, old-new-old, 16 plays each: eight plays a
     build had hidden it in their spread).
+  - [x] The DSP on core 0 by path; the idle frames' vectors worked out
+    once (2026-12-16, esp32emu; docs/jit-design-2026-12-06.md, "The DSP
+    on core 0 by path"): the measurement build's `DSPPH` lines count the
+    handover on core 0 too. It is cheap (2% of the DSP's time, ~140
+    wakes a second); the DSP takes 522 us of core 0 an emulated ms at
+    rest (51%: the idle wait's frames 42%) and 425 at a play's start
+    (frames 31%, blocks 27%, words outside blocks 18%, other interrupts
+    11%, the dispatcher 9%), core 1 waiting at its syncs 17% of real time
+    there: a DSP twice as fast would save ~50 ms a play. `idle_frames()`
+    now works each vector's words out once a call: exact (runcheck with
+    new cases, eight plants caught, sgi_host's IRIX playback the same WAV
+    to the byte), `D` 182 -> 170 RISC-V instructions a DSP instruction,
+    an idle frame 1,085 -> 1,018 P4 clocks at rest, core 0 51 -> 48% at
+    rest, ~2% of the DSP at a play's start: the made-up sound within its
+    spread.
+  - [ ] The DSP, next (docs/jit-design-2026-12-06.md, "The DSP on core 0
+    by path", in that order): the idle frame rewritten whole (its state
+    in locals, the requests' look and the callback trimmed: ~680 -> ~300
+    RISC-V instructions a frame, an estimated 15-20 ms a play, core 0 at
+    rest ~51 -> ~40%); bus accesses from the DSP's blocks (the words
+    outside blocks: HPC1.5's registers at Y:$FFE0-$FFEC, 18% at a play's
+    start); blocks across JSR, RTS and Jcc (the dispatcher, 9%). Each
+    measured with the `SGI_DSPPATH=1` build (`J`'s lines at rest and
+    over plays, by path) and 16 plays a boot.
   - [ ] Next (docs/jit-design-2026-12-06.md, "Where it stands", in that
     order; for a play's made-up sound the MIPS's burst at ~0.7-1.0 s
     after the command, IRIX starting `sfplay` at ~2.5 M instructions a
