@@ -1946,7 +1946,56 @@ RISC-V instructions a MIPS instruction, ~12% (and the C's own byte
 assembly in `refill()` and the bus besides): the emulated RAM in
 host-order words would take them away, a change of the machine's RAM
 everywhere (the bus, HPC1.5's DMA, the wait check, the refills, the
-routines, the tests).
+routines, the tests). Done the same day ("The emulated RAM in host-order
+words").
+
+## The emulated RAM in host-order words (2026-12-16): kept
+
+The bus's `ram` (mips.h) and the IP12's banks now hold host-order words:
+the word at an aligned address is its value, the byte at pa the host's
+byte pa ^ 3, the halfword pa ^ 2 (a little-endian host; ip12.c refuses
+another at compile time). ip12.c's bus reads, writes, fetches and peeks
+go through `ram_get()`/`ram_put()`, its DMA (HPC1.5's SCSI, Ethernet and
+DSP channels, byte streams in the MIPS's order) through
+`ram_copy_in()`/`ram_copy_out()`, `ip12_peek_phys()` reads pa ^ 3;
+mips.c's refills and the wait check's reads take a word as it is; the
+translator's SW is one store, SB and SH one at pa ^ 3 or ^ 2, a refill
+copies its words, an uncached LW one load (`emit_bswap()` is gone);
+jit_test's and the shim's RAM the same (programs.py and diff.py through
+`shim_mem_read()`/`shim_mem_write()`).
+
+Exact: the CPU's tests (programs.py, diff.py, jit_test 3000 and 1000);
+six bugs planted in the new lanes and copies (SB's and SH's lane, an
+uncached LBU's and LH's, a refill's words shifted, the interpreter's
+refill swapped), each caught in jit_test's first cases; the machine's
+tests (machine_test's bank check read the banks as big-endian: it reads
+host-order words now). sgi_host: IRIX to 40 s in lockstep as before
+(1,018,462,919); the interpreter alone through the serial login and
+three plays to 175 s, the old build and the new: 1,733,792,144
+instructions both, the same output; the translator in exact mode
+against the interpreter over the same 175 s: 5,134,182,727 both. (The
+translated run at full speed went 3,841 M -> 2,730 M instructions,
+IRIX idling more: the arena's layout moved where chains end; the two
+checks above say it's timing.) The host's RISC-V instructions a MIPS
+instruction in that run: 17.9 (20.2 before).
+
+On the Tab5 (three boots: new, old, new; 16 plays each, then the loads):
+
+| | new (A) | old | new (C) |
+|---|---|---|---|
+| made-up sound a play (median of plays 2-16) | 85 ms | 98 ms | 80 ms |
+| real time lost in the first 1.5 s | 186 ms | 222 ms | 194 ms |
+| core 1 in the routines, ms a million MIPS instructions | 88 | 95 | 89 |
+| the csh loop: real time lost (three runs) | 5.54-5.77 s | 5.97-6.12 s | 5.60-5.98 s |
+| ... core 1's RISC-V instructions a MIPS instruction | 33.2-33.8 | 35.9-37.3 | 34.0-36.6 |
+
+The plays with it made up 46-141 ms but two (524, 1,276), without 74-157
+ms; the burst's MIPS rate came out mixed (3.07 and 3.35 M against 3.31),
+the plays' spread. About 5% on the CPU's own work and ~15% less made-up
+sound: smaller than the host's ~11% fewer instructions, the routines'
+other costs (the TLB's lookup, the D-cache, PSRAM's writes) staying.
+The boot (the plain build, one boot): xdm's login 152.9-160.0 s after
+Start, within the 146-160 s before.
 
 ## Where it stands (2026-12-13; item 1 2026-12-15 and 2026-12-16)
 
@@ -1982,6 +2031,7 @@ with `SGI_JITEXACT`):
 | The DSP's idle frames (esp32emu) | 12-14 | counted on both cores: a play's made-up sound is the first 1.2 s's lost time, mostly the MIPS's; 81-90% of the SSI's frames come to hdsp.lod's idle wait, now taken there one after another (`idle_frames()`): ~1,430 -> ~1,110 P4 clocks a frame, core 0's DSP share at rest 49 -> 46%, the made-up sound the same |
 | The caches' words side by side | 12-16 | a tag and its data in one P4 line: data lines read into the L1 0.94 -> 0.18 a MIPS instruction at a play's start, 0.60 -> 0.10 in a csh loop; CPU-bound loads on the Tab5 15-20% faster (the loop 3.5 -> 4.1 M instructions a second), xdm's login ~150 s after Start; a play's burst 2.7 -> 3.16 M instructions a second, its made-up sound a median of 201-218 -> 144 ms (16 plays a boot, old-new-old) |
 | A block's pages by base register (again) | 12-16 | a block's later loads and stores through one register use its first's page: core 1 in the blocks and routines 9% less, a play's burst 3.10 -> 3.24-3.31 M instructions a second, its made-up sound a median of 141 -> 103-109 ms |
+| The emulated RAM in host-order words | 12-16 | no byte swap in the loads' and stores' routines or the refills: the host's RISC-V instructions 20.2 -> 17.9 a MIPS instruction; on the Tab5 a csh loop ~5% faster, a play's made-up sound a median of 98 -> 80-85 ms |
 
 The Tab5, from Start to xdm's login: ~20 min with the interpreter alone
 (12-06), ~5 min (12-08), ~146-160 s now (~156-172 s before the caches'
@@ -1989,9 +2039,9 @@ words went side by side, ~165 s before COP0 went on in the chain, ~170 s before 
 215 s before the wait check's reads, ~205 s before the refills, ~199 s
 before the syncs, 187 s before the TLB's index, 182 s before the arena's
 3.5 MB; the JR table changed nothing there). A `sfplay`'s start: the
-speaker's made-up sound a median of ~0.10 s a play (2026-12-16, 16 plays
-a boot: ~0.14 s with the caches' words side by side alone, ~0.20-0.22 s
-before them), ~0.18-0.28 s with no flush in twenty plays before that
+speaker's made-up sound a median of ~0.08 s a play (2026-12-16, 16 plays
+a boot: ~0.10 s before the RAM's host-order words, ~0.14 s with the
+caches' words side by side alone, ~0.20-0.22 s before them), ~0.18-0.28 s with no flush in twenty plays before that
 (~0.26-0.34 s at 2.56 MB, ~0.5-0.75 s with the 2 MB arena before it
 filled, 0.64-0.94 s once it flushed every play; the 300 ms lead; a lead
 of up to 600 ms took off ~0.1 s on average, less than the plays vary),

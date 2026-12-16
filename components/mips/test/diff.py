@@ -52,6 +52,8 @@ for name, res, args in (
         ("shim_set_status_raw", None, [V, U32]),
         ("shim_step", I, [V]),
         ("shim_ram", ctypes.POINTER(ctypes.c_uint8), [V]),
+        ("shim_mem_write", None, [V, U32, ctypes.c_char_p, U32]),
+        ("shim_mem_read", None, [V, U32, ctypes.c_void_p, U32]),
         ("shim_disasm", ctypes.c_char_p, [U32, U32])):
     f = getattr(lib, name)
     f.restype = res
@@ -61,7 +63,12 @@ ours = lib.shim_new(0, 0, 1, 1, 0)
 lib.shim_set_status_raw(ours, 0)
 for e in range(8):                     # kuseg 0-32 KB onto physical 0-32 KB: global, valid, dirty, uncached
     lib.shim_set_tlb(ours, e, e << 12, e << 12 | 0xF00)
-mem = lib.shim_ram(ours)
+def shim_mem(t, pa, n):
+    """the shim's RAM's bytes in the MIPS's order (the RAM itself is host-order words)"""
+    buf = ctypes.create_string_buffer(n)
+    lib.shim_mem_read(t, pa, buf, n)
+    return buf.raw
+
 uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
 uc.mem_map(0, 0x100000)
 REGS = [getattr(MC, "UC_MIPS_REG_%d" % i) for i in range(32)]
@@ -153,9 +160,8 @@ for case in range(a.cases):
     data = bytes(rng.getrandbits(8) for _ in range(DATA_SIZE))
     code = insn.to_bytes(4, "big") + bytes(4)
     # ours
-    ctypes.memmove(mem, data, DATA_SIZE)
-    for k in range(8):
-        mem[CODE + k] = code[k]
+    lib.shim_mem_write(ours, 0, data, DATA_SIZE)      # (the RAM's host-order words)
+    lib.shim_mem_write(ours, CODE, code, 8)
     for r in range(1, 32):
         lib.shim_set_reg(ours, r, regs[r])
     lib.shim_set_hilo(ours, hi, lo)
@@ -193,7 +199,7 @@ for case in range(a.cases):
                          ("pc", lib.shim_get_pc(ours), uc.reg_read(MC.UC_MIPS_REG_PC))):
             if o != u:
                 diffs.append("%s %08x/%08x" % (nm, o, u))
-        od = bytes(mem[:DATA_SIZE])
+        od = shim_mem(ours, 0, DATA_SIZE)
         ud = bytes(uc.mem_read(0, DATA_SIZE))
         if od != ud:
             at = next(i for i in range(DATA_SIZE) if od[i] != ud[i])
@@ -211,7 +217,6 @@ print("%d cases (%d with an exception on both sides), %d different" % (a.cases, 
 # division by zero, invalid, an integer conversion out of range: the kernel
 # emulator's) both differ by design and the case is skipped (counted).
 fpu = lib.shim_new(0, 0, 1, 1, 1)
-fmem = lib.shim_ram(fpu)
 lib.shim_set_status_raw(fpu, 0x20000000)
 for e in range(8):
     lib.shim_set_tlb(fpu, e, e << 12, e << 12 | 0xF00)
@@ -270,16 +275,15 @@ for case in range(a.fpu_cases):
     image[0x100:0x110] = ops
     image[0x300:0x304] = fcr.to_bytes(4, "big")
     # ours
-    ctypes.memmove(fmem, bytes(image), DATA_SIZE)
-    for k, byte in enumerate(prog):
-        fmem[CODE + k] = byte
+    lib.shim_mem_write(fpu, 0, bytes(image), DATA_SIZE)
+    lib.shim_mem_write(fpu, CODE, prog, len(prog))
     lib.shim_set_pc(fpu, CODE)
     exc = -1
     for _ in range(len(prog) // 4):
         exc = lib.shim_step(fpu)
         if exc != -1:
             break
-    ours_out = bytes(fmem[0x200:0x20C])
+    ours_out = shim_mem(fpu, 0x200, 12)
     fcr_ours = int.from_bytes(ours_out[8:12], "big")
     if exc != -1 or fcr_ours & 0x20000:
         fskipped += 1

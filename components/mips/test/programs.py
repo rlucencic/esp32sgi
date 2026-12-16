@@ -75,6 +75,8 @@ for name, res, args in (
         ("shim_last_write_value", U32, [V]),
         ("shim_last_write_size", I, [V]),
         ("shim_ram", ctypes.POINTER(ctypes.c_uint8), [V]),
+        ("shim_mem_write", None, [V, U32, ctypes.c_char_p, U32]),
+        ("shim_mem_read", None, [V, U32, ctypes.c_void_p, U32]),
         ("shim_rom", ctypes.POINTER(ctypes.c_uint8), [V]),
         ("shim_reset", None, [V]),
         ("shim_fpr", U32, [V, I]),
@@ -147,19 +149,26 @@ class M:
         lib.shim_free(self.t)
 
     def load(self, code, pa):
-        mem, base = (lib.shim_rom(self.t), ROM) if pa >= ROM else (lib.shim_ram(self.t), 0)
-        for k, byte in enumerate(code):
-            mem[pa - base + k] = byte
+        if pa >= ROM:
+            mem = lib.shim_rom(self.t)
+            for k, byte in enumerate(code):
+                mem[pa - ROM + k] = byte
+        else:
+            lib.shim_mem_write(self.t, pa, bytes(code), len(code))   # (the RAM's host-order words)
+
+    def mem(self, pa, n):
+        buf = ctypes.create_string_buffer(n)
+        lib.shim_mem_read(self.t, pa, buf, n)
+        return buf.raw
 
     def word(self, pa):
-        mem = lib.shim_ram(self.t)
-        return mem[pa] << 24 | mem[pa + 1] << 16 | mem[pa + 2] << 8 | mem[pa + 3]
+        return int.from_bytes(self.mem(pa, 4), "big")
 
     def set_word(self, pa, v):
         self.load(struct.pack(">I", v & 0xFFFFFFFF), pa)
 
     def byte(self, pa):
-        return lib.shim_ram(self.t)[pa]
+        return self.mem(pa, 1)[0]
 
     def start(self, src, at=CODE, seg=KSEG1, **regs):
         self.load(assemble(src), at)
@@ -499,7 +508,7 @@ for off in range(4):
     m = M().start("swl $t0, 0($a0)\n swr $t0, 3($a0)\n", a0=KSEG1 | DATA + off, t0=0x89ABCDEF)
     m.load(bytes(8), DATA)
     m.step(2)
-    got = bytes(lib.shim_ram(m.t)[DATA:DATA + 8])
+    got = m.mem(DATA, 8)
     check("swl/swr pair at +%d" % off, got, bytes(off) + bytes.fromhex("89ABCDEF") + bytes(4 - off))
 for src, size, ok in (("sh $t0, 1($a0)", 2, False), ("sh $t0, 2($a0)", 2, True), ("sw $t0, 2($a0)", 4, False),
                       ("sb $t0, 3($a0)", 1, True)):

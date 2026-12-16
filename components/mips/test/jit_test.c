@@ -71,7 +71,8 @@ static uint32_t CODE_PA;                /* 0x11000, or 0x11F00 (across a page); 
 
 static struct {
     mips_t cpu;
-    uint8_t ram[RAM_SIZE];
+    _Alignas(4) uint8_t ram[RAM_SIZE];  /* (host-order words, as mips.h's bus `ram` wants: the byte at pa is
+                                           ram[pa ^ 3]) */
     uint32_t dev_count, dev_hash;
     uint32_t last;                      /* the memory bus's last word (as the IP12's) */
 } s;
@@ -86,7 +87,7 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
         s.cpu.clk += WAIT_RAM;
         uint32_t x = 0;
         for (int i = 0; i < size; i++) {
-            x = x << 8 | s.ram[pa + (uint32_t)i];
+            x = x << 8 | s.ram[(pa + (uint32_t)i) ^ 3];
         }
         *v = x;
         return 0;
@@ -116,7 +117,7 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
         uint32_t mask = (size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1) << sh;
         s.last = (s.last & ~mask) | ((v << sh) & mask);
         for (int i = size - 1; i >= 0; i--) {
-            s.ram[pa + (uint32_t)i] = (uint8_t)v;
+            s.ram[(pa + (uint32_t)i) ^ 3] = (uint8_t)v;
             v >>= 8;
         }
         return;
@@ -136,8 +137,7 @@ static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
     if (pa + 4 > RAM_SIZE) {
         return 1;
     }
-    pa &= ~3u;
-    *word = (uint32_t)s.ram[pa] << 24 | (uint32_t)s.ram[pa + 1] << 16 | (uint32_t)s.ram[pa + 2] << 8 | s.ram[pa + 3];
+    memcpy(word, &s.ram[pa & ~3u], 4);
     return 0;
 }
 
@@ -612,10 +612,7 @@ static void make_program(void)
 
 static void put_word(uint32_t pa, uint32_t w)
 {
-    s.ram[pa] = (uint8_t)(w >> 24);
-    s.ram[pa + 1] = (uint8_t)(w >> 16);
-    s.ram[pa + 2] = (uint8_t)(w >> 8);
-    s.ram[pa + 3] = (uint8_t)w;
+    memcpy(&s.ram[pa], &w, 4);
 }
 
 static const uint32_t s_handler[] = {

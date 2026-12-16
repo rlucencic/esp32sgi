@@ -218,8 +218,7 @@ static inline __attribute__((always_inline)) bool read_insn(const mips_t *m, rea
         }
     }
     if (rd->ram) {
-        const uint8_t *p = rd->ram + off;
-        *insn = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        memcpy(insn, rd->ram + off, 4);                 /* (host-order words: mips.h's bus `ram`) */
         return true;
     }
     return m->bus.peek(m->bus.ctx, pa, insn) == 0;

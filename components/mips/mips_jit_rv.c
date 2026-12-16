@@ -1411,9 +1411,8 @@ static void emit_clk_add(uint32_t n)
    page translated code came from (else slow), as mips.c's store() does it:
    the D-cache written through if `cached` (a word always, a byte or
    halfword merged on a hit; its data host-order words, so the lane of byte
-   k is at k ^ 3), RAM's big-endian bytes, the bus's last word (a host-order
-   word too); back to ra + 8. t0-t4 used */
-static void emit_bswap(int rd, int rs, int tmp, int mask);
+   k is at k ^ 3), RAM's host-order words (the same lanes), the bus's last
+   word (a host-order word too); back to ra + 8. t0-t4 used */
 static void emit_store_body(const mips_bus_t *bus, int size, bool cached);
 
 /* rd = the D-cache's word for the physical address in pa: s4 + ((pa << 1)
@@ -1489,22 +1488,18 @@ static void emit_store_body(const mips_bus_t *bus, int size, bool cached)
             rv_place(R, miss);
         }
     }
+    /* the RAM's host-order words (mips.h's bus `ram`): a word stored as it
+       is, a byte or halfword at its lane, pa ^ 3 or ^ 2 (the unit is
+       4-aligned: t2's low bits are pa's). Until 2026-12-16 big-endian
+       bytes: a word's bytes swapped, nine instructions */
     if (size == 4) {
-        /* one store of the word's bytes reversed (an aligned word in an
-           aligned unit): its four byte stores, into a line the P4's caches
-           often miss, stalled on each other (2026-12-10: ~5% of the Tab5's
-           core 1 at a play's start) */
-        rv_li(R, T0, 0xFF00u);
-        emit_bswap(T3, A2, T4, T0);
-        rv_sw(R, T3, 0, T2);
+        rv_sw(R, A2, 0, T2);
     } else {
-        for (int b = size - 1; b >= 0; b--) {
-            if (b == size - 1) {
-                rv_sb(R, A2, b, T2);
-            } else {
-                rv_srli(R, T3, A2, 8 * (size - 1 - b));
-                rv_sb(R, T3, b, T2);
-            }
+        rv_xori(R, T3, T2, lane);
+        if (size == 1) {
+            rv_sb(R, A2, 0, T3);
+        } else {
+            rv_sh(R, A2, 0, T3);
         }
     }
     if (bus->ram_last) {
@@ -1524,27 +1519,11 @@ static void emit_store_body(const mips_bus_t *bus, int size, bool cached)
     rv_jalr(R, X0, RA, 8);
 }
 
-/* rd = the word in rs with its bytes reversed (RAM's big-endian bytes b0-b3
-   read as a little-endian word: b0 << 24 | b1 << 16 | b2 << 8 | b3); mask
-   holds 0xFF00, tmp is used; rd differs from rs and tmp */
-static void emit_bswap(int rd, int rs, int tmp, int mask)
-{
-    rv_slli(R, rd, rs, 24);
-    rv_srli(R, tmp, rs, 24);
-    rv_or(R, rd, rd, tmp);
-    rv_and(R, tmp, rs, mask);
-    rv_slli(R, tmp, tmp, 8);
-    rv_or(R, rd, rd, tmp);
-    rv_srli(R, tmp, rs, 8);
-    rv_and(R, tmp, tmp, mask);
-    rv_or(R, rd, rd, tmp);
-}
-
 /* (the loads' routines) a D-cache miss at t1's physical address (cached;
    t0 its word in the cache) refilled from the bus's RAM as mips.c's refill()
    does: the block's words read into the cache (tags and host-order data),
    the bus's read wait for each added to m->clk; then on to `hit`, t0 and
-   t1 kept. Outside the bus's RAM to slow. t2-t6, a2-a5 used */
+   t1 kept. Outside the bus's RAM to slow. t2-t5, a2 used */
 static void emit_refill(const mips_t *m, int slow, int hit)
 {
     const mips_bus_t *bus = &m->bus;
@@ -1557,11 +1536,9 @@ static void emit_refill(const mips_t *m, int slow, int hit)
     rv_andi(R, T5, T1, -4 * words);                     /* (t5 its first word's tag, t4 where it goes) */
     emit_dword(T4, T5);
     rv_ori(R, T5, T5, 1);
-    rv_li(R, A5, 0xFF00);
     for (int k = 0; k < words; k++) {
-        rv_lw(R, A2, 4 * k, T2);
-        emit_bswap(A3, A2, A4, A5);
-        rv_sw(R, A3, 8 * k + 4, T4);
+        rv_lw(R, A2, 4 * k, T2);                        /* (host-order words: copied as they are) */
+        rv_sw(R, A2, 8 * k + 4, T4);
         rv_sw(R, T5, 8 * k, T4);
         if (k + 1 < words) {
             rv_addi(R, T5, T5, 4);
@@ -1574,7 +1551,7 @@ static void emit_refill(const mips_t *m, int slow, int hit)
 /* (the loads' routines) an uncached load of RAM at t1's physical address
    (aligned), as mips.c's load() through the bus: the bytes (LB and LH
    sign-extended) into a0, the bus's read wait added to m->clk; back to ra
-   + 8. Outside the bus's RAM to slow. t2, t3, a2, a4, a5 used */
+   + 8. Outside the bus's RAM to slow. t2, t3 used */
 static void emit_load_ram(const mips_t *m, int k, int slow)
 {
     const mips_bus_t *bus = &m->bus;
@@ -1583,28 +1560,26 @@ static void emit_load_ram(const mips_t *m, int k, int slow)
     rv_slli(R, T3, T1, sh);
     rv_srli(R, T3, T3, sh);
     rv_add(R, T2, T2, T3);
-    switch (k) {
+    switch (k) {                                        /* (host-order words: a byte at pa ^ 3, a halfword ^ 2) */
     case RL_LW:
-        rv_lw(R, A2, 0, T2);
-        rv_li(R, A5, 0xFF00);
-        emit_bswap(A0, A2, A4, A5);
+        rv_lw(R, A0, 0, T2);
         break;
     case RL_LH:
     case RL_LHU:
+        rv_xori(R, T3, T2, 2);
         if (k == RL_LH) {
-            rv_lb(R, A0, 0, T2);
+            rv_lh(R, A0, 0, T3);
         } else {
-            rv_lbu(R, A0, 0, T2);
+            rv_lhu(R, A0, 0, T3);
         }
-        rv_lbu(R, A2, 1, T2);
-        rv_slli(R, A0, A0, 8);
-        rv_or(R, A0, A0, A2);
         break;
     case RL_LB:
-        rv_lb(R, A0, 0, T2);
+        rv_xori(R, T3, T2, 3);
+        rv_lb(R, A0, 0, T3);
         break;
     default:
-        rv_lbu(R, A0, 0, T2);
+        rv_xori(R, T3, T2, 3);
+        rv_lbu(R, A0, 0, T3);
         break;
     }
     emit_clk_add(bus->ram_read_wait);

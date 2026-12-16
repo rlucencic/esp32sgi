@@ -114,9 +114,12 @@ typedef struct {
     int (*peek)(void *ctx, uint32_t pa, uint32_t *word);
     /* Optional (the translator's stores, MIPS_JIT builds; the wait-loop
        skip's instruction reads, which take it for the memory peek reads):
-       plain RAM as big-endian bytes in units of 1 << ram_shift bytes from
-       physical 0, ram[pa >> ram_shift] (ram_units of them; NULL: not RAM)
-       plus pa's offset in its unit. A store there must be just that: no wait states
+       plain RAM as host-order words in units of 1 << ram_shift bytes from
+       physical 0, ram[pa >> ram_shift] (ram_units of them, 4-aligned;
+       NULL: not RAM) plus pa's offset in its unit: the word at an aligned
+       pa is its value, the byte at pa the host's byte pa ^ 3, the halfword
+       the host's halfword pa ^ 2 (a little-endian host; big-endian bytes
+       until 2026-12-16). A store there must be just that: no wait states
        (the R3000's write buffer) and no side effect but, if ram_last is set,
        the store's bytes merged into *ram_last as into a word at pa (the
        IP12's memory bus keeps the last word written). The machine may change

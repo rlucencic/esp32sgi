@@ -232,10 +232,12 @@ static bool run(const char *dir, const char *name)
     return s_done && !failed;
 }
 
+/* (the banks' host-order words: ip12.h's bank_ram) */
 static uint32_t bank_word(int bank, uint32_t off)
 {
-    const uint8_t *p = s_bank[bank] + off;
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    uint32_t w;
+    memcpy(&w, s_bank[bank] + off, 4);
+    return w;
 }
 
 /* The real boot PROM, if it's there: the menu after its diagnostics, the

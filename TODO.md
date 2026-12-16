@@ -875,6 +875,16 @@ Left in phase 6 (graphics):
     play's made-up sound a median of 141 -> 103-109 ms, its burst 3.10 ->
     3.24-3.31 M instructions a second, the blocks and routines 9% less: kept
     (`SGI_JITNOMEMO` in sgi_host to compare).
+  - [x] The emulated RAM in host-order words (2026-12-16;
+    docs/jit-design-2026-12-06.md, "What the RISC-V instructions are"
+    and "The emulated RAM in host-order words"): registers kept in a
+    block, counted first on the host, would have saved ~3% of the RISC-V
+    instructions; the byte swaps of the RAM's big-endian words (every SW,
+    every refill's eight words) were ~12%. The RAM now holds host-order
+    words (the byte at pa is the host's pa ^ 3): exact (six plants
+    caught, IRIX's interpreter run the same old and new to 175 s with
+    plays, the translator in lockstep with it there); on the Tab5 a csh
+    loop ~5% faster, a play's made-up sound a median of 98 -> 80-85 ms.
   - [x] The caches' words side by side (2026-12-16; docs/jit-design-2026-12-06.md,
     "Where the burst's clocks go" and "The caches' words side by side"):
     the P4's cache counters (the measurement build's `DSPPM` lines, its

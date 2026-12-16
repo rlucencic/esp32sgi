@@ -548,8 +548,8 @@ static bool refill(mips_t *m, mips_cache_t *c, uint32_t pa, bool fetch, uint32_t
         if (u) {
             const uint8_t *p = u + (base & ((1u << bus->ram_shift) - 1));
             for (uint32_t k = 0; k < c->block; k++, p += 4) {
-                uint32_t a = base + 4 * k;
-                uint32_t w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+                uint32_t a = base + 4 * k, w;
+                memcpy(&w, p, 4);                       /* (host-order words: mips.h's bus `ram`) */
                 uint32_t i = (a >> 2) & c->mask;
                 c->w[i].tag = a | 1;
                 c->w[i].data = w;

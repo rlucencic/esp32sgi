@@ -154,6 +154,86 @@ static inline void be_put(uint8_t *p, int size, uint32_t v)
     }
 }
 
+/* The RAM's bytes (ip12.h's bank_ram, the CPU's bus `ram`): host-order
+ * words, the word at an aligned address its value, so the byte at pa is
+ * the host's byte pa ^ 3 and the halfword the host's halfword pa ^ 2 (a
+ * little-endian host: the P4, the PCs). Since 2026-12-16 (big-endian
+ * bytes before: the translator's loads and stores swapped every word's
+ * bytes, ~12% of its RISC-V instructions). u: the unit's bytes, off: pa's
+ * offset there */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "the RAM's host-order words want a little-endian host"
+#endif
+static inline uint32_t ram_get(const uint8_t *u, uint32_t off, int size)
+{
+    if (size == 4 && !(off & 3)) {
+        uint32_t w;
+        memcpy(&w, u + off, 4);
+        return w;
+    }
+    if (size == 2 && !(off & 1)) {
+        uint16_t h;
+        memcpy(&h, u + (off ^ 2), 2);
+        return h;
+    }
+    uint32_t v = 0;
+    for (int k = 0; k < size; k++) {
+        v = v << 8 | u[(off + (uint32_t)k) ^ 3];
+    }
+    return v;
+}
+
+static inline void ram_put(uint8_t *u, uint32_t off, int size, uint32_t v)
+{
+    if (size == 4 && !(off & 3)) {
+        memcpy(u + off, &v, 4);
+        return;
+    }
+    if (size == 2 && !(off & 1)) {
+        uint16_t h = (uint16_t)v;
+        memcpy(u + (off ^ 2), &h, 2);
+        return;
+    }
+    for (int k = size - 1; k >= 0; k--) {
+        u[(off + (uint32_t)k) ^ 3] = (uint8_t)v;
+        v >>= 8;
+    }
+}
+
+/* n bytes between a byte stream (a DMA channel's, in the MIPS's address
+ * order) and the RAM at off */
+static void ram_copy_in(uint8_t *u, uint32_t off, const uint8_t *buf, uint32_t n)
+{
+    for (; n && (off & 3); n--, off++) {
+        u[off ^ 3] = *buf++;
+    }
+    for (; n >= 4; n -= 4, off += 4, buf += 4) {
+        uint32_t w = (uint32_t)buf[0] << 24 | (uint32_t)buf[1] << 16 | (uint32_t)buf[2] << 8 | buf[3];
+        memcpy(u + off, &w, 4);
+    }
+    for (; n; n--, off++) {
+        u[off ^ 3] = *buf++;
+    }
+}
+
+static void ram_copy_out(uint8_t *buf, const uint8_t *u, uint32_t off, uint32_t n)
+{
+    for (; n && (off & 3); n--, off++) {
+        *buf++ = u[off ^ 3];
+    }
+    for (; n >= 4; n -= 4, off += 4, buf += 4) {
+        uint32_t w;
+        memcpy(&w, u + off, 4);
+        buf[0] = (uint8_t)(w >> 24);
+        buf[1] = (uint8_t)(w >> 16);
+        buf[2] = (uint8_t)(w >> 8);
+        buf[3] = (uint8_t)w;
+    }
+    for (; n; n--, off++) {
+        *buf++ = u[off ^ 3];
+    }
+}
+
 /* ---- Interrupts: Int0 the FPU's (the CPU's own), Int1 INT2's local 0,
  * Int2 local 1, Int3 the 8254's timer 0, Int4 timer 1, Int5 the PIC's bus
  * error (docs/hardware.md) ---- */
@@ -632,7 +712,7 @@ static void dma_copy_x(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to
         uint8_t *p = pa < 0x10000000u ? m->unit[pa >> 22] : NULL;
         if (p) {
             if (to_memory) {
-                memcpy(p + off, buf, k);
+                ram_copy_in(p, off, buf, k);
                 if (!defer) {
                     mips_jit_invalidate(&m->cpu, pa, k);    /* (translated code there goes) */
                 } else {
@@ -644,7 +724,7 @@ static void dma_copy_x(ip12_t *m, uint32_t pa, uint8_t *buf, uint32_t n, bool to
                     }
                 }
             } else {
-                memcpy(buf, p + off, k);
+                ram_copy_out(buf, p, off, k);
             }
         } else {
             note(m, DEV_SCSI_DMA_NOWHERE, pa, to_memory);
@@ -2046,7 +2126,7 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
             m->cpu.clk += WAIT_RAM;
-            *v = be_get(p + (pa & 0x3FFFFF), size);
+            *v = ram_get(p, pa & 0x3FFFFF, size);
             return 0;
         }
         if (m->unit_kind[pa >> 22] == IP12_UNIT_EMPTY) {
@@ -2069,7 +2149,7 @@ static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
             m->cpu.clk += WAIT_RAM;
-            *insn = be_get(p + (pa & 0x3FFFFF), 4);
+            *insn = ram_get(p, pa & 0x3FFFFC, 4);
             return 0;
         }
     } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
@@ -2086,7 +2166,7 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
     if (pa < 0x10000000u) {
         uint8_t *p = m->unit[pa >> 22];
         if (p) {
-            be_put(p + (pa & 0x3FFFFF), size, v);
+            ram_put(p, pa & 0x3FFFFF, size, v);
             m->floating = lanes_put(m->floating, pa, size, v);
             return;
         }
@@ -2105,7 +2185,7 @@ static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
-            *word = be_get(p + (pa & 0x3FFFFCu), 4);
+            *word = ram_get(p, pa & 0x3FFFFCu, 4);
             return 0;
         }
     } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
@@ -2329,7 +2409,7 @@ int ip12_peek_phys(const ip12_t *m, uint32_t pa)
 {
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
-        return p ? p[pa & 0x3FFFFF] : -1;
+        return p ? p[(pa & 0x3FFFFF) ^ 3] : -1;
     }
     if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
         return m->cfg.prom[pa - 0x1FC00000u];

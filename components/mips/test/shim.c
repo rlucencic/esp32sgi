@@ -16,8 +16,9 @@
 
 typedef struct {
     mips_t cpu;
-    uint8_t ram[RAM_SIZE];
-    uint8_t rom[ROM_SIZE];
+    _Alignas(4) uint8_t ram[RAM_SIZE];  /* host-order words, as mips.h's bus `ram` wants: the byte at pa is
+                                           ram[pa ^ 3] (shim_mem_read/write() for the tests) */
+    uint8_t rom[ROM_SIZE];              /* big-endian bytes */
     uint64_t fetches, reads, writes, bad_writes;
     uint32_t last_write_pa, last_write_value;
     int last_write_size;
@@ -26,10 +27,12 @@ typedef struct {
     uint8_t *units[1];                  /* the RAM as the bus's `ram` (the wait-loop skip reads code there) */
 } shim_t;
 
+/* The byte at pa (RAM: its host-order word's, pa ^ 3), if size bytes from
+   pa are there */
 static uint8_t *where(shim_t *t, uint32_t pa, int size)
 {
     if (pa < RAM_SIZE && pa + (uint32_t)size <= RAM_SIZE) {
-        return &t->ram[pa];
+        return &t->ram[pa ^ 3];
     }
     if (pa >= ROM_BASE && pa - ROM_BASE < ROM_SIZE && pa - ROM_BASE + (uint32_t)size <= ROM_SIZE) {
         return &t->rom[pa - ROM_BASE];
@@ -42,13 +45,12 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
     shim_t *t = ctx;
     t->reads++;
     t->cpu.clk += t->wait;
-    uint8_t *p = where(t, pa, size);
-    if (!p) {
+    if (!where(t, pa, size)) {
         return 1;
     }
     uint32_t x = 0;
     for (int i = 0; i < size; i++) {
-        x = x << 8 | p[i];
+        x = x << 8 | *where(t, pa + (uint32_t)i, 1);
     }
     *v = x;
     return 0;
@@ -62,13 +64,12 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
     t->last_write_pa = pa;
     t->last_write_value = v;
     t->last_write_size = size;
-    uint8_t *p = where(t, pa, size);
-    if (!p) {
+    if (!where(t, pa, size)) {
         t->bad_writes++;
         return;
     }
     for (int i = size - 1; i >= 0; i--) {
-        p[i] = (uint8_t)v;
+        *where(t, pa + (uint32_t)i, 1) = (uint8_t)v;
         v >>= 8;
     }
 }
@@ -85,11 +86,15 @@ static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
 static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
 {
     shim_t *t = ctx;
-    uint8_t *p = where(t, pa & ~3u, 4);
-    if (!p) {
+    pa &= ~3u;
+    if (!where(t, pa, 4)) {
         return 1;
     }
-    *word = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    uint32_t x = 0;
+    for (int i = 0; i < 4; i++) {
+        x = x << 8 | *where(t, pa + (uint32_t)i, 1);
+    }
+    *word = x;
     return 0;
 }
 
@@ -146,6 +151,15 @@ uint32_t shim_last_write_pa(shim_t *t) { return t->last_write_pa; }
 uint32_t shim_last_write_value(shim_t *t) { return t->last_write_value; }
 int shim_last_write_size(shim_t *t) { return t->last_write_size; }
 uint8_t *shim_ram(shim_t *t) { return t->ram; }
+/* The RAM's bytes in the MIPS's order (the RAM itself is host-order words) */
+void shim_mem_write(shim_t *t, uint32_t pa, const uint8_t *buf, uint32_t n)
+{
+    for (uint32_t i = 0; i < n && pa + i < RAM_SIZE; i++) t->ram[(pa + i) ^ 3] = buf[i];
+}
+void shim_mem_read(shim_t *t, uint32_t pa, uint8_t *buf, uint32_t n)
+{
+    for (uint32_t i = 0; i < n && pa + i < RAM_SIZE; i++) buf[i] = t->ram[(pa + i) ^ 3];
+}
 uint8_t *shim_rom(shim_t *t) { return t->rom; }
 void shim_reset(shim_t *t) { mips_reset(&t->cpu); }
 uint32_t shim_fpr(shim_t *t, int r) { return t->cpu.fpr[r & 31]; }
