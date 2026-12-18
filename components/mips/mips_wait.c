@@ -286,7 +286,7 @@ static int quiet(mips_t *m, mips_wait_t *W, int why)
 {
     W->no[why]++;
     uint32_t tag = stretch(m->pc);
-    __typeof__(W->quiet[0]) *q = &W->quiet[slot(tag)];
+    struct mips_quiet *q = &W->quiet[slot(tag)];
     if (q->tag != tag || !q->len) {
         q->tag = tag;
         q->len = MIPS_WAIT_QUIET_MIN;

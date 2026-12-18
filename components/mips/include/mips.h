@@ -172,7 +172,7 @@ typedef struct {
     bool dead;                          /* it isn't a wait loop (its code does more) */
     uint32_t near;                      /* the PC the last check saw (checks only while the CPU stays near) */
     uint32_t words[MIPS_WAIT_MAX];      /* its instructions */
-    struct {
+    struct mips_quiet {
         uint64_t until;                 /* no checks in the stretch before this clock (its last found no wait) */
         uint32_t tag, len;              /* PC >> 7 + 1 (0: none); the next quiet's length */
     } quiet[MIPS_WAIT_QUIETS];
