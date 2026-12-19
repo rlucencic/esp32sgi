@@ -385,12 +385,24 @@ static void test_wd(void)
     wd33c93_sync(&w, 100200);
     CHECK("WD: INT at the timeout", wd33c93_read(&w, 0, 100200) & 0x80, 0x80);
     CHECK("WD: status 0x42", wd_reg(&w, 0x17, 100200), 0x42);
-    /* a command while INT is pending: LCI; an initiator's command disconnected: 0x40 */
+    /* a command while INT is pending: LCI (Reset excepted, below); an
+       initiator's command disconnected: 0x40 */
     wd_set(&w, 0x18, 0x04, 100300);
     wd33c93_sync(&w, 100400);
-    wd_set(&w, 0x18, 0x00, 100400);
+    wd_set(&w, 0x18, 0x07, 100400);
     CHECK("WD: a command while INT is set: LCI", wd33c93_read(&w, 0, 100400) & 0x40, 0x40);
     CHECK("WD: Disconnect while disconnected: 0x40", wd_reg(&w, 0x17, 100400), 0x40);
+    /* Reset over a pending interrupt: taken, that interrupt cleared, its own
+       at the end (Acorn's SCSI card's driver after the hardware reset) */
+    wd33c93_reset(&w, 100410);
+    wd33c93_sync(&w, 100420);
+    CHECK("WD: INT after the hardware reset", wd33c93_read(&w, 0, 100420) & 0x80, 0x80);
+    wd_set(&w, 0x00, 0x0F, 100430);
+    wd_set(&w, 0x18, 0x00, 100430);
+    CHECK("WD: Reset over INT: no LCI", wd33c93_read(&w, 0, 100431) & 0x40, 0);
+    CHECK("WD: Reset over INT: INT cleared while it runs", wd33c93_read(&w, 0, 100431) & 0x80, 0);
+    wd33c93_sync(&w, 100500);
+    CHECK("WD: Reset over INT: its INT, 0x01 (EAF)", wd_reg(&w, 0x17, 100500), 0x01);
     /* Translate Address: 17 sectors, 4 heads, 100 cylinders; block 1000 */
     wd_set(&w, 0x03, 17, 100500);
     wd_set(&w, 0x04, 4, 100500);

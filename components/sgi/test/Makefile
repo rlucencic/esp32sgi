@@ -5,20 +5,22 @@
 #   machine_test  test PROMs (t_*.S, assembled by LLVM: clang's preprocessor,
 #                 llvm-mc for MIPS I, no linker: written for 0xBFC00000) run
 #                 as the IP12's boot PROM
-# The SCC and the SCSI targets are esp32emu's (../esp32emu/components/z8530,
-# components/scsi beside this repo).
+# The SCC, the SCSI targets and the WD33C93A are esp32emu's
+# (../esp32emu/components/z8530, components/scsi, components/wd33c93 beside
+# this repo).
 MIPS    := ../../mips
 SGI     := ..
 Z8530   ?= ../../../../esp32emu/components/z8530
 SCSI    ?= ../../../../esp32emu/components/scsi
+WD33C93 ?= ../../../../esp32emu/components/wd33c93
 DISKSPACE ?= ../../../../esp32emu/components/diskspace
 DSP56K  ?= ../../../../esp32emu/components/dsp56k
 BUILD   := build
 LLVM    ?= /usr/lib/llvm-18/bin
-CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(DISKSPACE)/include -I$(DSP56K)/include
-CHIPS   := $(SGI)/escc.c $(SGI)/sgikbd.c $(SGI)/lg1.c $(Z8530)/z8530.c $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(SGI)/wd33c93.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
-MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c $(DSP56K)/dsp56k.c $(DSP56K)/dsp56k_rom.c $(DSP56K)/dsp56k_dis.c
-HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(DSP56K)/include/dsp56k.h
+CFLAGS  := -O2 -g -Wall -Wextra -Wno-unused-parameter -I$(SGI)/include -I$(MIPS)/include -I$(Z8530)/include -I$(SCSI)/include -I$(WD33C93)/include -I$(DISKSPACE)/include -I$(DSP56K)/include
+CHIPS   := $(SGI)/escc.c $(SGI)/sgikbd.c $(SGI)/lg1.c $(Z8530)/z8530.c $(SGI)/pit8254.c $(SGI)/dp8573.c $(SGI)/eeprom93cs56.c $(WD33C93)/wd33c93.c $(SCSI)/scsi.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c
+MACHINE := $(wildcard $(SGI)/*.c) $(MIPS)/mips.c $(MIPS)/mips_wait.c $(MIPS)/mips_fpu.c $(MIPS)/mips_dis.c $(Z8530)/z8530.c $(SCSI)/scsi.c $(WD33C93)/wd33c93.c $(DISKSPACE)/unix.c $(DISKSPACE)/fat.c $(DSP56K)/dsp56k.c $(DSP56K)/dsp56k_rom.c $(DSP56K)/dsp56k_dis.c
+HDRS    := $(wildcard $(SGI)/include/*.h) $(MIPS)/include/mips.h $(Z8530)/include/z8530.h $(SCSI)/include/scsi.h $(WD33C93)/include/wd33c93.h $(DSP56K)/include/dsp56k.h
 PROMS   := $(patsubst %.S,$(BUILD)/%.bin,$(wildcard t_*.S))
 
 all: $(BUILD)/prom_test $(BUILD)/chips_test $(BUILD)/storage_test $(BUILD)/machine_test $(PROMS)
