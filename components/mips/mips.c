@@ -635,7 +635,7 @@ static bool load(mips_t *m, uint32_t va, int size, uint32_t *out)
         return true;
     }
     if (cached && c->w) {
-        uint32_t i = (pa >> 2) & c->mask, w;
+        uint32_t i = (pa >> 2) & c->mask, w = 0;       /* (refill sets it: its block holds pa; GCC can't tell) */
         if (c->w[i].tag == ((pa & ~3u) | 1)) {
             w = c->w[i].data;
         } else if (!refill(m, c, pa, false, &w)) {

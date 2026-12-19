@@ -262,8 +262,8 @@ static uint8_t dac_read(lg1_t *g, int rs)
 #define CURSOR_DX       140
 #define CURSOR_DY       39
 
-static inline int cursor_x(const lg1_t *g) { return (g->vc1_reg[0x22] << 8 | g->vc1_reg[0x23]) - CURSOR_DX; }
-static inline int cursor_y(const lg1_t *g) { return (g->vc1_reg[0x24] << 8 | g->vc1_reg[0x25]) - CURSOR_DY; }
+static inline int cursor_x(const uint8_t *vc1) { return (vc1[0x22] << 8 | vc1[0x23]) - CURSOR_DX; }
+static inline int cursor_y(const uint8_t *vc1) { return (vc1[0x24] << 8 | vc1[0x25]) - CURSOR_DY; }
 static inline bool cursor_on(const lg1_t *g) { return (g->vc1_sysctl & 0x20) != 0; }
 
 static void rows_changed(lg1_t *g, int y0, int n)
@@ -280,7 +280,7 @@ static void cursor_moved(lg1_t *g)
     if (g->cursor_shown_y != INT32_MIN) {
         rows_changed(g, g->cursor_shown_y, 32);
     }
-    g->cursor_shown_y = cursor_on(g) ? cursor_y(g) : INT32_MIN;
+    g->cursor_shown_y = cursor_on(g) ? cursor_y(g->vc1_reg) : INT32_MIN;
     if (g->cursor_shown_y != INT32_MIN) {
         rows_changed(g, g->cursor_shown_y, 32);
     }
@@ -1687,8 +1687,8 @@ void lg1_render_line(lg1_t *g, int y, uint16_t *dst)
         }
     }
     if (v.sysctl & 0x20) {                              /* (the cursor shown: cursor_on()) */
-        int cy = y - ((v.vc1_reg[0x24] << 8 | v.vc1_reg[0x25]) - CURSOR_DY);
-        int cx0 = (v.vc1_reg[0x22] << 8 | v.vc1_reg[0x23]) - CURSOR_DX;
+        int cy = y - cursor_y(v.vc1_reg);
+        int cx0 = cursor_x(v.vc1_reg);
         if (cy >= 0 && cy < 32) {
             unsigned ep = (unsigned)(v.vc1_reg[0x20] << 8 | v.vc1_reg[0x21]);
             const uint8_t *r = v.vc1_ram;

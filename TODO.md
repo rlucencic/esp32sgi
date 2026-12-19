@@ -251,8 +251,8 @@ alignments, refusals); esp32sgi built for the Tab5 (not flashed: it only
 shows that message, and the board runs esp32sun); sdlsgi headless on the
 Linux PC (the setup screen, no PROM, a synthetic byte-swapped one) and
 built on the Pi 5. No real PROM dump here yet (not downloaded: the user's
-call). In sdlemu's build matrix since 2026-12-05.
-Left: a Mac build.
+call). In sdlemu's build matrix since 2026-12-05, its macOS job too; sdlsgi's
+smoke test passed on the Mac (2026-12-19).
 
 ### Phase 2 — MIPS CPU
 For the IP12 first (2026-12-05): MIPS I, the R3000A's CP0, the R3010
@@ -1008,6 +1008,7 @@ Do not attempt to implement all machines simultaneously. Start with one accurate
 
 ## Known limitations
 
-- Windows: sdlemu builds on Linux and macOS only (WSL 2 meanwhile).
+- Windows: built with Visual Studio's compiler (x64 and ARM64) and started without ROMs by
+  sdlemu's build check since 2026-12-18; not yet run there by hand.
 - The PROM and IRIX are SGI's (now HPE's), never released for free use:
   not in git.
