@@ -46,6 +46,7 @@ enum {
     MIPS_EXC_RI = 10,                   /* reserved instruction */
     MIPS_EXC_CPU = 11,                  /* coprocessor unusable */
     MIPS_EXC_OV = 12,                   /* arithmetic overflow */
+    MIPS_EXC_TR = 13,                   /* trap (MIPS II/III Tcc) */
 };
 
 /* Status (SR) */
@@ -96,6 +97,7 @@ typedef struct {
     bool fpu;                           /* an R3010 on coprocessor 1 */
     uint32_t fcr0;                      /* its FCR0 (Imp 3; 0 with no FPU) */
     int fpu_irq;                        /* the interrupt input its interrupt drives (the IP12's 0) */
+    bool mips3;                         /* MIPS III (64-bit R4000/R4400; requires -DMIPS_III) */
 } mips_model_t;
 
 /* The machine's side. Addresses are physical, values big-endian numbers of
@@ -251,6 +253,13 @@ typedef struct mips {
     /* The debugger (emudbg.h): NULL without one */
     void *dbg;
     const uint8_t *dbg_map;
+#ifdef MIPS_III
+    /* 64-bit MIPS III (R4000/R4400) state: kept separate from r[32] so the
+     * R3000A interpreter and RISC-V JIT offsets stay untouched */
+    uint64_t r64[32], hi64, lo64;
+    uint32_t entrylo1, pagemask, wired, compare, config, lladdr, errorepc;
+    bool llbit;
+#endif
     /* The wait-loop skip: on while set and the bus has peek (the machine's
        choice; off after mips_init()) */
     bool wait_skip;
@@ -368,6 +377,10 @@ void mips_set_cpcond(mips_t *m, int n, bool level);
 
 static inline uint32_t mips_reg(const mips_t *m, int r) { return m->r[r & 31]; }
 void mips_set_reg(mips_t *m, int r, uint32_t v);
+#ifdef MIPS_III
+static inline uint64_t mips_reg64(const mips_t *m, int r) { return m->r64[r & 31]; }
+void mips_set_reg64(mips_t *m, int r, uint64_t v);
+#endif
 /* CP0 register n as MFC0 reads it, as MTC0 writes it */
 uint32_t mips_cp0_read(mips_t *m, int n);
 void mips_cp0_write(mips_t *m, int n, uint32_t v);

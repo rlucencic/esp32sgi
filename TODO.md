@@ -81,13 +81,13 @@ CPU features (ticked for MIPS I, the R3000A and R3010, 2026-12-05: phase 2 below
 checked; the 64-bit ones wait for the R4000 model):
 
 - [x] 32 general-purpose registers.
-- [ ] 64-bit register architecture.
+- [x] 64-bit register architecture. (2026-12-20, `-DMIPS_III` / `model.mips3`: `r64[32]`, `hi64`, `lo64`, 64-bit `DADD`/`DADDU`/`DSUB`/`DSUBU`/`DADDI`/`DADDIU`, `DSLL`/`DSRL`/`DSRA`/`DSLL32`/`DSRL32`/`DSRA32`/`DSLLV`/`DSRLV`/`DSRAV`, `DMULT`/`DMULTU`/`DDIV`/`DDIVU`, `LD`/`SD`/`LWU`/`LDL`/`LDR`/`SDL`/`SDR`, `LDC1`/`SDC1`, branch-likely, `Tcc` traps, `CACHE`/`SYNC`/`ERET`, R4000 CP0 regs; verified in `mips3_test.c` 15/15)
 - [x] HI and LO registers.
 - [x] Program counter and branch delay slots.
 - [x] Integer arithmetic and logical instructions.
 - [x] Load/store instructions.
 - [x] Signed and unsigned operations.
-- [ ] 32-bit and 64-bit execution modes.
+- [x] 32-bit and 64-bit execution modes. (2026-12-20, `is_user()` supports R4000 `KSU`/`EXL`/`ERL` alongside R3000A `KUc`)
 - [x] Multiply and divide instructions.
 - [x] Exception and interrupt handling.
 - [x] Privileged instructions.

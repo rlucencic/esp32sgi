@@ -54,15 +54,52 @@ static inline void W(mips_t *m, int r, uint32_t v)
 {
     if (r) {
         m->r[r] = v;
+#ifdef MIPS_III
+        m->r64[r] = (uint64_t)(int64_t)(int32_t)v;
+#endif
         if (r == m->ld_reg) {
             m->ld_reg = 0;              /* (the later write wins over the load in flight) */
         }
     }
 }
 
-/* A load's (MFC0's, MFC1's, CFC1's) result: written after the next instruction */
+#ifdef MIPS_III
+static inline uint64_t R64(const mips_t *m, int r)
+{
+    return m->r64[r];
+}
+
+static inline void W64(mips_t *m, int r, uint64_t v)
+{
+    if (r) {
+        m->r64[r] = v;
+        m->r[r] = (uint32_t)v;
+        if (r == m->ld_reg) {
+            m->ld_reg = 0;
+        }
+    }
+}
+
+void mips_set_reg64(mips_t *m, int r, uint64_t v)
+{
+    if (r & 31) {
+        m->r64[r & 31] = v;
+        m->r[r & 31] = (uint32_t)v;
+    }
+}
+#endif
+
+/* A load's (MFC0's, MFC1's, CFC1's) result: written after the next instruction
+ * (on MIPS III, loads are interlocked with no delay slot: written immediately)
+ */
 static inline void delayed(mips_t *m, int r, uint32_t v)
 {
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        W(m, r, v);
+        return;
+    }
+#endif
     m->nld_reg = (uint8_t)r;
     m->nld_val = v;
 }
@@ -71,6 +108,9 @@ void mips_set_reg(mips_t *m, int r, uint32_t v)
 {
     if (r & 31) {
         m->r[r & 31] = v;
+#ifdef MIPS_III
+        m->r64[r & 31] = (uint64_t)(int64_t)(int32_t)v;
+#endif
     }
 }
 
@@ -81,6 +121,16 @@ uint32_t mips_random(const mips_t *m)
                                                            libgcc call on the board, every TLBWR's) */
     uint32_t r = ((uint32_t)(d >> 32) % span * (uint32_t)((1ull << 32) % span) + (uint32_t)d % span) % span;
     return (MIPS_TLB_ENTRIES - 1) - r;
+}
+
+static inline bool is_user(const mips_t *m)
+{
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        return ((m->status & 0x18u) == 0x10u) && !(m->status & 0x06u);
+    }
+#endif
+    return (m->status & MIPS_SR_KUC) != 0;
 }
 
 static void update_caches(mips_t *m)
@@ -403,7 +453,7 @@ static bool tlb_translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *c
 static inline bool translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *cached)
 {
     if ((int32_t)va < 0) {
-        if (m->status & MIPS_SR_KUC) {
+        if (is_user(m)) {
             address_error(m, va, acc == ACC_STORE);
             return false;
         }
@@ -442,7 +492,7 @@ static inline uint32_t merge(uint32_t w, uint32_t pa, int size, uint32_t v)
 static bool peek_translate(const mips_t *m, uint32_t va, uint32_t *pa, bool *cached)
 {
     if ((int32_t)va < 0) {
-        if (m->status & MIPS_SR_KUC) {
+        if (is_user(m)) {
             return false;
         }
         if (va < 0xC0000000u) {
@@ -704,13 +754,31 @@ uint32_t mips_cp0_read(mips_t *m, int n)
     case 0: return m->index;
     case 1: return mips_random(m) << 8;
     case 2: return m->entrylo;
+#ifdef MIPS_III
+    case 3: return m->model.mips3 ? m->entrylo1 : 0;
+#endif
     case 4: return m->context;
+#ifdef MIPS_III
+    case 5: return m->model.mips3 ? m->pagemask : 0;
+    case 6: return m->model.mips3 ? m->wired : 0;
+#endif
     case 8: return m->badvaddr;
+#ifdef MIPS_III
+    case 9: return m->model.mips3 ? (uint32_t)(m->clk >> 1) : 0;
+#endif
     case 10: return m->entryhi;
+#ifdef MIPS_III
+    case 11: return m->model.mips3 ? m->compare : 0;
+#endif
     case 12: return m->status;
     case 13: return (m->cause & ~0xFC00u) | mips_ip_lines(m);
     case 14: return m->epc;
     case 15: return m->model.prid;
+#ifdef MIPS_III
+    case 16: return m->model.mips3 ? m->config : 0;
+    case 17: return m->model.mips3 ? m->lladdr : 0;
+    case 30: return m->model.mips3 ? m->errorepc : 0;
+#endif
     default: return 0;                  /* reserved */
     }
 }
@@ -724,12 +792,30 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
     case 2:
         m->entrylo = v & LO_MASK;
         break;
+#ifdef MIPS_III
+    case 3:
+        if (m->model.mips3) m->entrylo1 = v & 0x3FFFFFFFu;
+        break;
+#endif
     case 4:
         m->context = (m->context & 0x001FFFFCu) | (v & 0xFFE00000u);
         break;
+#ifdef MIPS_III
+    case 5:
+        if (m->model.mips3) m->pagemask = v & 0x01FFE000u;
+        break;
+    case 6:
+        if (m->model.mips3) m->wired = v & 0x3Fu;
+        break;
+#endif
     case 10:
         m->entryhi = v & HI_MASK;                       /* (the recent lookups carry their ASID) */
         break;
+#ifdef MIPS_III
+    case 11:
+        if (m->model.mips3) m->compare = v;
+        break;
+#endif
     case 12: {
         uint32_t s = (m->status & (MIPS_SR_TS | MIPS_SR_PE)) | (v & (SR_WRITABLE | MIPS_SR_CM));
         if (v & MIPS_SR_PE) {
@@ -742,6 +828,17 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
     case 13:
         m->cause = (m->cause & ~0x300u) | (v & 0x300u);
         break;
+#ifdef MIPS_III
+    case 14:
+        if (m->model.mips3) m->epc = v;
+        break;
+    case 16:
+        if (m->model.mips3) m->config = v;
+        break;
+    case 30:
+        if (m->model.mips3) m->errorepc = v;
+        break;
+#endif
     default:
         break;                          /* Random, BadVAddr, EPC, PRId: read only */
     }
@@ -785,7 +882,7 @@ static void tlb_op(mips_t *m, uint32_t fn)
 static inline bool usable(mips_t *m, int cop)
 {
     if (cop == 0) {
-        return !(m->status & MIPS_SR_KUC) || (m->status & MIPS_SR_CU0);
+        return !is_user(m) || (m->status & MIPS_SR_CU0);
     }
     return (m->status & (MIPS_SR_CU0 << cop)) != 0;
 }
@@ -828,6 +925,7 @@ void mips_step(mips_t *m)
     const uint32_t pc = m->pc;
     uint32_t next = m->npc + 4;
     bool branch = false;
+    bool annul = false;
     uint32_t rs = RS(insn), rt = RT(insn);
     uint32_t a = m->r[rs], b = m->r[rt];
 
@@ -855,19 +953,58 @@ void mips_step(mips_t *m)
         case 0x0D:                                                              /* BREAK */
             mips_exception(m, MIPS_EXC_BP, false);
             return;
+#ifdef MIPS_III
+        case 0x0F:                                                              /* SYNC */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            break;
+#endif
         case 0x10:                                                              /* MFHI */
         case 0x12:                                                              /* MFLO */
             if (m->clk <= m->hilo_ready) {
                 m->clk = m->hilo_ready + 1;     /* (interlocked) */
             }
+#ifdef MIPS_III
+            if (m->model.mips3) {
+                W64(m, RD(insn), FN(insn) == 0x10 ? m->hi64 : m->lo64);
+                break;
+            }
+#endif
             W(m, RD(insn), FN(insn) == 0x10 ? m->hi : m->lo);
             break;
-        case 0x11: m->hi = a; break;                                            /* MTHI */
-        case 0x13: m->lo = a; break;                                            /* MTLO */
+        case 0x11:                                                              /* MTHI */
+            m->hi = a;
+#ifdef MIPS_III
+            m->hi64 = R64(m, rs);
+#endif
+            break;
+        case 0x13:                                                              /* MTLO */
+            m->lo = a;
+#ifdef MIPS_III
+            m->lo64 = R64(m, rs);
+#endif
+            break;
+#ifdef MIPS_III
+        case 0x14:                                                              /* DSLLV */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) << (a & 63));
+            break;
+        case 0x16:                                                              /* DSRLV */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) >> (a & 63));
+            break;
+        case 0x17:                                                              /* DSRAV */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), (uint64_t)((int64_t)R64(m, rt) >> (a & 63)));
+            break;
+#endif
         case 0x18: {                                                            /* MULT */
             int64_t p = (int64_t)(int32_t)a * (int32_t)b;
             m->hi = (uint32_t)((uint64_t)p >> 32);
             m->lo = (uint32_t)p;
+#ifdef MIPS_III
+            m->hi64 = (uint64_t)(int64_t)(int32_t)m->hi;
+            m->lo64 = (uint64_t)(int64_t)(int32_t)m->lo;
+#endif
             m->hilo_ready = m->clk + LAT_MULT;
             break;
         }
@@ -875,6 +1012,10 @@ void mips_step(mips_t *m)
             uint64_t p = (uint64_t)a * b;
             m->hi = (uint32_t)(p >> 32);
             m->lo = (uint32_t)p;
+#ifdef MIPS_III
+            m->hi64 = (uint64_t)(int64_t)(int32_t)m->hi;
+            m->lo64 = (uint64_t)(int64_t)(int32_t)m->lo;
+#endif
             m->hilo_ready = m->clk + LAT_MULT;
             break;
         }
@@ -891,6 +1032,10 @@ void mips_step(mips_t *m)
                 m->lo = (uint32_t)((int32_t)a / (int32_t)b);
                 m->hi = (uint32_t)((int32_t)a % (int32_t)b);
             }
+#ifdef MIPS_III
+            m->hi64 = (uint64_t)(int64_t)(int32_t)m->hi;
+            m->lo64 = (uint64_t)(int64_t)(int32_t)m->lo;
+#endif
             m->hilo_ready = m->clk + LAT_DIV;
             break;
         case 0x1B:                                                              /* DIVU */
@@ -901,8 +1046,67 @@ void mips_step(mips_t *m)
                 m->lo = a / b;
                 m->hi = a % b;
             }
+#ifdef MIPS_III
+            m->hi64 = (uint64_t)(int64_t)(int32_t)m->hi;
+            m->lo64 = (uint64_t)(int64_t)(int32_t)m->lo;
+#endif
             m->hilo_ready = m->clk + LAT_DIV;
             break;
+#ifdef MIPS_III
+        case 0x1C: {                                                            /* DMULT */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            __int128 p = (__int128)(int64_t)R64(m, rs) * (int64_t)R64(m, rt);
+            m->hi64 = (uint64_t)((unsigned __int128)p >> 64);
+            m->lo64 = (uint64_t)p;
+            m->hi = (uint32_t)m->hi64;
+            m->lo = (uint32_t)m->lo64;
+            m->hilo_ready = m->clk + LAT_MULT;
+            break;
+        }
+        case 0x1D: {                                                            /* DMULTU */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            unsigned __int128 p = (unsigned __int128)R64(m, rs) * R64(m, rt);
+            m->hi64 = (uint64_t)(p >> 64);
+            m->lo64 = (uint64_t)p;
+            m->hi = (uint32_t)m->hi64;
+            m->lo = (uint32_t)m->lo64;
+            m->hilo_ready = m->clk + LAT_MULT;
+            break;
+        }
+        case 0x1E: {                                                            /* DDIV */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            int64_t x = (int64_t)R64(m, rs), y = (int64_t)R64(m, rt);
+            if (y == 0) {
+                m->lo64 = x >= 0 ? UINT64_MAX : 1;
+                m->hi64 = (uint64_t)x;
+            } else if ((uint64_t)x == 0x8000000000000000ull && y == -1) {
+                m->lo64 = 0x8000000000000000ull;
+                m->hi64 = 0;
+            } else {
+                m->lo64 = (uint64_t)(x / y);
+                m->hi64 = (uint64_t)(x % y);
+            }
+            m->hi = (uint32_t)m->hi64;
+            m->lo = (uint32_t)m->lo64;
+            m->hilo_ready = m->clk + LAT_DIV;
+            break;
+        }
+        case 0x1F: {                                                            /* DDIVU */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            uint64_t x = R64(m, rs), y = R64(m, rt);
+            if (y == 0) {
+                m->lo64 = UINT64_MAX;
+                m->hi64 = x;
+            } else {
+                m->lo64 = x / y;
+                m->hi64 = x % y;
+            }
+            m->hi = (uint32_t)m->hi64;
+            m->lo = (uint32_t)m->lo64;
+            m->hilo_ready = m->clk + LAT_DIV;
+            break;
+        }
+#endif
         case 0x20: {                                                            /* ADD */
             uint32_t s = a + b;
             if (~(a ^ b) & (a ^ s) & 0x80000000u) {
@@ -923,29 +1127,142 @@ void mips_step(mips_t *m)
             break;
         }
         case 0x23: W(m, RD(insn), a - b); break;                                /* SUBU */
-        case 0x24: W(m, RD(insn), a & b); break;                                /* AND */
-        case 0x25: W(m, RD(insn), a | b); break;                                /* OR */
-        case 0x26: W(m, RD(insn), a ^ b); break;                                /* XOR */
-        case 0x27: W(m, RD(insn), ~(a | b)); break;                             /* NOR */
-        case 0x2A: W(m, RD(insn), (int32_t)a < (int32_t)b); break;              /* SLT */
-        case 0x2B: W(m, RD(insn), a < b); break;                                /* SLTU */
+        case 0x24:                                                              /* AND */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), R64(m, rs) & R64(m, rt)); break; }
+#endif
+            W(m, RD(insn), a & b);
+            break;
+        case 0x25:                                                              /* OR */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), R64(m, rs) | R64(m, rt)); break; }
+#endif
+            W(m, RD(insn), a | b);
+            break;
+        case 0x26:                                                              /* XOR */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), R64(m, rs) ^ R64(m, rt)); break; }
+#endif
+            W(m, RD(insn), a ^ b);
+            break;
+        case 0x27:                                                              /* NOR */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), ~(R64(m, rs) | R64(m, rt))); break; }
+#endif
+            W(m, RD(insn), ~(a | b));
+            break;
+        case 0x2A:                                                              /* SLT */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), (int64_t)R64(m, rs) < (int64_t)R64(m, rt)); break; }
+#endif
+            W(m, RD(insn), (int32_t)a < (int32_t)b);
+            break;
+        case 0x2B:                                                              /* SLTU */
+#ifdef MIPS_III
+            if (m->model.mips3) { W64(m, RD(insn), R64(m, rs) < R64(m, rt)); break; }
+#endif
+            W(m, RD(insn), a < b);
+            break;
+#ifdef MIPS_III
+        case 0x2C: {                                                            /* DADD */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            uint64_t x = R64(m, rs), y = R64(m, rt), s = x + y;
+            if (~(x ^ y) & (x ^ s) & 0x8000000000000000ull) {
+                mips_exception(m, MIPS_EXC_OV, false);
+                return;
+            }
+            W64(m, RD(insn), s);
+            break;
+        }
+        case 0x2D:                                                              /* DADDU */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rs) + R64(m, rt));
+            break;
+        case 0x2E: {                                                            /* DSUB */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            uint64_t x = R64(m, rs), y = R64(m, rt), s = x - y;
+            if ((x ^ y) & (x ^ s) & 0x8000000000000000ull) {
+                mips_exception(m, MIPS_EXC_OV, false);
+                return;
+            }
+            W64(m, RD(insn), s);
+            break;
+        }
+        case 0x2F:                                                              /* DSUBU */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rs) - R64(m, rt));
+            break;
+        case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x36: {     /* TGE, TGEU, TLT, TLTU, TEQ, TNE */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            uint64_t x = R64(m, rs), y = R64(m, rt);
+            bool hit = FN(insn) == 0x30 ? (int64_t)x >= (int64_t)y :
+                       FN(insn) == 0x31 ? x >= y :
+                       FN(insn) == 0x32 ? (int64_t)x < (int64_t)y :
+                       FN(insn) == 0x33 ? x < y :
+                       FN(insn) == 0x34 ? x == y : x != y;
+            if (hit) { mips_exception(m, MIPS_EXC_TR, false); return; }
+            break;
+        }
+        case 0x38:                                                              /* DSLL */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) << SA(insn));
+            break;
+        case 0x3A:                                                              /* DSRL */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) >> SA(insn));
+            break;
+        case 0x3B:                                                              /* DSRA */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), (uint64_t)((int64_t)R64(m, rt) >> SA(insn)));
+            break;
+        case 0x3C:                                                              /* DSLL32 */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) << (SA(insn) + 32));
+            break;
+        case 0x3E:                                                              /* DSRL32 */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), R64(m, rt) >> (SA(insn) + 32));
+            break;
+        case 0x3F:                                                              /* DSRA32 */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, RD(insn), (uint64_t)((int64_t)R64(m, rt) >> (SA(insn) + 32)));
+            break;
+#endif
         default:
             mips_exception(m, MIPS_EXC_RI, false);
             return;
         }
         break;
 
-    case 0x01: {                        /* REGIMM: BLTZ, BGEZ, BLTZAL, BGEZAL */
-        /* rt bit 0 the condition, (rt & 0x1E) == 0x10 the link (written
-           taken or not [R30xx] App. A); the other rt values aren't reserved
-           ([R3051] §5: RI only for major and SPECIAL opcodes) and what they
-           do isn't documented: ours, BLTZ/BGEZ (docs/hardware.md) */
-        bool taken = (rt & 1) ? (int32_t)a >= 0 : (int32_t)a < 0;
+    case 0x01: {                        /* REGIMM: BLTZ, BGEZ, BLTZAL, BGEZAL (+ MIPS II/III likely & traps) */
+#ifdef MIPS_III
+        if (m->model.mips3 && (rt & 0x18) == 0x08) {                            /* TGEI, TGEIU, TLTI, TLTIU, TEQI, TNEI */
+            uint64_t x = R64(m, rs), y = (uint64_t)(int64_t)(int16_t)insn;
+            bool hit = rt == 0x08 ? (int64_t)x >= (int64_t)y :
+                       rt == 0x09 ? x >= y :
+                       rt == 0x0A ? (int64_t)x < (int64_t)y :
+                       rt == 0x0B ? x < y :
+                       rt == 0x0C ? x == y :
+                       rt == 0x0E ? x != y : false;
+            if (hit) { mips_exception(m, MIPS_EXC_TR, false); return; }
+            break;
+        }
+#endif
+        bool taken =
+#ifdef MIPS_III
+            m->model.mips3 ? ((rt & 1) ? (int64_t)R64(m, rs) >= 0 : (int64_t)R64(m, rs) < 0) :
+#endif
+            ((rt & 1) ? (int32_t)a >= 0 : (int32_t)a < 0);
         branch = true;
         if (taken) {
             next = pc + 4 + (SIMM(insn) << 2);
         }
-        if ((rt & 0x1E) == 0x10) {
+#ifdef MIPS_III
+        else if (m->model.mips3 && (rt & 0x02)) {
+            annul = true;                                                       /* BLTZL, BGEZL, BLTZALL, BGEZALL */
+        }
+#endif
+        if ((rt & 0x1C) == 0x10) {
             W(m, 31, pc + 8);
         }
         break;
@@ -961,25 +1278,41 @@ void mips_step(mips_t *m)
         break;
     case 0x04:                          /* BEQ */
         branch = true;
-        if (a == b) {
+        if (
+#ifdef MIPS_III
+            m->model.mips3 ? (R64(m, rs) == R64(m, rt)) :
+#endif
+            (a == b)) {
             next = pc + 4 + (SIMM(insn) << 2);
         }
         break;
     case 0x05:                          /* BNE */
         branch = true;
-        if (a != b) {
+        if (
+#ifdef MIPS_III
+            m->model.mips3 ? (R64(m, rs) != R64(m, rt)) :
+#endif
+            (a != b)) {
             next = pc + 4 + (SIMM(insn) << 2);
         }
         break;
     case 0x06:                          /* BLEZ */
         branch = true;
-        if ((int32_t)a <= 0) {
+        if (
+#ifdef MIPS_III
+            m->model.mips3 ? ((int64_t)R64(m, rs) <= 0) :
+#endif
+            ((int32_t)a <= 0)) {
             next = pc + 4 + (SIMM(insn) << 2);
         }
         break;
     case 0x07:                          /* BGTZ */
         branch = true;
-        if ((int32_t)a > 0) {
+        if (
+#ifdef MIPS_III
+            m->model.mips3 ? ((int64_t)R64(m, rs) > 0) :
+#endif
+            ((int32_t)a > 0)) {
             next = pc + 4 + (SIMM(insn) << 2);
         }
         break;
@@ -993,11 +1326,36 @@ void mips_step(mips_t *m)
         break;
     }
     case 0x09: W(m, rt, a + SIMM(insn)); break;                         /* ADDIU */
-    case 0x0A: W(m, rt, (int32_t)a < (int32_t)SIMM(insn)); break;       /* SLTI */
-    case 0x0B: W(m, rt, a < SIMM(insn)); break;                         /* SLTIU */
-    case 0x0C: W(m, rt, a & UIMM(insn)); break;                         /* ANDI */
-    case 0x0D: W(m, rt, a | UIMM(insn)); break;                         /* ORI */
-    case 0x0E: W(m, rt, a ^ UIMM(insn)); break;                         /* XORI */
+    case 0x0A:                                                          /* SLTI */
+#ifdef MIPS_III
+        if (m->model.mips3) { W64(m, rt, (int64_t)R64(m, rs) < (int64_t)(int16_t)insn); break; }
+#endif
+        W(m, rt, (int32_t)a < (int32_t)SIMM(insn));
+        break;
+    case 0x0B:                                                          /* SLTIU */
+#ifdef MIPS_III
+        if (m->model.mips3) { W64(m, rt, R64(m, rs) < (uint64_t)(int64_t)(int16_t)insn); break; }
+#endif
+        W(m, rt, a < SIMM(insn));
+        break;
+    case 0x0C:                                                          /* ANDI */
+#ifdef MIPS_III
+        if (m->model.mips3) { W64(m, rt, R64(m, rs) & (uint64_t)UIMM(insn)); break; }
+#endif
+        W(m, rt, a & UIMM(insn));
+        break;
+    case 0x0D:                                                          /* ORI */
+#ifdef MIPS_III
+        if (m->model.mips3) { W64(m, rt, R64(m, rs) | (uint64_t)UIMM(insn)); break; }
+#endif
+        W(m, rt, a | UIMM(insn));
+        break;
+    case 0x0E:                                                          /* XORI */
+#ifdef MIPS_III
+        if (m->model.mips3) { W64(m, rt, R64(m, rs) ^ (uint64_t)UIMM(insn)); break; }
+#endif
+        W(m, rt, a ^ UIMM(insn));
+        break;
     case 0x0F: W(m, rt, UIMM(insn) << 16); break;                       /* LUI */
 
     case 0x10:                          /* COP0 */
@@ -1007,8 +1365,20 @@ void mips_step(mips_t *m)
         }
         switch (rs) {
         case 0x00: delayed(m, (int)rt, mips_cp0_read(m, (int)RD(insn))); break;    /* MFC0 */
+#ifdef MIPS_III
+        case 0x01:                                                                 /* DMFC0 */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            W64(m, rt, (uint64_t)(int64_t)(int32_t)mips_cp0_read(m, (int)RD(insn)));
+            break;
+#endif
         case 0x02: delayed(m, (int)rt, 0); break;                                  /* CFC0 */
         case 0x04: mips_cp0_write(m, (int)RD(insn), b); break;                     /* MTC0 */
+#ifdef MIPS_III
+        case 0x05:                                                                 /* DMTC0 */
+            if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+            mips_cp0_write(m, (int)RD(insn), (uint32_t)R64(m, rt));
+            break;
+#endif
         case 0x06: break;                                                          /* CTC0 */
         case 0x08:                                                                 /* BC0F, BC0T */
             branch = true;
@@ -1018,6 +1388,18 @@ void mips_step(mips_t *m)
             break;
         default:
             if (rs & 0x10) {
+#ifdef MIPS_III
+                if (m->model.mips3 && FN(insn) == 0x18) {                       /* ERET */
+                    uint32_t target = (m->status & 0x04u) ? m->errorepc : m->epc;
+                    m->status &= (m->status & 0x04u) ? ~0x04u : ~0x02u;
+                    m->llbit = false;
+                    m->pc = target;
+                    m->npc = target + 4;
+                    m->delay = false;
+                    m->insns++;
+                    return;
+                }
+#endif
                 tlb_op(m, FN(insn));
             }
             break;
@@ -1206,6 +1588,115 @@ void mips_step(mips_t *m)
         break;
     }
 
+#ifdef MIPS_III
+    case 0x14: case 0x15: case 0x16: case 0x17: {                               /* BEQL, BNEL, BLEZL, BGTZL */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint64_t x = R64(m, rs), y = R64(m, rt);
+        bool taken = OP(insn) == 0x14 ? x == y :
+                     OP(insn) == 0x15 ? x != y :
+                     OP(insn) == 0x16 ? (int64_t)x <= 0 : (int64_t)x > 0;
+        if (taken) {
+            branch = true;
+            next = pc + 4 + (SIMM(insn) << 2);
+        } else {
+            annul = true;
+        }
+        break;
+    }
+    case 0x18: {                                                                /* DADDI */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint64_t x = R64(m, rs), y = (uint64_t)(int64_t)(int16_t)insn, s = x + y;
+        if (~(x ^ y) & (x ^ s) & 0x8000000000000000ull) {
+            mips_exception(m, MIPS_EXC_OV, false);
+            return;
+        }
+        W64(m, rt, s);
+        break;
+    }
+    case 0x19:                                                                  /* DADDIU */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        W64(m, rt, R64(m, rs) + (uint64_t)(int64_t)(int16_t)insn);
+        break;
+    case 0x1A: case 0x1B: {                                                     /* LDL, LDR */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn), base = va & ~7u, hi = 0, lo = 0;
+        if (!load(m, base, 4, &hi) || !load(m, base + 4, 4, &lo)) { return; }
+        uint64_t dw = ((uint64_t)hi << 32) | lo, old = R64(m, rt);
+        unsigned k = va & 7u;
+        uint64_t v;
+        if (OP(insn) == 0x1A) {
+            v = k ? (dw << (8 * k)) | (old & ((1ull << (8 * k)) - 1)) : dw;
+        } else {
+            unsigned sh = 8 * (7 - k);
+            v = sh ? (dw >> sh) | (old & ~(UINT64_MAX >> sh)) : dw;
+        }
+        W64(m, rt, v);
+        break;
+    }
+    case 0x27: {                                                                /* LWU */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn), v;
+        if (va & 3) { address_error(m, va, false); return; }
+        if (!load(m, va, 4, &v)) { return; }
+        W64(m, rt, (uint64_t)v);
+        break;
+    }
+    case 0x2C: case 0x2D: {                                                     /* SDL, SDR */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn), base = va & ~7u, hi = 0, lo = 0;
+        if (!load(m, base, 4, &hi) || !load(m, base + 4, 4, &lo)) { return; }
+        uint64_t mem = ((uint64_t)hi << 32) | lo, val = R64(m, rt);
+        unsigned k = va & 7u;
+        uint64_t out;
+        if (OP(insn) == 0x2C) {
+            unsigned sh = 8 * k;
+            out = sh ? (mem & ~(UINT64_MAX >> sh)) | (val >> sh) : val;
+        } else {
+            unsigned sh = 8 * (7 - k);
+            out = sh ? (mem & ((1ull << sh) - 1)) | (val << sh) : val;
+        }
+        if (!store(m, base, 4, (uint32_t)(out >> 32)) || !store(m, base + 4, 4, (uint32_t)out)) { return; }
+        break;
+    }
+    case 0x2F:                                                                  /* CACHE */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        break;
+    case 0x35: {                                                                /* LDC1 */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        if (!usable(m, 1)) { unusable(m, 1); return; }
+        uint32_t va = a + SIMM(insn), hi = 0, lo = 0;
+        if (va & 7) { address_error(m, va, false); return; }
+        if (!load(m, va, 4, &hi) || !load(m, va + 4, 4, &lo)) { return; }
+        if (m->model.fpu) { m->fpr[rt & 30] = lo; m->fpr[(rt & 30) | 1] = hi; }
+        break;
+    }
+    case 0x37: {                                                                /* LD */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn), hi = 0, lo = 0;
+        if (va & 7) { address_error(m, va, false); return; }
+        if (!load(m, va, 4, &hi) || !load(m, va + 4, 4, &lo)) { return; }
+        W64(m, rt, ((uint64_t)hi << 32) | lo);
+        break;
+    }
+    case 0x3D: {                                                                /* SDC1 */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        if (!usable(m, 1)) { unusable(m, 1); return; }
+        uint32_t va = a + SIMM(insn);
+        if (va & 7) { address_error(m, va, true); return; }
+        if (m->model.fpu) {
+            if (!store(m, va, 4, m->fpr[(rt & 30) | 1]) || !store(m, va + 4, 4, m->fpr[rt & 30])) { return; }
+        }
+        break;
+    }
+    case 0x3F: {                                                                /* SD */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn);
+        if (va & 7) { address_error(m, va, true); return; }
+        uint64_t v = R64(m, rt);
+        if (!store(m, va, 4, (uint32_t)(v >> 32)) || !store(m, va + 4, 4, (uint32_t)v)) { return; }
+        break;
+    }
+#endif
     default:
         mips_exception(m, MIPS_EXC_RI, false);
         return;
@@ -1218,9 +1709,15 @@ void mips_step(mips_t *m)
     }
     m->ld_reg = m->nld_reg;
     m->ld_val = m->nld_val;
-    m->pc = m->npc;
-    m->npc = next;
-    m->delay = branch;
+    if (annul) {
+        m->pc = pc + 8;
+        m->npc = pc + 12;
+        m->delay = false;
+    } else {
+        m->pc = m->npc;
+        m->npc = next;
+        m->delay = branch;
+    }
     m->insns++;
 }
 
