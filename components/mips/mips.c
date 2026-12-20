@@ -133,6 +133,28 @@ static inline bool is_user(const mips_t *m)
     return (m->status & MIPS_SR_KUC) != 0;
 }
 
+#ifdef MIPS_III
+static void umul64_128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    *lo = (p00 & 0xFFFFFFFFu) | (mid << 32);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static void smul64_128(int64_t a, int64_t b, uint64_t *hi, uint64_t *lo)
+{
+    umul64_128((uint64_t)a, (uint64_t)b, hi, lo);
+    if (a < 0) *hi -= (uint64_t)b;
+    if (b < 0) *hi -= (uint64_t)a;
+}
+#endif
+
 static void update_caches(mips_t *m)
 {
     bool swapped = !m->model.mips3 && (m->status & MIPS_SR_SWC) != 0;
@@ -1080,9 +1102,7 @@ void mips_step(mips_t *m)
 #ifdef MIPS_III
         case 0x1C: {                                                            /* DMULT */
             if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
-            __int128 p = (__int128)(int64_t)R64(m, rs) * (int64_t)R64(m, rt);
-            m->hi64 = (uint64_t)((unsigned __int128)p >> 64);
-            m->lo64 = (uint64_t)p;
+            smul64_128((int64_t)R64(m, rs), (int64_t)R64(m, rt), &m->hi64, &m->lo64);
             m->hi = (uint32_t)m->hi64;
             m->lo = (uint32_t)m->lo64;
             m->hilo_ready = m->clk + LAT_MULT;
@@ -1090,9 +1110,7 @@ void mips_step(mips_t *m)
         }
         case 0x1D: {                                                            /* DMULTU */
             if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
-            unsigned __int128 p = (unsigned __int128)R64(m, rs) * R64(m, rt);
-            m->hi64 = (uint64_t)(p >> 64);
-            m->lo64 = (uint64_t)p;
+            umul64_128(R64(m, rs), R64(m, rt), &m->hi64, &m->lo64);
             m->hi = (uint32_t)m->hi64;
             m->lo = (uint32_t)m->lo64;
             m->hilo_ready = m->clk + LAT_MULT;
