@@ -1574,7 +1574,20 @@ void mips_step(mips_t *m)
         break;
     }
 
-    case 0x30:                          /* LWC0-3 */
+    case 0x30:                          /* LWC0 (MIPS I) / LL (MIPS III) */
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            uint32_t va = a + SIMM(insn), pa, v;
+            bool cached;
+            if (va & 3) { address_error(m, va, false); return; }
+            if (!translate(m, va, ACC_LOAD, &pa, &cached)) { return; }
+            if (!load(m, va, 4, &v)) { return; }
+            W64(m, rt, (uint64_t)(int64_t)(int32_t)v);
+            m->lladdr = pa >> 4;
+            m->llbit = true;
+            break;
+        }
+#endif
     case 0x31:
     case 0x32:
     case 0x33: {
@@ -1598,7 +1611,21 @@ void mips_step(mips_t *m)
         }
         break;
     }
-    case 0x38:                          /* SWC0-3 */
+    case 0x38:                          /* SWC0 (MIPS I) / SC (MIPS III) */
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            uint32_t va = a + SIMM(insn);
+            if (va & 3) { address_error(m, va, true); return; }
+            if (m->llbit) {
+                if (!store(m, va, 4, b)) { return; }
+                W64(m, rt, 1);
+                m->llbit = false;
+            } else {
+                W64(m, rt, 0);
+            }
+            break;
+        }
+#endif
     case 0x39:
     case 0x3A:
     case 0x3B: {
@@ -1704,6 +1731,18 @@ void mips_step(mips_t *m)
     case 0x2F:                                                                  /* CACHE */
         if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
         break;
+    case 0x34: {                                                                /* LLD */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn), pa, hi = 0, lo = 0;
+        bool cached;
+        if (va & 7) { address_error(m, va, false); return; }
+        if (!translate(m, va, ACC_LOAD, &pa, &cached)) { return; }
+        if (!load(m, va, 4, &hi) || !load(m, va + 4, 4, &lo)) { return; }
+        W64(m, rt, ((uint64_t)hi << 32) | lo);
+        m->lladdr = pa >> 4;
+        m->llbit = true;
+        break;
+    }
     case 0x35: {                                                                /* LDC1 */
         if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
         if (!usable(m, 1)) { unusable(m, 1); return; }
@@ -1719,6 +1758,20 @@ void mips_step(mips_t *m)
         if (va & 7) { address_error(m, va, false); return; }
         if (!load(m, va, 4, &hi) || !load(m, va + 4, 4, &lo)) { return; }
         W64(m, rt, ((uint64_t)hi << 32) | lo);
+        break;
+    }
+    case 0x3C: {                                                                /* SCD */
+        if (!m->model.mips3) { mips_exception(m, MIPS_EXC_RI, false); return; }
+        uint32_t va = a + SIMM(insn);
+        if (va & 7) { address_error(m, va, true); return; }
+        if (m->llbit) {
+            uint64_t val = R64(m, rt);
+            if (!store(m, va, 4, (uint32_t)(val >> 32)) || !store(m, va + 4, 4, (uint32_t)val)) { return; }
+            W64(m, rt, 1);
+            m->llbit = false;
+        } else {
+            W64(m, rt, 0);
+        }
         break;
     }
     case 0x3D: {                                                                /* SDC1 */

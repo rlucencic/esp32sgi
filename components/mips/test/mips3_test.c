@@ -162,6 +162,35 @@ int main(void)
     mips_step(&m);
     check(m.epc == 0x80000004u, "nested exception preserves EPC");
 
+    /* LL / SC and LLD / SCD atomic pairs + ERET clearing llbit */
+    init_cpu(&m, true);
+    s_mem[64] = 0x11223344u;
+    s_mem[65] = 0x55667788u;
+    mips_set_reg64(&m, 1, 0x80000100u);
+    mips_set_reg64(&m, 3, 0xAABBCCDDu);
+    s_mem[0] = (0x30u << 26) | (1u << 21) | (2u << 16);                         /* ll r2, 0(r1) */
+    s_mem[1] = (0x38u << 26) | (1u << 21) | (3u << 16);                         /* sc r3, 0(r1) -> succeeds */
+    s_mem[2] = (0x38u << 26) | (1u << 21) | (4u << 16);                         /* sc r4, 0(r1) -> fails (llbit=0) */
+    mips_step(&m);
+    check(mips_reg64(&m, 2) == 0x11223344ull && m.llbit && m.lladdr == (0x100u >> 4), "ll loads word and sets llbit/lladdr");
+    mips_step(&m);
+    check(mips_reg64(&m, 3) == 1 && s_mem[64] == 0xAABBCCDDu && !m.llbit, "sc stores and returns 1 when llbit set");
+    mips_step(&m);
+    check(mips_reg64(&m, 4) == 0 && s_mem[64] == 0xAABBCCDDu, "sc returns 0 and skips store when llbit clear");
+
+    /* LLD / SCD 64-bit atomic pair */
+    init_cpu(&m, true);
+    s_mem[64] = 0x01020304u;
+    s_mem[65] = 0x05060708u;
+    mips_set_reg64(&m, 1, 0x80000100u);
+    mips_set_reg64(&m, 3, 0xDEADBEEFCAFEBABEull);
+    s_mem[0] = (0x34u << 26) | (1u << 21) | (2u << 16);                         /* lld r2, 0(r1) */
+    s_mem[1] = (0x3Cu << 26) | (1u << 21) | (3u << 16);                         /* scd r3, 0(r1) */
+    mips_step(&m);
+    check(mips_reg64(&m, 2) == 0x0102030405060708ull && m.llbit, "lld loads 64-bit word and sets llbit");
+    mips_step(&m);
+    check(mips_reg64(&m, 3) == 1 && s_mem[64] == 0xDEADBEEFu && s_mem[65] == 0xCAFEBABEu, "scd stores 64-bit word and returns 1");
+
     /* 6. R3000A (mips3=false) still traps MIPS_EXC_RI on MIPS III opcodes */
     init_cpu(&m, false);
     s_mem[0] = (0x37u << 26) | (1u << 21) | (3u << 16);                         /* ld -> RI on R3000A */
