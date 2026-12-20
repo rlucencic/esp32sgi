@@ -2435,5 +2435,25 @@ int ip12_peek(const ip12_t *m, uint32_t va)
     if (va >= 0x80000000u && va < 0xC0000000u) {
         return ip12_peek_phys(m, va & 0x1FFFFFFFu);
     }
+    uint32_t v;
+    if (mips_peek_load(&m->cpu, va, 1, &v)) {
+        return (int)(v & 0xFF);
+    }
     return -1;
+}
+
+void ip12_poke(ip12_t *m, uint32_t va, uint8_t v)
+{
+    uint32_t pa;
+    if (va >= 0x80000000u && va < 0xC0000000u) {
+        pa = va & 0x1FFFFFFFu;
+    } else {
+        return;
+    }
+    if (pa < 0x10000000u) {
+        uint8_t *p = m->unit[pa >> 22];
+        if (p) {
+            p[(pa & 0x3FFFFF) ^ 3] = v;
+        }
+    }
 }

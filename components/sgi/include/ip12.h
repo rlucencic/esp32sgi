@@ -307,3 +307,4 @@ static inline bool ip12_led(const ip12_t *m)
 int ip12_peek_phys(const ip12_t *m, uint32_t pa);
 /* A virtual address's byte (kseg0 and kseg1 only; -1 elsewhere) */
 int ip12_peek(const ip12_t *m, uint32_t va);
+void ip12_poke(ip12_t *m, uint32_t va, uint8_t v);

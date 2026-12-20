@@ -248,6 +248,9 @@ typedef struct mips {
     bool exc_taken;                     /* (the instruction under way took one) */
     /* A hook before each instruction (NULL: none): traces, breakpoints */
     void (*hook)(struct mips *m);
+    /* The debugger (emudbg.h): NULL without one */
+    void *dbg;
+    const uint8_t *dbg_map;
     /* The wait-loop skip: on while set and the bus has peek (the machine's
        choice; off after mips_init()) */
     bool wait_skip;

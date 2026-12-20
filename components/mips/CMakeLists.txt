@@ -1,8 +1,8 @@
 # A MIPS CPU (MIPS I with the R3000A's CP0 and the R3010 FPU first): platform
 # independent; tests in test/
-idf_component_register(SRCS "mips.c" "mips_wait.c" "mips_fpu.c" "mips_dis.c" "mips_jit.c" "mips_jit_rv.c"
+idf_component_register(SRCS "mips.c" "mips_wait.c" "mips_fpu.c" "mips_dis.c" "mips_dbg.c" "mips_jit.c" "mips_jit_rv.c"
                        INCLUDE_DIRS "include"
-                       PRIV_REQUIRES esp_mm
+                       PRIV_REQUIRES esp_mm emudbg
                        LDFRAGMENTS linker.lf)
 
 # The emulation loop: jump tables for the switches (the IDF turns them off
