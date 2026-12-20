@@ -245,6 +245,13 @@ static void update_irq(ip12_t *m)
     uint8_t l1 = (uint8_t)(m->local1 | ((map & m->map_mask1) ? 0x08 : 0) | (m->vr_pending ? 0x80 : 0));
     uint8_t lines = (uint8_t)(((l0 & m->local0_mask) ? 0x02 : 0) | ((l1 & m->local1_mask) ? 0x04 : 0) |
                               (m->timer[0] ? 0x08 : 0) | (m->timer[1] ? 0x10 : 0) | (m->bus_error ? 0x20 : 0));
+#ifdef MIPS_III
+    if (m->cpu.model.mips3) {
+        /* On IP20 the R4000 FPU is on-chip, so INT2's lines sit on Int0..Int4
+         * (IP2..IP6) instead of IP12's Int1..Int5. */
+        lines >>= 1;
+    }
+#endif
     mips_set_irq(&m->cpu, lines);
 }
 
@@ -386,14 +393,35 @@ static void map_memory(ip12_t *m)
     for (int b = IP12_BANKS - 1; b >= 0; b--) {
         uint32_t cfg = (b & 1) ? m->memcfg[b >> 1] & 0xFFFF : m->memcfg[b >> 1] >> 16;
         uint32_t base = cfg & 0x3F, units = ((cfg >> 8) & 15) + 1;
-        if (base == 0x3F) {
+        if (m->cpu.model.mips3) {
+            if (!(cfg & 0x2000)) continue;
+            base = cfg & 0xFF;
+            units = ((cfg >> 8) & 31) + 1;
+        } else if (base == 0x3F) {
             continue;
         }
         for (uint32_t i = 0; i < units && base + i < 64; i++) {
             uint32_t u = base + i;
             if (m->cfg.bank_mb[b] && m->cfg.bank_ram[b]) {
                 uint32_t size = (uint32_t)m->cfg.bank_mb[b] << 20;
-                m->unit[u] = m->cfg.bank_ram[b] + ((i << 22) & (size - 1));
+                uint32_t offset = i << 22;
+                if (m->cpu.model.mips3) {
+                    /* On the MC a two-rank bank selects its second rank
+                     * with the top bit of the programmed window. */
+                    bool second = (cfg & 0x4000) && i >= units / 2;
+                    bool dual = size == (8u << 20) || size == (32u << 20);
+                    if (second && !dual) {
+                        m->unit[u] = NULL;
+                        m->unit_kind[u] = IP12_UNIT_EMPTY;
+                        continue;
+                    }
+                    if (dual) {
+                        size /= 2;
+                        offset = (offset & (size - 1)) + (second ? size : 0);
+                        size *= 2;
+                    }
+                }
+                m->unit[u] = m->cfg.bank_ram[b] + (offset & (size - 1));
                 m->unit_kind[u] = IP12_UNIT_RAM;
             } else {
                 m->unit[u] = NULL;
@@ -2066,6 +2094,16 @@ static int io_read(ip12_t *m, uint32_t pa, int size, uint32_t *v)
 {
     int e;
     if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+#ifdef MIPS_III
+        if (m->cpu.model.mips3) {
+            uint32_t off = pa - 0x1FA00000u;
+            /* RPSS is free-running. MC bank registers are paired halves. */
+            uint32_t word = off / 8 == 0x1000 / 8 ? (uint32_t)(m->cpu.clk / 10) :
+                            off < sizeof(m->mc) * 2 ? m->mc[off >> 3] : 0;
+            *v = lanes_get(word, pa, size);
+            return 0;
+        }
+#endif
         e = pic_read(m, pa, size, v);
     } else if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
         e = hpc_read(m, pa, size, v);
@@ -2108,10 +2146,23 @@ static void io_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
 {
     io_trace(m, true, pa, size, v);
     if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+#ifdef MIPS_III
+        if (m->cpu.model.mips3) {
+            unsigned reg = (pa - 0x1FA00000u) >> 3;
+            if (reg < sizeof(m->mc) / sizeof(m->mc[0])) {
+                m->mc[reg] = lanes_put(m->mc[reg], pa, size, v);
+                if (reg == 0xC0 / 8 || reg == 0xC8 / 8) {
+                    m->memcfg[reg - 0xC0 / 8] = m->mc[reg];
+                    map_memory(m);
+                }
+            }
+            return;
+        }
+#endif
         pic_write(m, pa, size, v);
     } else if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
         hpc_write(m, pa, size, v);
-    } else if (pa >= 0x1FC00000u && pa < 0x1FC40000u) {
+    } else if (pa >= 0x1FC00000u && pa < 0x1FC00000u + m->info->prom_bytes) {
         /* (the EPROM: writes go nowhere) */
     } else if (pa >= 0x1FC00000u && pa < 0x20000000u) {
         write_error(m, DEV_PROM_HIGH, pa);
@@ -2132,9 +2183,16 @@ static void io_write(ip12_t *m, uint32_t pa, int size, uint32_t v)
 
 /* ---- The CPU's bus ---- */
 
+/* IP20 aliases the low 512 KB of RAM at physical zero for vectors. */
+static inline uint32_t ram_alias(const ip12_t *m, uint32_t pa)
+{
+    return m->cpu.model.mips3 && pa < 0x80000u ? pa + 0x08000000u : pa;
+}
+
 static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
 {
     ip12_t *m = ctx;
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
@@ -2147,7 +2205,7 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
             *v = lanes_get(m->floating, pa, size);
             return 0;
         }
-    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+    } else if (pa - 0x1FC00000u < m->info->prom_bytes) {
         m->cpu.clk += WAIT_PROM;
         *v = be_get(m->cfg.prom + (pa - 0x1FC00000u), size);
         return 0;
@@ -2158,6 +2216,7 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
 static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
 {
     ip12_t *m = ctx;
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
@@ -2165,7 +2224,7 @@ static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
             *insn = ram_get(p, pa & 0x3FFFFC, 4);
             return 0;
         }
-    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+    } else if (pa - 0x1FC00000u < m->info->prom_bytes) {
         m->cpu.clk += WAIT_PROM;
         *insn = be_get(m->cfg.prom + (pa - 0x1FC00000u), 4);
         return 0;
@@ -2176,6 +2235,7 @@ static int bus_fetch(void *ctx, uint32_t pa, uint32_t *insn)
 static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
 {
     ip12_t *m = ctx;
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         uint8_t *p = m->unit[pa >> 22];
         if (p) {
@@ -2195,13 +2255,14 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
 static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
 {
     ip12_t *m = ctx;
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
         if (p) {
             *word = ram_get(p, pa & 0x3FFFFCu, 4);
             return 0;
         }
-    } else if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+    } else if (pa - 0x1FC00000u < m->info->prom_bytes) {
         *word = be_get(m->cfg.prom + ((pa - 0x1FC00000u) & ~3u), 4);
         return 0;
     }
@@ -2295,7 +2356,18 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
 {
     memset(m, 0, sizeof(*m));
     m->cfg = *cfg;
+    const mips_model_t *cpu = &s_cpu;
+#ifdef MIPS_III
+    static const mips_model_t r4000 = {
+        .prid = 0x0430, .fpu = true, .fcr0 = 0x0500, .mips3 = true,
+        .icache_kb = 8, .dcache_kb = 8, .iblock = 4, .dblock = 4,
+        .config = 0x00000240u,          /* 8 KB primary I/D, SysAD clock /2 (50 MHz bus / 100 MHz CPU) */
+    };
+    if (cfg->model == SGI_INDIGO_R4000) cpu = &r4000;
+    m->info = sgi_model_info(cfg->model);
+#else
     m->info = sgi_model_info(SGI_INDIGO_R3000);
+#endif
     m->clk_us = m->info->cpu_hz / 1000000;
     /* (RAM for the translator's stores, D-cache refills and uncached loads:
        bus_write()'s units, no wait states, the memory bus's last word kept;
@@ -2304,13 +2376,13 @@ void ip12_init(ip12_t *m, const ip12_config_t *cfg)
                              .ram = m->unit, .ram_units = 64, .ram_shift = 22, .ram_last = &m->floating,
                              .ram_read_wait = WAIT_RAM };
     if (cfg->dcache_mem) {
-        mips_init_split(&m->cpu, &s_cpu, &bus, cfg->cache_mem, cfg->dcache_mem);
+        mips_init_split(&m->cpu, cpu, &bus, cfg->cache_mem, cfg->dcache_mem);
     } else {
-        mips_init(&m->cpu, &s_cpu, &bus, cfg->cache_mem);
+        mips_init(&m->cpu, cpu, &bus, cfg->cache_mem);
     }
     /* IRIX's idle loop passes without the CPU (mips.h: the devices run
        between slices, so nothing it reads changes inside one) */
-    m->cpu.wait_skip = true;
+    m->cpu.wait_skip = !cpu->mips3;
     /* the 8254: counter 2 from a 1 MHz clock, its OUT clocking counters 0 and 1 */
     const pit8254_clock_t clocks[3] = {
         { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = m->clk_us },
@@ -2352,6 +2424,12 @@ void ip12_reset(ip12_t *m, ip12_reset_t kind)
     m->cpuctrl = 0x0002;
     m->sysid = PIC_SYSID;
     m->memcfg[0] = m->memcfg[1] = 0x003F003Fu;
+#ifdef MIPS_III
+    if (m->cpu.model.mips3) {
+        memset(m->mc, 0, sizeof(m->mc));
+        m->memcfg[0] = m->memcfg[1] = 0;
+    }
+#endif
     m->parity = m->cpu_paraddr = m->dma_paraddr = 0;
     m->bus_error = false;
     m->reset_pending = false;
@@ -2420,11 +2498,12 @@ bool ip12_nvram_changed(ip12_t *m)
 
 int ip12_peek_phys(const ip12_t *m, uint32_t pa)
 {
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         const uint8_t *p = m->unit[pa >> 22];
         return p ? p[(pa & 0x3FFFFF) ^ 3] : -1;
     }
-    if (pa - 0x1FC00000u < IP12_PROM_BYTES) {
+    if (pa - 0x1FC00000u < m->info->prom_bytes) {
         return m->cfg.prom[pa - 0x1FC00000u];
     }
     return -1;
@@ -2450,6 +2529,7 @@ void ip12_poke(ip12_t *m, uint32_t va, uint8_t v)
     } else {
         return;
     }
+    pa = ram_alias(m, pa);
     if (pa < 0x10000000u) {
         uint8_t *p = m->unit[pa >> 22];
         if (p) {

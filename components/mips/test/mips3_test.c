@@ -140,10 +140,27 @@ int main(void)
     /* ERET returns to EPC */
     init_cpu(&m, true);
     m.epc = 0x80000040u;
-    m.status |= 0x02u;                                                          /* EXL=1 */
+    m.status = 0x02u;                                                          /* EXL=1 */
     s_mem[0] = (0x10u << 26) | (0x10u << 21) | 0x18u;                           /* eret */
     mips_step(&m);
     check(m.pc == 0x80000040u && (m.status & 0x02u) == 0, "eret jumps to EPC and clears EXL");
+
+    init_cpu(&m, true);
+    check((m.status & 4u) && (m.config & 0x8000u), "R4000 reset ERL and BE");
+    mips_cp0_write(&m, 16, 3);
+    check(mips_cp0_read(&m, 16) == 0x8003u, "IP20 Config write preserves BE");
+    mips_cp0_write(&m, 12, 0x00410000u);
+    s_mem[0] = 0xAC220000u;             /* sw v0,0(at) */
+    mips_set_reg64(&m, 1, 0xFFFFFFFFBFA00030ull);
+    mips_set_reg64(&m, 2, 0x1234);
+    mips_step(&m);
+    check(s_mem[12] == 0x1234, "Status.DE does not isolate IP20 MMIO");
+    s_mem[1] = 0x0000000Cu;
+    mips_step(&m);
+    check(m.pc == 0xBFC00380u && m.epc == 0x80000004u && (m.status & 2), "bootstrap exception");
+    s_mem[0x380 / 4] = 0x0000000Cu;
+    mips_step(&m);
+    check(m.epc == 0x80000004u, "nested exception preserves EPC");
 
     /* 6. R3000A (mips3=false) still traps MIPS_EXC_RI on MIPS III opcodes */
     init_cpu(&m, false);

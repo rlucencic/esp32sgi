@@ -5,6 +5,15 @@
 #include "sgi.h"
 
 static const sgi_model_info_t s_models[SGI_MODELS] = {
+#ifdef MIPS_III
+    [SGI_INDIGO_R4000] = {
+        .name = "IRIS Indigo R4000",
+        .board = "IP20",
+        .cpu = "MIPS R4000 at 100 MHz",
+        .cpu_hz = 100000000,
+        .prom_bytes = 512 * 1024,
+    },
+#endif
     [SGI_INDIGO_R3000] = {
         .name = "IRIS Indigo R3000",
         .board = "IP12",
@@ -25,6 +34,10 @@ const sgi_model_info_t *sgi_model_info(sgi_model_t model)
  * CPU's byte order: the same bytes as MAME's once normalised)
  */
 static const sgi_prom_t s_proms[] = {
+#ifdef MIPS_III
+    { SGI_INDIGO_R4000, "SGI Version 4.0.5D Rev A IP20, Aug 19, 1992", 0xBFE2AA8Bu },
+    { SGI_INDIGO_R4000, "SGI Version 4.0.5G Rev B IP20, Nov 10, 1992", 0x695355EFu },
+#endif
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Jul 9, 1992", 0x25CA912Fu },
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev D LG1/GR2, Mar 24, 1992", 0xEA4329EFu },
     { SGI_INDIGO_R3000, "SGI Version 4.0.1 Rev C LG1/GR2, Feb 14, 1992", 0x40EAE7A0u },
@@ -81,6 +94,12 @@ bool sgi_prom_normalize(sgi_model_t model, uint8_t *image, size_t size)
     if (m == NULL || image == NULL || size != m->prom_bytes) {
         return false;
     }
+#ifdef MIPS_III
+    if (model == SGI_INDIGO_R4000 && !contains(image, size, "SGI-IP20", 0) &&
+        !contains(image, size, "SGI-IP20", 1)) {
+        return false;
+    }
+#endif
     if (contains(image, size, "SGI Version", 0)) {
         return true;
     }

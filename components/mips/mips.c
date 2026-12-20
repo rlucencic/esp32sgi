@@ -135,7 +135,7 @@ static inline bool is_user(const mips_t *m)
 
 static void update_caches(mips_t *m)
 {
-    bool swapped = (m->status & MIPS_SR_SWC) != 0;
+    bool swapped = !m->model.mips3 && (m->status & MIPS_SR_SWC) != 0;
     m->icur = swapped ? &m->dc : &m->ic;
     m->dcur = swapped ? &m->ic : &m->dc;
 }
@@ -221,6 +221,13 @@ void mips_reset(mips_t *m)
     m->epc = m->pc;
     m->status &= ~(MIPS_SR_SWC | MIPS_SR_KUC | MIPS_SR_IEC | MIPS_SR_TS);
     m->status |= MIPS_SR_BEV;
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        m->errorepc = m->pc;
+        m->status |= 4u;                /* ERL */
+        m->config = (m->model.config & ~0x3Fu) | 0x8000u;            /* big-endian bus (Config.BE) */
+    }
+#endif
     m->random_epoch = m->clk;
     m->pc = 0xBFC00000u;
     m->npc = m->pc + 4;
@@ -232,7 +239,7 @@ void mips_reset(mips_t *m)
 void mips_set_irq(mips_t *m, uint8_t lines)
 {
     m->irq = lines & 0x3F;
-    if ((m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
+    if ((!m->model.mips3 || !(m->status & 6u)) && (m->status & MIPS_SR_IEC) && (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
         m->chain_end = (uint32_t)m->clk;                /* (translated code: back to the dispatcher, which takes it) */
     }
 }
@@ -253,6 +260,21 @@ void mips_exception(mips_t *m, int code, bool utlb)
         m->r[m->ld_reg] = m->ld_val;
     }
     m->ld_reg = m->nld_reg = 0;
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        /* R4000 keeps EPC and BD on a nested exception. */
+        bool nested = (m->status & 2u) != 0;
+        if (!nested) {
+            m->epc = m->delay ? m->pc - 4 : m->pc;
+            m->cause = (m->cause & ~MIPS_CAUSE_BD) | (m->delay ? MIPS_CAUSE_BD : 0);
+        }
+        m->cause = (m->cause & ~(MIPS_CAUSE_CE | 0x7Cu)) | (uint32_t)code << 2;
+        m->status |= 2u;
+        m->pc = (m->status & MIPS_SR_BEV ? 0xBFC00200u : 0x80000000u)
+                + (utlb && !nested ? 0 : 0x180u);
+        goto vector;
+    }
+#endif
     uint32_t bd = 0;
     m->epc = m->pc;
     if (m->delay) {
@@ -264,6 +286,9 @@ void mips_exception(mips_t *m, int code, bool utlb)
     m->status = (m->status & ~0x3Fu) | ((m->status << 2) & 0x3Cu);
     uint32_t base = (m->status & MIPS_SR_BEV) ? 0xBFC00100u : 0x80000000u;
     m->pc = base + (utlb ? 0 : 0x80);
+#ifdef MIPS_III
+vector:
+#endif
     m->npc = m->pc + 4;
     m->delay = false;
     m->exceptions++;
@@ -563,7 +588,7 @@ bool mips_peek_load(const mips_t *m, uint32_t va, int size, uint32_t *value)
 {
     uint32_t pa, w;
     bool cached;
-    if ((va & (uint32_t)(size - 1)) || (m->status & MIPS_SR_ISC) || !m->bus.peek ||
+    if ((va & (uint32_t)(size - 1)) || (!m->model.mips3 && (m->status & MIPS_SR_ISC)) || !m->bus.peek ||
         !peek_translate(m, va, &pa, &cached)) {
         return false;
     }
@@ -669,7 +694,7 @@ static bool load(mips_t *m, uint32_t va, int size, uint32_t *out)
         return false;
     }
     mips_cache_t *c = m->dcur;
-    if (m->status & MIPS_SR_ISC) {
+    if (!m->model.mips3 && (m->status & MIPS_SR_ISC)) {
         /* isolated: the cache's data whatever its tag; CM says whether it
            would have hit ([R30xx] ch. 5; [R3051] §5) */
         uint32_t w = 0;
@@ -711,7 +736,7 @@ static bool store(mips_t *m, uint32_t va, int size, uint32_t v)
         return false;
     }
     mips_cache_t *c = m->dcur;
-    if (m->status & MIPS_SR_ISC) {
+    if (!m->model.mips3 && (m->status & MIPS_SR_ISC)) {
         /* isolated: the cache only, a word written with its tag, a partial
            word invalidating the entry */
         if (c->w) {
@@ -833,7 +858,7 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
         if (m->model.mips3) m->epc = v;
         break;
     case 16:
-        if (m->model.mips3) m->config = v;
+        if (m->model.mips3) m->config = (m->config & ~0x3Fu) | (v & 0x3Fu);
         break;
     case 30:
         if (m->model.mips3) m->errorepc = v;
@@ -916,7 +941,7 @@ void mips_step(mips_t *m)
     }
 
     /* interrupts, between instructions (the fetched one doesn't run) */
-    if ((m->status & MIPS_SR_IEC) &&
+    if ((!m->model.mips3 || !(m->status & 6u)) && (m->status & MIPS_SR_IEC) &&
         (((m->cause & 0x300u) | mips_ip_lines(m)) & m->status & MIPS_SR_IM)) {
         mips_exception(m, MIPS_EXC_INT, false);
         return;
@@ -1717,6 +1742,11 @@ void mips_step(mips_t *m)
         m->pc = m->npc;
         m->npc = next;
         m->delay = branch;
+#ifdef MIPS_III
+        if (m->model.mips3 && branch && next != m->pc + 4) {
+            m->clk += 2;                /* R4000 superpipeline taken-branch latency */
+        }
+#endif
     }
     m->insns++;
 }

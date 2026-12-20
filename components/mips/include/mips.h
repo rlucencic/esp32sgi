@@ -98,6 +98,9 @@ typedef struct {
     uint32_t fcr0;                      /* its FCR0 (Imp 3; 0 with no FPU) */
     int fpu_irq;                        /* the interrupt input its interrupt drives (the IP12's 0) */
     bool mips3;                         /* MIPS III (64-bit R4000/R4400; requires -DMIPS_III) */
+#ifdef MIPS_III
+    uint32_t config;                    /* Config reset straps, bits 31:6 */
+#endif
 } mips_model_t;
 
 /* The machine's side. Addresses are physical, values big-endian numbers of

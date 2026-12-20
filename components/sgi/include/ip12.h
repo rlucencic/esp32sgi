@@ -73,6 +73,9 @@ typedef struct {
     uint8_t bank_mb[IP12_BANKS];    /* each bank's SIMMs: 0 (empty), 8, 16 or 32 MB */
     uint8_t *bank_ram[IP12_BANKS];  /* their memory (bank_mb MB each, 4-aligned; host-order words since
                                        2026-12-16, the byte at pa the host's pa ^ 3: ip12.c's ram_get()) */
+#ifdef MIPS_III
+    sgi_model_t model;
+#endif
     const uint8_t *prom;            /* the boot PROM, 256 KB, big-endian (sgi_prom_normalize()) */
     void *cache_mem;                /* the CPU's caches: ip12_cache_bytes() of them, 4-aligned */
     void *dcache_mem;               /* or apart: cache_mem the I-cache's ip12_icache_bytes(), this the
@@ -139,6 +142,9 @@ typedef struct ip12 {
     uint32_t clk_us;                /* CPU clocks a microsecond */
     /* the PIC */
     uint32_t cpuctrl, sysid, memcfg[2];
+#ifdef MIPS_III
+    uint32_t mc[64];                /* IP20 MC register latches, 8-byte stride */
+#endif
     uint32_t refresh, parity, cpu_paraddr, dma_paraddr;
     uint32_t gio_slot[2], gio_burst, gio_delay;
     uint32_t tw[4];                 /* the three-way transfer registers (0x80000-0x8000C) */

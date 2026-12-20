@@ -35,7 +35,12 @@ $(BUILD)/libmipsshim.so: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -frounding-math -shared -fPIC $(SRCS) -lm -o $@
 
-test: all
+$(BUILD)/mips3_test: mips3_test.c $(filter-out shim.c,$(SRCS)) $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -DMIPS_III $(filter %.c,$^) -lm -o $@
+
+test: all $(BUILD)/mips3_test
+	$(BUILD)/mips3_test
 	$(PYTHON) -I programs.py --llvm $(LLVM) --lib $(BUILD)/libmipsshim.so
 	$(PYTHON) -I roundtrip.py --llvm $(LLVM) --lib $(BUILD)/libmipsshim.so
 	$(PYTHON) -I diff.py --lib $(BUILD)/libmipsshim.so
