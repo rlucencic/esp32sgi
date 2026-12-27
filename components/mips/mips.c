@@ -1588,6 +1588,7 @@ void mips_step(mips_t *m)
             break;
         }
 #endif
+        /* fall through */
     case 0x31:
     case 0x32:
     case 0x33: {
@@ -1626,6 +1627,7 @@ void mips_step(mips_t *m)
             break;
         }
 #endif
+        /* fall through */
     case 0x39:
     case 0x3A:
     case 0x3B: {
