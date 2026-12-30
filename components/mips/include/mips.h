@@ -262,6 +262,7 @@ typedef struct mips {
     uint64_t r64[32], hi64, lo64;
     uint32_t entrylo1, pagemask, wired, compare, config, lladdr, errorepc;
     bool llbit;
+    struct { uint32_t hi, lo0, lo1, mask; } tlb3[48];
 #endif
     /* The wait-loop skip: on while set and the bus has peek (the machine's
        choice; off after mips_init()) */

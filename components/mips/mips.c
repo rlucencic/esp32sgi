@@ -229,6 +229,12 @@ void mips_init_split(mips_t *m, const mips_model_t *model, const mips_bus_t *bus
         m->tlb[i].hi = (0x80000u + (uint32_t)i) << 12;
         m->tlb[i].lo = 0;
     }
+#ifdef MIPS_III
+    for (int i = 0; i < 48; i++) {
+        m->tlb3[i].hi = (0x80000u + (uint32_t)i * 2u) << 12;
+        m->tlb3[i].lo0 = m->tlb3[i].lo1 = m->tlb3[i].mask = 0;
+    }
+#endif
     mips_tlb_changed(m);
     m->ts_e[0] = m->ts_e[1] = -1;
     m->status = MIPS_SR_BEV;
@@ -497,8 +503,59 @@ static bool tlb_translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *c
 /* The segments: kuseg (mapped; the only one in user mode), kseg0 (unmapped,
  * cached), kseg1 (unmapped, uncached), kseg2 (mapped)
  */
+#ifdef MIPS_III
+static int tlb3_search(const mips_t *m, uint32_t va, uint32_t asid)
+{
+    for (int i = 0; i < 48; i++) {
+        uint32_t mask = m->tlb3[i].mask;
+        uint32_t vpn_mask = ~(mask | 0x1FFFu);
+        if ((m->tlb3[i].hi & vpn_mask) != (va & vpn_mask)) {
+            continue;
+        }
+        bool global = ((m->tlb3[i].lo0 & m->tlb3[i].lo1) & 1u) != 0;
+        if (global || (m->tlb3[i].hi & 0xFFu) == asid) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool tlb3_translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *cached)
+{
+    int e = tlb3_search(m, va, m->entryhi & 0xFFu);
+    int code = acc == ACC_STORE ? MIPS_EXC_TLBS : MIPS_EXC_TLBL;
+    if (e < 0) {
+        tlb_exception(m, va, code, (int32_t)va >= 0);
+        return false;
+    }
+    uint32_t half_mask = (m->tlb3[e].mask >> 1) | 0xFFFu;
+    uint32_t odd_bit = half_mask + 1u;
+    uint32_t lo = (va & odd_bit) ? m->tlb3[e].lo1 : m->tlb3[e].lo0;
+    if (!(lo & 2u)) {                   /* V bit */
+        tlb_exception(m, va, code, false);
+        return false;
+    }
+    if (acc == ACC_STORE && !(lo & 4u)) { /* D bit */
+        tlb_exception(m, va, MIPS_EXC_MOD, false);
+        return false;
+    }
+    uint32_t pfn = (lo >> 6) & 0xFFFFFu;
+    *pa = ((pfn << 12) & ~half_mask) | (va & half_mask);
+    *cached = (((lo >> 3) & 7u) != 2u);
+    return true;
+}
+#endif
+
 static inline bool translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool *cached)
 {
+#ifdef MIPS_III
+    if (m->model.mips3 && (int32_t)va >= 0 && (m->status & 0x04u)) {
+        /* ERL=1: kuseg is unmapped and uncached */
+        *pa = va;
+        *cached = false;
+        return true;
+    }
+#endif
     if ((int32_t)va < 0) {
         if (is_user(m)) {
             address_error(m, va, acc == ACC_STORE);
@@ -510,6 +567,11 @@ static inline bool translate(mips_t *m, uint32_t va, int acc, uint32_t *pa, bool
             return true;
         }
     }
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        return tlb3_translate(m, va, acc, pa, cached);
+    }
+#endif
     return tlb_translate(m, va, acc, pa, cached);
 }
 
@@ -799,7 +861,15 @@ uint32_t mips_cp0_read(mips_t *m, int n)
 {
     switch (n & 31) {
     case 0: return m->index;
-    case 1: return mips_random(m) << 8;
+    case 1:
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            uint32_t w = m->wired < 48 ? m->wired : 0;
+            uint32_t span = 48u - w;
+            return 47u - (uint32_t)((m->clk - m->random_epoch) % span);
+        }
+#endif
+        return mips_random(m) << 8;
     case 2: return m->entrylo;
 #ifdef MIPS_III
     case 3: return m->model.mips3 ? m->entrylo1 : 0;
@@ -834,9 +904,21 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
 {
     switch (n & 31) {
     case 0:
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            m->index = (m->index & 0x80000000u) | (v & 0x3Fu);
+            break;
+        }
+#endif
         m->index = (m->index & 0x80000000u) | (v & 0x3F00u);   /* (P is tlbp's) */
         break;
     case 2:
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            m->entrylo = v & 0x3FFFFFFFu;
+            break;
+        }
+#endif
         m->entrylo = v & LO_MASK;
         break;
 #ifdef MIPS_III
@@ -856,6 +938,12 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
         break;
 #endif
     case 10:
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            m->entryhi = v & 0xFFFFE0FFu;
+            break;
+        }
+#endif
         m->entryhi = v & HI_MASK;                       /* (the recent lookups carry their ASID) */
         break;
 #ifdef MIPS_III
@@ -893,6 +981,40 @@ void mips_cp0_write(mips_t *m, int n, uint32_t v)
 
 static void tlb_op(mips_t *m, uint32_t fn)
 {
+#ifdef MIPS_III
+    if (m->model.mips3) {
+        switch (fn) {
+        case 0x01: {                    /* TLBR */
+            int e = (int)(m->index & 0x3Fu);
+            if (e < 48) {
+                m->entryhi = m->tlb3[e].hi;
+                m->entrylo = m->tlb3[e].lo0;
+                m->entrylo1 = m->tlb3[e].lo1;
+                m->pagemask = m->tlb3[e].mask;
+            }
+            return;
+        }
+        case 0x02:                      /* TLBWI */
+        case 0x06: {                    /* TLBWR */
+            int e = fn == 0x02 ? (int)(m->index & 0x3Fu) : (int)mips_cp0_read(m, 1);
+            if (e < 48) {
+                m->tlb3[e].hi = m->entryhi & 0xFFFFE0FFu;
+                m->tlb3[e].lo0 = m->entrylo & 0x3FFFFFFFu;
+                m->tlb3[e].lo1 = m->entrylo1 & 0x3FFFFFFFu;
+                m->tlb3[e].mask = m->pagemask & 0x01FFE000u;
+            }
+            return;
+        }
+        case 0x08: {                    /* TLBP */
+            int e = tlb3_search(m, m->entryhi & 0xFFFFE000u, m->entryhi & 0xFFu);
+            m->index = e >= 0 ? (uint32_t)e : (m->index | 0x80000000u);
+            return;
+        }
+        default:
+            return;
+        }
+    }
+#endif
     switch (fn) {
     case 0x01: {                        /* TLBR */
         int e = (m->index >> 8) & 63;

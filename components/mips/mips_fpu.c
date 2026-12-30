@@ -361,14 +361,28 @@ void mips_fpu_cop1(mips_t *m, uint32_t insn)
         m->clk = m->fpu_ready + 1;      /* (interlocked) */
     }
     switch (rs) {
-    case 0x00:                          /* MFC1 (the integer register's load delay) */
+    case 0x00:                          /* MFC1 */
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            mips_set_reg(m, (int)rt, m->fpr[fs]);
+            return;
+        }
+#endif
         m->nld_reg = (uint8_t)rt;
         m->nld_val = m->fpr[fs];
         return;
-    case 0x02:                          /* CFC1 */
+    case 0x02: {                        /* CFC1 */
+        uint32_t v = fs == 0 ? m->model.fcr0 : fs == 31 ? m->fcr31 : 0;
+#ifdef MIPS_III
+        if (m->model.mips3) {
+            mips_set_reg(m, (int)rt, v);
+            return;
+        }
+#endif
         m->nld_reg = (uint8_t)rt;
-        m->nld_val = fs == 0 ? m->model.fcr0 : fs == 31 ? m->fcr31 : 0;
+        m->nld_val = v;
         return;
+    }
     case 0x04:                          /* MTC1 */
         m->fpr[fs] = m->r[rt];
         return;

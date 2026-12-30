@@ -56,9 +56,10 @@ typedef struct ip22 {
 
     /* MC (Memory Controller) */
     uint32_t mc[64];
+    uint32_t mc_dma[32];            /* MC VDMA registers (0x1FA02000..0x1FA020FF, 8-byte stride) */
     uint32_t memcfg[2];
-    uint8_t *unit[64];              /* 0x08000000..0x17FFFFFF: 64 x 4 MB units */
-    uint8_t unit_kind[64];
+    uint8_t *unit[256];             /* 0x00000000..0x3FFFFFFF: 256 x 4 MB units */
+    uint8_t unit_kind[256];
     uint32_t floating;
 
     /* IOC2 / INT3 */
@@ -83,6 +84,8 @@ typedef struct ip22 {
     /* HPC3 */
     uint32_t hpc_scsi_cbp, hpc_scsi_nbdp, hpc_scsi_bc, hpc_scsi_ctrl;
     uint32_t hpc_scsi_gio, hpc_scsi_dev, hpc_scsi_dmacfg, hpc_scsi_piocfg;
+    uint32_t hpc_scsi1_cbp, hpc_scsi1_nbdp, hpc_scsi1_bc, hpc_scsi1_ctrl;
+    uint32_t hpc_scsi1_gio, hpc_scsi1_dev, hpc_scsi1_dmacfg, hpc_scsi1_piocfg;
     uint32_t hpc_enet_rx_cbp, hpc_enet_rx_nbdp, hpc_enet_rx_bc, hpc_enet_rx_ctrl;
     uint32_t hpc_enet_tx_cbp, hpc_enet_tx_nbdp, hpc_enet_tx_bc, hpc_enet_tx_ctrl;
     uint32_t hpc_enet_reset, hpc_enet_dmacfg, hpc_enet_piocfg;

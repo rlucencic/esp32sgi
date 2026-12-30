@@ -116,31 +116,41 @@ static inline uint32_t lanes_put(uint32_t word, uint32_t pa, int size, uint32_t 
 
 static void map_memory(ip22_t *m)
 {
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 256; i++) {
         m->unit[i] = NULL;
         m->unit_kind[i] = IP22_UNIT_NONE;
     }
-    /* MC MEMCFG0 (banks 0,1) and MEMCFG1 (banks 2,3):
-     * Each 16-bit halfword: bits 0..7 = base (4 MB units),
-     * bits 8..12 = (size_in_4MB - 1), bit 13 = valid.
-     * Physical RAM starts at 0x08000000 (unit 32 -> index 0 in m->unit[]). */
-    for (int b = 0; b < IP22_BANKS; b++) {
+    /* IP24/IP22 MC MEMCFG0 (banks 0,1) and MEMCFG1 (banks 2,3):
+     * Each 16-bit halfword: bits 0..7 = base (16 MB units -> << 24, i.e. * 4 in 4 MB units),
+     * bits 8..12 = (size_in_4MB - 1), bit 13 = valid, bit 14 = dual-rank. */
+    for (int b = IP22_BANKS - 1; b >= 0; b--) {
         uint16_t cfg = (uint16_t)(m->memcfg[b >> 1] >> ((b & 1) ? 0 : 16));
         if (!(cfg & 0x2000u)) {
             continue;
         }
-        unsigned base = cfg & 0xFFu;
-        unsigned units = ((cfg >> 8) & 0x1Fu) + 1u;
+        unsigned base_u = (cfg & 0xFFu) * 4u;
+        unsigned units = (((cfg >> 8) & 0x1Fu) + 1u) * 4u;
         uint8_t *ram = m->cfg.bank_ram[b];
-        unsigned ram_units = m->cfg.bank_mb[b] / 4u;
+        uint32_t size = (uint32_t)m->cfg.bank_mb[b] << 20;
         for (unsigned u = 0; u < units; u++) {
-            unsigned phys_u = base + u;
-            if (phys_u < 32 || phys_u >= 96) {
+            unsigned idx = base_u + u;
+            if (idx >= 256) {
                 continue;
             }
-            unsigned idx = phys_u - 32;
-            if (ram && ram_units) {
-                m->unit[idx] = ram + ((size_t)(u % ram_units) << 22);
+            if (ram && size) {
+                uint32_t offset = u << 22;
+                bool second = (cfg & 0x4000u) && u >= units / 2;
+                bool dual = (size == (8u << 20) || size == (32u << 20) || size == (64u << 20));
+                if (second && !dual) {
+                    m->unit[idx] = NULL;
+                    m->unit_kind[idx] = IP22_UNIT_EMPTY;
+                    continue;
+                }
+                if (dual) {
+                    uint32_t half = size / 2;
+                    offset = (offset & (half - 1)) + (second ? half : 0);
+                }
+                m->unit[idx] = ram + (offset & (size - 1));
                 m->unit_kind[idx] = IP22_UNIT_RAM;
             } else {
                 m->unit[idx] = NULL;
@@ -155,8 +165,8 @@ static bool dma_read_ram(ip22_t *m, uint32_t pa, uint8_t *dst, uint32_t len)
     for (uint32_t i = 0; i < len; i++) {
         uint32_t a = pa + i;
         if (a < 0x80000u) a += 0x08000000u;
-        if (a < 0x08000000u || a >= 0x18000000u) return false;
-        const uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (a >= 0x40000000u) return false;
+        const uint8_t *u = m->unit[a >> 22];
         if (!u) return false;
         dst[i] = u[(a & 0x3FFFFFu) ^ 3];
     }
@@ -168,8 +178,8 @@ static bool dma_write_ram(ip22_t *m, uint32_t pa, const uint8_t *src, uint32_t l
     for (uint32_t i = 0; i < len; i++) {
         uint32_t a = pa + i;
         if (a < 0x80000u) a += 0x08000000u;
-        if (a < 0x08000000u || a >= 0x18000000u) return false;
-        uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (a >= 0x40000000u) return false;
+        uint8_t *u = m->unit[a >> 22];
         if (!u) return false;
         u[(a & 0x3FFFFFu) ^ 3] = src[i];
     }
@@ -426,6 +436,21 @@ static int hpc3_read(ip22_t *m, uint32_t pa, int size, uint32_t *v)
         *v = lanes_get(word, pa, size);
         return 0;
     }
+    if (off >= 0x14000u && off < 0x18000u) {
+        switch (off) {
+        case 0x14000u: word = m->hpc_scsi1_cbp; break;
+        case 0x14004u: word = m->hpc_scsi1_nbdp; break;
+        case 0x15000u: word = m->hpc_scsi1_bc; break;
+        case 0x15004u: word = m->hpc_scsi1_ctrl; break;
+        case 0x15008u: word = m->hpc_scsi1_gio; break;
+        case 0x1500Cu: word = m->hpc_scsi1_dev; break;
+        case 0x15010u: word = m->hpc_scsi1_dmacfg; break;
+        case 0x15014u: word = m->hpc_scsi1_piocfg; break;
+        default: word = 0; break;
+        }
+        *v = lanes_get(word, pa, size);
+        return 0;
+    }
     if (off >= 0x18000u && off < 0x1C000u) {
         switch (off) {
         case 0x18000u: word = m->hpc_enet_rx_cbp; break;
@@ -466,10 +491,12 @@ static int hpc3_read(ip22_t *m, uint32_t pa, int size, uint32_t *v)
         *v = size == 1 ? b : lanes_get(b, pa, size);
         return 0;
     }
-    /* HAL2 audio register stubs */
+    /* HAL2 audio register stubs (0x58000 = REV, 0x58010 = ISR) */
     if (off >= 0x58000u && off < 0x58100u) {
         unsigned r = (off - 0x58000u) >> 2;
-        word = (r == 4) ? 0x00004011u : m->hal2_regs[r & 63]; /* HAL2 rev */
+        if (r == 0) word = 0x00004011u;                 /* HAL2 revision */
+        else if (r == 4) word = m->hal2_regs[4] & ~1u;  /* ISR: TSTATUS=0 (ready) */
+        else word = m->hal2_regs[r & 63];
         *v = lanes_get(word, pa, size);
         return 0;
     }
@@ -488,8 +515,8 @@ static int hpc3_read(ip22_t *m, uint32_t pa, int size, uint32_t *v)
         } else if (ioff == 0x50u) {
             b = m->ioc_panel;
         } else if (ioff == 0x58u) {
-            /* SYSID: bit 4 = 0 (Guiness/Indy), bits 0..3 = board rev 1 */
-            b = 0x01u;
+            /* SYSID: bit 5 = 1 (Guiness/Indy IOC2), bits 0..3 = board rev 1 */
+            b = 0x21u;
         } else if (ioff == 0x70u) {
             b = m->ioc_reset;
         } else if (ioff == 0x74u) {
@@ -545,6 +572,20 @@ static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
         case 0x1100Cu: m->hpc_scsi_dev = lanes_put(m->hpc_scsi_dev, pa, size, v); break;
         case 0x11010u: m->hpc_scsi_dmacfg = lanes_put(m->hpc_scsi_dmacfg, pa, size, v); break;
         case 0x11014u: m->hpc_scsi_piocfg = lanes_put(m->hpc_scsi_piocfg, pa, size, v); break;
+        default: break;
+        }
+        return;
+    }
+    if (off >= 0x14000u && off < 0x18000u) {
+        switch (off) {
+        case 0x14000u: m->hpc_scsi1_cbp = lanes_put(m->hpc_scsi1_cbp, pa, size, v); break;
+        case 0x14004u: m->hpc_scsi1_nbdp = lanes_put(m->hpc_scsi1_nbdp, pa, size, v); break;
+        case 0x15000u: m->hpc_scsi1_bc = lanes_put(m->hpc_scsi1_bc, pa, size, v); break;
+        case 0x15004u: m->hpc_scsi1_ctrl = lanes_put(m->hpc_scsi1_ctrl, pa, size, v); break;
+        case 0x15008u: m->hpc_scsi1_gio = lanes_put(m->hpc_scsi1_gio, pa, size, v); break;
+        case 0x1500Cu: m->hpc_scsi1_dev = lanes_put(m->hpc_scsi1_dev, pa, size, v); break;
+        case 0x15010u: m->hpc_scsi1_dmacfg = lanes_put(m->hpc_scsi1_dmacfg, pa, size, v); break;
+        case 0x15014u: m->hpc_scsi1_piocfg = lanes_put(m->hpc_scsi1_piocfg, pa, size, v); break;
         default: break;
         }
         return;
@@ -642,20 +683,17 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
 {
     ip22_t *m = ctx;
     uint32_t a = ram_alias(pa);
-    if (a >= 0x08000000u && a < 0x18000000u) {
-        unsigned idx = (a - 0x08000000u) >> 22;
+    if (a < 0x40000000u && m->unit_kind[a >> 22] != IP22_UNIT_NONE) {
+        unsigned idx = a >> 22;
         const uint8_t *u = m->unit[idx];
         if (u) {
             m->cpu.clk += WAIT_RAM;
             *v = ram_get(u, a & 0x3FFFFFu, size);
             return 0;
         }
-        if (m->unit_kind[idx] == IP22_UNIT_EMPTY) {
-            m->cpu.clk += WAIT_RAM;
-            *v = lanes_get(m->floating, a, size);
-            return 0;
-        }
-        return 1;
+        m->cpu.clk += WAIT_RAM;
+        *v = lanes_get(m->floating, a, size);
+        return 0;
     }
     if (pa - 0x1FC00000u < m->info->prom_bytes) {
         m->cpu.clk += WAIT_PROM;
@@ -678,6 +716,14 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
             word = (uint32_t)(m->cpu.clk / 10u); /* 10 MHz RPSS counter */
         } else if ((off & ~7u) == 0x0018u) {
             word = 0x00000005u; /* MC rev 5, no EISA (Indy/Guiness) */
+        } else if (off >= 0x2000u && off < 0x2100u) {
+            unsigned r = (off - 0x2000u) >> 3;
+            word = m->mc_dma[r];
+            if (r == 9 && (word & 0x40u)) {
+                /* First poll sees RUNNING=1, subsequent polls see DONE (0) */
+                m->mc_dma[9] &= ~0x40u;
+                m->mc_dma[8] = 0x40u;
+            }
         } else {
             unsigned reg = off >> 3;
             word = reg < 64 ? m->mc[reg] : 0;
@@ -701,8 +747,8 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
 {
     ip22_t *m = ctx;
     uint32_t a = ram_alias(pa);
-    if (a >= 0x08000000u && a < 0x18000000u) {
-        unsigned idx = (a - 0x08000000u) >> 22;
+    if (a < 0x40000000u && m->unit_kind[a >> 22] != IP22_UNIT_NONE) {
+        unsigned idx = a >> 22;
         uint8_t *u = m->unit[idx];
         m->floating = lanes_put(m->floating, a, size, v);
         if (u) {
@@ -717,7 +763,18 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
         return;
     }
     if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
-        unsigned reg = (pa - 0x1FA00000u) >> 3;
+        uint32_t off = pa - 0x1FA00000u;
+        if (off >= 0x2000u && off < 0x2100u) {
+            unsigned r = (off - 0x2000u) >> 3;
+            m->mc_dma[r] = lanes_put(m->mc_dma[r], pa, size, v);
+            /* Trigger VDMA on DMA_GIO_ADRSS (0x2028 -> r=5) or DMA_STDMA (0x2050 -> r=10) */
+            if (r == 5 || r == 10) {
+                m->mc_dma[9] = 0x40u;       /* DMA_RUN: RUNNING (clears after first poll) */
+                m->mc_dma[8] = 0;           /* DMA_CAUSE */
+            }
+            return;
+        }
+        unsigned reg = off >> 3;
         if (reg < 64) {
             m->mc[reg] = lanes_put(m->mc[reg], pa, size, v);
             if (reg == 0xC0 / 8 || reg == 0xC8 / 8) {
@@ -738,13 +795,12 @@ static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
 {
     ip22_t *m = ctx;
     uint32_t a = ram_alias(pa);
-    if (a >= 0x08000000u && a < 0x18000000u) {
-        const uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+    if (a < 0x40000000u) {
+        const uint8_t *u = m->unit[a >> 22];
         if (u) {
             *word = ram_get(u, a & 0x3FFFFCu, 4);
             return 0;
         }
-        return 1;
     }
     if (pa - 0x1FC00000u < m->info->prom_bytes) {
         *word = be_get(m->cfg.prom + ((pa - 0x1FC00000u) & ~3u), 4);
@@ -947,8 +1003,8 @@ void ip22_poke(ip22_t *m, uint32_t addr, uint8_t v)
 {
     uint32_t pa = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr & 0x1FFFFFFFu) : addr;
     uint32_t a = ram_alias(pa);
-    if (a >= 0x08000000u && a < 0x18000000u) {
-        uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+    if (a < 0x40000000u) {
+        uint8_t *u = m->unit[a >> 22];
         if (u) ram_put(u, a & 0x3FFFFFu, 1, v);
     }
 }

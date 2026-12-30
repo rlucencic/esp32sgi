@@ -44,6 +44,7 @@ static const sgi_prom_t s_proms[] = {
 #ifdef MIPS_III
     { SGI_INDIGO_R4000, "SGI Version 4.0.5D Rev A IP20, Aug 19, 1992", 0xBFE2AA8Bu },
     { SGI_INDIGO_R4000, "SGI Version 4.0.5G Rev B IP20, Nov 10, 1992", 0x695355EFu },
+    { SGI_INDY,         "SGI Version 5.3 Rev B10 R4X00/R5000 IP24, Feb 12, 1996", 0x5E7F7E3Au },
     { SGI_INDY,         "SGI Version 5.1.2 Rev B3 IP24, Dec 14, 1993", 0x454A6B19u },
     { SGI_INDY,         "SGI Version 5.3 Rev B7 IP24, Feb 16, 1995", 0x9C9A5581u },
     { SGI_INDY,         "SGI Version 5.3 Rev B10 IP24, Mar 19, 1996", 0x64F8B150u },
