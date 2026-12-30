@@ -13,7 +13,8 @@
 typedef enum {
     SGI_INDIGO_R3000,               /* IRIS Indigo R3000, IP12 */
 #ifdef MIPS_III
-    SGI_INDIGO_R4000,              /* IP20, experimental */
+    SGI_INDIGO_R4000,               /* IRIS Indigo R4000, IP20 */
+    SGI_INDY,                       /* SGI Indy R4400/R4600, IP24/IP22 */
 #endif
     SGI_MODELS
 } sgi_model_t;

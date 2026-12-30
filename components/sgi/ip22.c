@@ -1,0 +1,956 @@
+/*
+ * SGI Indy (IP24 / IP22) workstation board emulation.
+ *
+ * Implements the MC memory controller, HPC3 peripheral controller (SCSI0 DMA,
+ * Ethernet DMA, 93CS56 EEPROM, DS1286 RTC, HAL2 audio registers), IOC2
+ * (Z85230 ESCC, 8042 PS/2 keyboard & mouse, INT3, 8254 PIT), and Newport XL24
+ * graphics at GIO64 slot 0 (0x1F0F0000).
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include "ip22.h"
+
+#ifdef MIPS_III
+
+#define WAIT_RAM        4
+#define WAIT_PROM       16
+#define WAIT_IO         10
+#define WAIT_GFX        6
+#define SCSI_HZ         10000000u
+#define EEPROM_WRITE_US 10000u
+
+/* INT3 Local 0 bits */
+#define L0_FIFO         (1u << 0)
+#define L0_SCSI0        (1u << 1)
+#define L0_SCSI1        (1u << 2)
+#define L0_ENET         (1u << 3)
+#define L0_GDMA         (1u << 4)
+#define L0_DUART        (1u << 5)
+#define L0_GIO1         (1u << 6)
+#define L0_VME0         (1u << 7)
+
+/* INT3 Local 1 bits */
+#define L1_VBLANK       (1u << 3)
+#define L1_PBUS_DMA     (1u << 4)
+#define L1_KBD_MOUSE    (1u << 6)
+#define L1_RETRACE      (1u << 7)
+
+enum { IP22_UNIT_NONE, IP22_UNIT_RAM, IP22_UNIT_EMPTY };
+
+static const mips_model_t s_r4600 = {
+    .prid = 0x2011,                 /* R4600 rev 1.1 */
+    .fpu = true,
+    .fcr0 = 0x0500,
+    .mips3 = true,
+    .icache_kb = 16,
+    .dcache_kb = 16,
+    .iblock = 8,                    /* 32-byte primary cache lines */
+    .dblock = 8,
+    .config = 0x00000490u,          /* 16 KB I/D, 32B lines, SysAD /2 */
+};
+
+static void logf_(ip22_t *m, const char *fmt, ...)
+{
+    if (!m->cfg.log) {
+        return;
+    }
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    m->cfg.log(m->cfg.ctx, buf);
+}
+
+static inline uint32_t be_get(const uint8_t *p, int size)
+{
+    if (size == 1) return p[0];
+    if (size == 2) return (uint32_t)p[0] << 8 | p[1];
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* Host-order 32-bit word RAM (byte at pa sits at pa ^ 3), matching ip12.c */
+static inline uint32_t ram_get(const uint8_t *unit, uint32_t off, int size)
+{
+    if (size == 4) {
+        uint32_t w;
+        memcpy(&w, unit + off, 4);
+        return w;
+    }
+    if (size == 1) {
+        return unit[off ^ 3];
+    }
+    return (uint32_t)unit[off ^ 3] << 8 | unit[(off + 1) ^ 3];
+}
+
+static inline void ram_put(uint8_t *unit, uint32_t off, int size, uint32_t v)
+{
+    if (size == 4) {
+        memcpy(unit + off, &v, 4);
+    } else if (size == 1) {
+        unit[off ^ 3] = (uint8_t)v;
+    } else {
+        unit[off ^ 3] = (uint8_t)(v >> 8);
+        unit[(off + 1) ^ 3] = (uint8_t)v;
+    }
+}
+
+static inline uint32_t lanes_get(uint32_t word, uint32_t pa, int size)
+{
+    if (size == 4) return word;
+    int shift = (int)((4 - size - (pa & 3)) * 8);
+    return (word >> shift) & (size == 1 ? 0xFFu : 0xFFFFu);
+}
+
+static inline uint32_t lanes_put(uint32_t word, uint32_t pa, int size, uint32_t v)
+{
+    if (size == 4) return v;
+    int shift = (int)((4 - size - (pa & 3)) * 8);
+    uint32_t mask = (size == 1 ? 0xFFu : 0xFFFFu) << shift;
+    return (word & ~mask) | ((v << shift) & mask);
+}
+
+/* ---- MC DRAM bank mapping (0x08000000..0x17FFFFFF) ---- */
+
+static void map_memory(ip22_t *m)
+{
+    for (int i = 0; i < 64; i++) {
+        m->unit[i] = NULL;
+        m->unit_kind[i] = IP22_UNIT_NONE;
+    }
+    /* MC MEMCFG0 (banks 0,1) and MEMCFG1 (banks 2,3):
+     * Each 16-bit halfword: bits 0..7 = base (4 MB units),
+     * bits 8..12 = (size_in_4MB - 1), bit 13 = valid.
+     * Physical RAM starts at 0x08000000 (unit 32 -> index 0 in m->unit[]). */
+    for (int b = 0; b < IP22_BANKS; b++) {
+        uint16_t cfg = (uint16_t)(m->memcfg[b >> 1] >> ((b & 1) ? 0 : 16));
+        if (!(cfg & 0x2000u)) {
+            continue;
+        }
+        unsigned base = cfg & 0xFFu;
+        unsigned units = ((cfg >> 8) & 0x1Fu) + 1u;
+        uint8_t *ram = m->cfg.bank_ram[b];
+        unsigned ram_units = m->cfg.bank_mb[b] / 4u;
+        for (unsigned u = 0; u < units; u++) {
+            unsigned phys_u = base + u;
+            if (phys_u < 32 || phys_u >= 96) {
+                continue;
+            }
+            unsigned idx = phys_u - 32;
+            if (ram && ram_units) {
+                m->unit[idx] = ram + ((size_t)(u % ram_units) << 22);
+                m->unit_kind[idx] = IP22_UNIT_RAM;
+            } else {
+                m->unit[idx] = NULL;
+                m->unit_kind[idx] = IP22_UNIT_EMPTY;
+            }
+        }
+    }
+}
+
+static bool dma_read_ram(ip22_t *m, uint32_t pa, uint8_t *dst, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t a = pa + i;
+        if (a < 0x80000u) a += 0x08000000u;
+        if (a < 0x08000000u || a >= 0x18000000u) return false;
+        const uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (!u) return false;
+        dst[i] = u[(a & 0x3FFFFFu) ^ 3];
+    }
+    return true;
+}
+
+static bool dma_write_ram(ip22_t *m, uint32_t pa, const uint8_t *src, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t a = pa + i;
+        if (a < 0x80000u) a += 0x08000000u;
+        if (a < 0x08000000u || a >= 0x18000000u) return false;
+        uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (!u) return false;
+        u[(a & 0x3FFFFFu) ^ 3] = src[i];
+    }
+    return true;
+}
+
+/* ---- INT3 Interrupt Controller ---- */
+
+static void update_irqs(ip22_t *m)
+{
+    for (int i = 0; i < 2; i++) {
+        uint64_t r = pit8254_rises(&m->pit, i, m->cpu.clk);
+        if (r != m->timer_seen[i]) {
+            m->timer_seen[i] = r;
+            m->timer[i] = true;
+        }
+    }
+    uint8_t l0 = m->local0 & m->local0_mask;
+    uint8_t l1 = m->local1 & m->local1_mask;
+    /* R4600 IP2..IP7: IP2=Local0, IP3=Local1, IP4=Timer0, IP5=Timer1, IP6=BusErr, IP7=CP0 Count */
+    uint8_t lines = 0;
+    if (l0) lines |= (1u << 0);
+    if (l1) lines |= (1u << 1);
+    if (m->timer[0]) lines |= (1u << 2);
+    if (m->timer[1]) lines |= (1u << 3);
+    mips_set_irq(&m->cpu, lines);
+}
+
+static void set_l0(ip22_t *m, uint8_t bit, bool on)
+{
+    if (on) m->local0 |= bit;
+    else m->local0 &= (uint8_t)~bit;
+    update_irqs(m);
+}
+
+static void set_l1(ip22_t *m, uint8_t bit, bool on)
+{
+    if (on) m->local1 |= bit;
+    else m->local1 &= (uint8_t)~bit;
+    update_irqs(m);
+}
+
+/* ---- 8042 PS/2 Keyboard & Mouse Controller ---- */
+
+static void kbd_queue_push(ip22_t *m, uint8_t byte, bool aux)
+{
+    if ((uint8_t)(m->kbd_q_head - m->kbd_q_tail) < sizeof(m->kbd_q)) {
+        unsigned idx = m->kbd_q_head++ % sizeof(m->kbd_q);
+        m->kbd_q[idx] = byte;
+        m->kbd_q_aux[idx] = aux ? 1 : 0;
+    }
+    if (!(m->kbd_status & 0x01u) && m->kbd_q_tail != m->kbd_q_head) {
+        unsigned idx = m->kbd_q_tail++ % sizeof(m->kbd_q);
+        m->kbd_out_buf = m->kbd_q[idx];
+        m->kbd_out_aux = m->kbd_q_aux[idx] != 0;
+        m->kbd_status |= 0x01u;
+        if (m->kbd_out_aux) m->kbd_status |= 0x20u;
+        else m->kbd_status &= (uint8_t)~0x20u;
+        if ((m->kbd_out_aux && (m->kbd_cmd_byte & 0x02u)) ||
+            (!m->kbd_out_aux && (m->kbd_cmd_byte & 0x01u))) {
+            set_l1(m, L1_KBD_MOUSE, true);
+        }
+    }
+}
+
+static uint8_t kbd_read_data(ip22_t *m)
+{
+    uint8_t v = m->kbd_out_buf;
+    m->kbd_status &= (uint8_t)~0x21u;
+    set_l1(m, L1_KBD_MOUSE, false);
+    if (m->kbd_q_tail != m->kbd_q_head) {
+        unsigned idx = m->kbd_q_tail++ % sizeof(m->kbd_q);
+        m->kbd_out_buf = m->kbd_q[idx];
+        m->kbd_out_aux = m->kbd_q_aux[idx] != 0;
+        m->kbd_status |= 0x01u;
+        if (m->kbd_out_aux) m->kbd_status |= 0x20u;
+        if ((m->kbd_out_aux && (m->kbd_cmd_byte & 0x02u)) ||
+            (!m->kbd_out_aux && (m->kbd_cmd_byte & 0x01u))) {
+            set_l1(m, L1_KBD_MOUSE, true);
+        }
+    }
+    return v;
+}
+
+static void kbd_write_cmd(ip22_t *m, uint8_t cmd)
+{
+    m->kbd_pending_cmd = 0;
+    switch (cmd) {
+    case 0x20: kbd_queue_push(m, m->kbd_cmd_byte, false); break;
+    case 0x60: m->kbd_pending_cmd = 0x60; break;
+    case 0xAA: kbd_queue_push(m, 0x55, false); break;  /* self-test pass */
+    case 0xAB: kbd_queue_push(m, 0x00, false); break;  /* kbd port test pass */
+    case 0xA9: kbd_queue_push(m, 0x00, false); break;  /* aux port test pass */
+    case 0xD4: m->kbd_pending_cmd = 0xD4; break;       /* write to aux mouse */
+    default: break;
+    }
+}
+
+static void kbd_write_data(ip22_t *m, uint8_t val)
+{
+    if (m->kbd_pending_cmd == 0x60) {
+        m->kbd_cmd_byte = val;
+        m->kbd_pending_cmd = 0;
+        return;
+    }
+    if (m->kbd_pending_cmd == 0xD4) {
+        m->kbd_pending_cmd = 0;
+        /* PS/2 mouse commands */
+        if (val == 0xFF) {
+            kbd_queue_push(m, 0xFA, true);
+            kbd_queue_push(m, 0xAA, true);
+            kbd_queue_push(m, 0x00, true);
+        } else if (val == 0xF2) {
+            kbd_queue_push(m, 0xFA, true);
+            kbd_queue_push(m, 0x00, true);
+        } else {
+            kbd_queue_push(m, 0xFA, true);
+        }
+        return;
+    }
+    /* PS/2 keyboard commands */
+    if (val == 0xFF) {
+        kbd_queue_push(m, 0xFA, false);
+        kbd_queue_push(m, 0xAA, false);
+    } else if (val == 0xF2) {
+        kbd_queue_push(m, 0xFA, false);
+        kbd_queue_push(m, 0xAB, false);
+        kbd_queue_push(m, 0x83, false);
+    } else {
+        kbd_queue_push(m, 0xFA, false);
+    }
+}
+
+/* ---- DS1286 RTC ---- */
+
+static inline uint8_t to_bcd(int v)
+{
+    return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+static uint8_t ds1286_read(ip22_t *m, unsigned reg)
+{
+    reg &= 0x3Fu;
+    if (reg <= 10) {
+        int64_t sec = m->rtc_base_sec + (int64_t)((m->cpu.clk - m->rtc_base_clk) / m->info->cpu_hz);
+        time_t t = (time_t)sec;
+        struct tm *tm = localtime(&t);
+        if (tm) {
+            switch (reg) {
+            case 0: return 0; /* hundredths */
+            case 1: return to_bcd(tm->tm_sec);
+            case 2: return to_bcd(tm->tm_min);
+            case 4: return to_bcd(tm->tm_hour);
+            case 6: return (uint8_t)(tm->tm_wday + 1);
+            case 8: return to_bcd(tm->tm_mday);
+            case 9: return to_bcd(tm->tm_mon + 1);
+            case 10: return to_bcd(tm->tm_year % 100);
+            default: break;
+            }
+        }
+    }
+    return m->ds1286[reg];
+}
+
+static void ds1286_write(ip22_t *m, unsigned reg, uint8_t v)
+{
+    reg &= 0x3Fu;
+    m->ds1286[reg] = v;
+}
+
+/* ---- ESCC / SCSI / Ethernet callbacks ---- */
+
+static void scc_tx(void *ctx, int ch, uint8_t byte)
+{
+    ip22_t *m = ctx;
+    if (m->cfg.serial_tx) {
+        m->cfg.serial_tx(m->cfg.ctx, ch == Z8530_B ? IP22_PORT1 : IP22_PORT2, byte);
+    }
+}
+
+static void scc_irq(void *ctx, bool on)
+{
+    set_l0((ip22_t *)ctx, L0_DUART, on);
+}
+
+static void scsi_irq(void *ctx, bool on)
+{
+    set_l0((ip22_t *)ctx, L0_SCSI0, on);
+}
+
+static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
+{
+    ip22_t *m = ctx;
+    if (!(m->hpc_scsi_ctrl & 0x80u)) {
+        return 0;
+    }
+    uint32_t moved = 0;
+    while (moved < len) {
+        uint32_t bc = m->hpc_scsi_bc & 0x3FFFu;
+        if (bc == 0) {
+            if (m->hpc_scsi_bc & 0x80000000u) {
+                m->hpc_scsi_ctrl &= ~0x80u;
+                break;
+            }
+            /* Fetch next 12-byte HPC3 descriptor: cbp, bc, nbdp */
+            uint8_t d[12];
+            if (!dma_read_ram(m, m->hpc_scsi_nbdp, d, 12)) {
+                m->hpc_scsi_ctrl &= ~0x80u;
+                break;
+            }
+            m->hpc_scsi_cbp = be_get(d, 4);
+            m->hpc_scsi_bc = be_get(d + 4, 4);
+            m->hpc_scsi_nbdp = be_get(d + 8, 4);
+            bc = m->hpc_scsi_bc & 0x3FFFu;
+            if (bc == 0) {
+                m->hpc_scsi_ctrl &= ~0x80u;
+                break;
+            }
+        }
+        uint32_t chunk = bc;
+        if (chunk > len - moved) chunk = len - moved;
+        bool ok = to_mem ? dma_write_ram(m, m->hpc_scsi_cbp, buf + moved, chunk)
+                         : dma_read_ram(m, m->hpc_scsi_cbp, buf + moved, chunk);
+        if (!ok) {
+            m->hpc_scsi_ctrl &= ~0x80u;
+            break;
+        }
+        m->hpc_scsi_cbp += chunk;
+        m->hpc_scsi_bc = (m->hpc_scsi_bc & ~0x3FFFu) | ((bc - chunk) & 0x3FFFu);
+        moved += chunk;
+    }
+    return moved;
+}
+
+/* ---- HPC3 + IOC2 register dispatch (0x1FB80000..0x1FBFFFFF) ---- */
+
+static int hpc3_read(ip22_t *m, uint32_t pa, int size, uint32_t *v)
+{
+    uint32_t off = pa - 0x1FB80000u;
+    uint32_t word = 0;
+
+    if (off >= 0x10000u && off < 0x14000u) {
+        switch (off) {
+        case 0x10000u: word = m->hpc_scsi_cbp; break;
+        case 0x10004u: word = m->hpc_scsi_nbdp; break;
+        case 0x11000u: word = m->hpc_scsi_bc; break;
+        case 0x11004u: word = m->hpc_scsi_ctrl; break;
+        case 0x11008u: word = m->hpc_scsi_gio; break;
+        case 0x1100Cu: word = m->hpc_scsi_dev; break;
+        case 0x11010u: word = m->hpc_scsi_dmacfg; break;
+        case 0x11014u: word = m->hpc_scsi_piocfg; break;
+        default: word = 0; break;
+        }
+        *v = lanes_get(word, pa, size);
+        return 0;
+    }
+    if (off >= 0x18000u && off < 0x1C000u) {
+        switch (off) {
+        case 0x18000u: word = m->hpc_enet_rx_cbp; break;
+        case 0x18004u: word = m->hpc_enet_rx_nbdp; break;
+        case 0x19000u: word = m->hpc_enet_rx_bc; break;
+        case 0x19004u: word = m->hpc_enet_rx_ctrl; break;
+        case 0x1A000u: word = m->hpc_enet_tx_cbp; break;
+        case 0x1A004u: word = m->hpc_enet_tx_nbdp; break;
+        case 0x1B000u: word = m->hpc_enet_tx_bc; break;
+        case 0x1B004u: word = m->hpc_enet_tx_ctrl; break;
+        case 0x1B800u: word = m->hpc_enet_reset; break;
+        case 0x1B804u: word = m->hpc_enet_dmacfg; break;
+        case 0x1B808u: word = m->hpc_enet_piocfg; break;
+        default: word = 0; break;
+        }
+        *v = lanes_get(word, pa, size);
+        return 0;
+    }
+    if (off == 0x20004u) {
+        *v = lanes_get(m->hpc_misc, pa, size);
+        return 0;
+    }
+    if (off == 0x20008u || off == 0x2000Bu) {
+        uint8_t r = (uint8_t)((m->hpc_eeprom_reg & ~0x10u) |
+                              (eeprom93cs56_q(&m->eeprom, m->cpu.clk) ? 0x10u : 0u));
+        *v = size == 1 ? r : lanes_get(r, pa, size);
+        return 0;
+    }
+    /* WD33C93B SCSI0 */
+    if (off >= 0x44000u && off < 0x44008u) {
+        uint8_t b = wd33c93_read(&m->scsi, (off >> 2) & 1u, m->cpu.clk);
+        *v = size == 1 ? b : lanes_get(b, pa, size);
+        return 0;
+    }
+    /* Seeq 8003 Ethernet */
+    if (off >= 0x54000u && off < 0x54040u) {
+        uint8_t b = seeq8003_read(&m->seeq, (int)((off - 0x54000u) >> 2));
+        *v = size == 1 ? b : lanes_get(b, pa, size);
+        return 0;
+    }
+    /* HAL2 audio register stubs */
+    if (off >= 0x58000u && off < 0x58100u) {
+        unsigned r = (off - 0x58000u) >> 2;
+        word = (r == 4) ? 0x00004011u : m->hal2_regs[r & 63]; /* HAL2 rev */
+        *v = lanes_get(word, pa, size);
+        return 0;
+    }
+    /* IOC2 (0x59800..0x598FF) */
+    if (off >= 0x59800u && off < 0x59900u) {
+        uint32_t ioff = off & 0xFCu;
+        uint8_t b = 0;
+        if (ioff >= 0x30u && ioff <= 0x3Cu) {
+            int ch = (ioff >= 0x38u) ? Z8530_A : Z8530_B;
+            bool data = ((ioff >> 2) & 1u) != 0;
+            b = escc_read(&m->scc, ch, data, m->cpu.clk);
+        } else if (ioff == 0x40u) {
+            b = kbd_read_data(m);
+        } else if (ioff == 0x44u) {
+            b = m->kbd_status;
+        } else if (ioff == 0x50u) {
+            b = m->ioc_panel;
+        } else if (ioff == 0x58u) {
+            /* SYSID: bit 4 = 0 (Guiness/Indy), bits 0..3 = board rev 1 */
+            b = 0x01u;
+        } else if (ioff == 0x70u) {
+            b = m->ioc_reset;
+        } else if (ioff == 0x74u) {
+            b = m->ioc_write;
+        } else if (ioff >= 0x80u && ioff < 0xB0u) {
+            /* INT3 registers */
+            update_irqs(m);
+            switch (ioff) {
+            case 0x80u: b = m->local0; break;
+            case 0x84u: b = m->local0_mask; break;
+            case 0x88u: b = m->local1; break;
+            case 0x8Cu: b = m->local1_mask; break;
+            case 0x90u: b = 0; break;
+            case 0x94u: b = m->map_mask0; break;
+            case 0x98u: b = m->map_mask1; break;
+            case 0x9Cu: b = m->int3_config; break;
+            case 0xA0u: b = (uint8_t)((m->timer[0] ? 1 : 0) | (m->timer[1] ? 2 : 0)); break;
+            default: b = 0; break;
+            }
+        } else if (ioff >= 0xB0u && ioff <= 0xBCu) {
+            b = pit8254_read(&m->pit, (int)((ioff - 0xB0u) >> 2), m->cpu.clk);
+        }
+        *v = size == 1 ? b : lanes_get(b, pa, size);
+        return 0;
+    }
+    /* DS1286 RTC & NVRAM */
+    if (off >= 0x60000u && off < 0x60100u) {
+        uint8_t b = ds1286_read(m, (off - 0x60000u) >> 2);
+        *v = size == 1 ? b : lanes_get(b, pa, size);
+        return 0;
+    }
+    *v = 0;
+    return 0;
+}
+
+static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
+{
+    uint32_t off = pa - 0x1FB80000u;
+    uint8_t b = (uint8_t)(size == 1 ? v : lanes_get(v, pa | 3u, 1));
+
+    if (off >= 0x10000u && off < 0x14000u) {
+        switch (off) {
+        case 0x10000u: m->hpc_scsi_cbp = lanes_put(m->hpc_scsi_cbp, pa, size, v); break;
+        case 0x10004u: m->hpc_scsi_nbdp = lanes_put(m->hpc_scsi_nbdp, pa, size, v); break;
+        case 0x11000u: m->hpc_scsi_bc = lanes_put(m->hpc_scsi_bc, pa, size, v); break;
+        case 0x11004u:
+            m->hpc_scsi_ctrl = lanes_put(m->hpc_scsi_ctrl, pa, size, v);
+            if (m->hpc_scsi_ctrl & 0x80u) {
+                wd33c93_dma_ready(&m->scsi, m->cpu.clk);
+            }
+            break;
+        case 0x11008u: m->hpc_scsi_gio = lanes_put(m->hpc_scsi_gio, pa, size, v); break;
+        case 0x1100Cu: m->hpc_scsi_dev = lanes_put(m->hpc_scsi_dev, pa, size, v); break;
+        case 0x11010u: m->hpc_scsi_dmacfg = lanes_put(m->hpc_scsi_dmacfg, pa, size, v); break;
+        case 0x11014u: m->hpc_scsi_piocfg = lanes_put(m->hpc_scsi_piocfg, pa, size, v); break;
+        default: break;
+        }
+        return;
+    }
+    if (off >= 0x18000u && off < 0x1C000u) {
+        switch (off) {
+        case 0x18000u: m->hpc_enet_rx_cbp = lanes_put(m->hpc_enet_rx_cbp, pa, size, v); break;
+        case 0x18004u: m->hpc_enet_rx_nbdp = lanes_put(m->hpc_enet_rx_nbdp, pa, size, v); break;
+        case 0x19000u: m->hpc_enet_rx_bc = lanes_put(m->hpc_enet_rx_bc, pa, size, v); break;
+        case 0x19004u: m->hpc_enet_rx_ctrl = lanes_put(m->hpc_enet_rx_ctrl, pa, size, v); break;
+        case 0x1A000u: m->hpc_enet_tx_cbp = lanes_put(m->hpc_enet_tx_cbp, pa, size, v); break;
+        case 0x1A004u: m->hpc_enet_tx_nbdp = lanes_put(m->hpc_enet_tx_nbdp, pa, size, v); break;
+        case 0x1B000u: m->hpc_enet_tx_bc = lanes_put(m->hpc_enet_tx_bc, pa, size, v); break;
+        case 0x1B004u: m->hpc_enet_tx_ctrl = lanes_put(m->hpc_enet_tx_ctrl, pa, size, v); break;
+        case 0x1B800u: m->hpc_enet_reset = lanes_put(m->hpc_enet_reset, pa, size, v); break;
+        case 0x1B804u: m->hpc_enet_dmacfg = lanes_put(m->hpc_enet_dmacfg, pa, size, v); break;
+        case 0x1B808u: m->hpc_enet_piocfg = lanes_put(m->hpc_enet_piocfg, pa, size, v); break;
+        default: break;
+        }
+        return;
+    }
+    if (off == 0x20004u) {
+        m->hpc_misc = lanes_put(m->hpc_misc, pa, size, v);
+        return;
+    }
+    if (off == 0x20008u || off == 0x2000Bu) {
+        m->hpc_eeprom_reg = b;
+        /* HPC3 EEPROM pins: bit 1=CS, bit 2=SK, bit 3=DI, bit 0=PRE */
+        eeprom93cs56_pins(&m->eeprom, (b & 2u) != 0, (b & 4u) != 0, (b & 8u) != 0,
+                          (b & 1u) != 0, true, m->cpu.clk);
+        return;
+    }
+    if (off >= 0x44000u && off < 0x44008u) {
+        wd33c93_write(&m->scsi, (off >> 2) & 1u, b, m->cpu.clk);
+        return;
+    }
+    if (off >= 0x54000u && off < 0x54040u) {
+        seeq8003_write(&m->seeq, (int)((off - 0x54000u) >> 2), b);
+        return;
+    }
+    if (off >= 0x58000u && off < 0x58100u) {
+        unsigned r = (off - 0x58000u) >> 2;
+        m->hal2_regs[r & 63] = lanes_put(m->hal2_regs[r & 63], pa, size, v);
+        return;
+    }
+    if (off >= 0x59800u && off < 0x59900u) {
+        uint32_t ioff = off & 0xFCu;
+        if (ioff >= 0x30u && ioff <= 0x3Cu) {
+            int ch = (ioff >= 0x38u) ? Z8530_A : Z8530_B;
+            bool data = ((ioff >> 2) & 1u) != 0;
+            escc_write(&m->scc, ch, data, b, m->cpu.clk);
+        } else if (ioff == 0x40u) {
+            kbd_write_data(m, b);
+        } else if (ioff == 0x44u) {
+            kbd_write_cmd(m, b);
+        } else if (ioff == 0x50u) {
+            m->ioc_panel = b;
+        } else if (ioff == 0x70u) {
+            m->ioc_reset = b;
+        } else if (ioff == 0x74u) {
+            m->ioc_write = b;
+        } else if (ioff >= 0x80u && ioff < 0xB0u) {
+            switch (ioff) {
+            case 0x84u: m->local0_mask = b; break;
+            case 0x8Cu: m->local1_mask = b; break;
+            case 0x94u: m->map_mask0 = b; break;
+            case 0x98u: m->map_mask1 = b; break;
+            case 0x9Cu: m->int3_config = b; break;
+            case 0xA0u:
+                if (b & 1u) m->timer[0] = false;
+                if (b & 2u) m->timer[1] = false;
+                break;
+            default: break;
+            }
+            update_irqs(m);
+        } else if (ioff >= 0xB0u && ioff <= 0xBCu) {
+            pit8254_write(&m->pit, (int)((ioff - 0xB0u) >> 2), b, m->cpu.clk);
+            update_irqs(m);
+        }
+        return;
+    }
+    if (off >= 0x60000u && off < 0x60100u) {
+        ds1286_write(m, (off - 0x60000u) >> 2, b);
+    }
+}
+
+/* ---- CPU bus ---- */
+
+static inline uint32_t ram_alias(uint32_t pa)
+{
+    return pa < 0x80000u ? pa + 0x08000000u : pa;
+}
+
+static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
+{
+    ip22_t *m = ctx;
+    uint32_t a = ram_alias(pa);
+    if (a >= 0x08000000u && a < 0x18000000u) {
+        unsigned idx = (a - 0x08000000u) >> 22;
+        const uint8_t *u = m->unit[idx];
+        if (u) {
+            m->cpu.clk += WAIT_RAM;
+            *v = ram_get(u, a & 0x3FFFFFu, size);
+            return 0;
+        }
+        if (m->unit_kind[idx] == IP22_UNIT_EMPTY) {
+            m->cpu.clk += WAIT_RAM;
+            *v = lanes_get(m->floating, a, size);
+            return 0;
+        }
+        return 1;
+    }
+    if (pa - 0x1FC00000u < m->info->prom_bytes) {
+        m->cpu.clk += WAIT_PROM;
+        *v = be_get(m->cfg.prom + (pa - 0x1FC00000u), size);
+        return 0;
+    }
+    if (pa >= 0x1F0F0000u && pa < 0x1F0F2000u) {
+        m->cpu.clk += WAIT_GFX;
+        if (m->cfg.gfx) {
+            *v = lanes_get(newport_read(m->cfg.gfx, pa - 0x1F0F0000u, size), pa, size);
+            return 0;
+        }
+        return 1;
+    }
+    if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+        m->cpu.clk += WAIT_IO;
+        uint32_t off = pa - 0x1FA00000u;
+        uint32_t word;
+        if ((off & ~7u) == 0x1000u) {
+            word = (uint32_t)(m->cpu.clk / 10u); /* 10 MHz RPSS counter */
+        } else if ((off & ~7u) == 0x0018u) {
+            word = 0x00000005u; /* MC rev 5, no EISA (Indy/Guiness) */
+        } else {
+            unsigned reg = off >> 3;
+            word = reg < 64 ? m->mc[reg] : 0;
+        }
+        *v = lanes_get(word, pa, size);
+        return 0;
+    }
+    if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
+        m->cpu.clk += WAIT_IO;
+        return hpc3_read(m, pa, size, v);
+    }
+    return 1;
+}
+
+static int bus_fetch(void *ctx, uint32_t pa, uint32_t *word)
+{
+    return bus_read(ctx, pa, 4, word);
+}
+
+static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
+{
+    ip22_t *m = ctx;
+    uint32_t a = ram_alias(pa);
+    if (a >= 0x08000000u && a < 0x18000000u) {
+        unsigned idx = (a - 0x08000000u) >> 22;
+        uint8_t *u = m->unit[idx];
+        m->floating = lanes_put(m->floating, a, size, v);
+        if (u) {
+            ram_put(u, a & 0x3FFFFFu, size, v);
+        }
+        return;
+    }
+    if (pa >= 0x1F0F0000u && pa < 0x1F0F2000u) {
+        if (m->cfg.gfx) {
+            newport_write(m->cfg.gfx, pa - 0x1F0F0000u, size, v);
+        }
+        return;
+    }
+    if (pa >= 0x1FA00000u && pa < 0x1FB00000u) {
+        unsigned reg = (pa - 0x1FA00000u) >> 3;
+        if (reg < 64) {
+            m->mc[reg] = lanes_put(m->mc[reg], pa, size, v);
+            if (reg == 0xC0 / 8 || reg == 0xC8 / 8) {
+                m->memcfg[reg - 0xC0 / 8] = m->mc[reg];
+                map_memory(m);
+            } else if (reg == 0x00 / 8 && (m->mc[0] & 0x00000200u)) {
+                m->reset_pending = true;
+            }
+        }
+        return;
+    }
+    if (pa >= 0x1FB80000u && pa < 0x1FC00000u) {
+        hpc3_write(m, pa, size, v);
+    }
+}
+
+static int bus_peek(void *ctx, uint32_t pa, uint32_t *word)
+{
+    ip22_t *m = ctx;
+    uint32_t a = ram_alias(pa);
+    if (a >= 0x08000000u && a < 0x18000000u) {
+        const uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (u) {
+            *word = ram_get(u, a & 0x3FFFFCu, 4);
+            return 0;
+        }
+        return 1;
+    }
+    if (pa - 0x1FC00000u < m->info->prom_bytes) {
+        *word = be_get(m->cfg.prom + ((pa - 0x1FC00000u) & ~3u), 4);
+        return 0;
+    }
+    return 1;
+}
+
+/* ---- Public API ---- */
+
+bool ip22_memory_banks(unsigned mb, uint8_t bank_mb[IP22_BANKS])
+{
+    memset(bank_mb, 0, IP22_BANKS);
+    static const struct { unsigned mb; uint8_t b[4]; } s_sets[] = {
+        {  16, { 16,  0,  0,  0 } },
+        {  32, { 32,  0,  0,  0 } },
+        {  48, { 32, 16,  0,  0 } },
+        {  64, { 32, 32,  0,  0 } },
+        {  96, { 32, 32, 32,  0 } },
+        { 128, { 64, 64,  0,  0 } },
+    };
+    for (size_t i = 0; i < sizeof(s_sets) / sizeof(s_sets[0]); i++) {
+        if (s_sets[i].mb == mb) {
+            memcpy(bank_mb, s_sets[i].b, 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t ip22_cache_bytes(void)
+{
+    return mips_cache_bytes(&s_r4600);
+}
+
+void ip22_init(ip22_t *m, const ip22_config_t *cfg)
+{
+    memset(m, 0, sizeof(*m));
+    m->cfg = *cfg;
+    m->info = sgi_model_info(SGI_INDY);
+    m->clk_us = m->info->cpu_hz / 1000000u;
+
+    const mips_bus_t bus = {
+        .ctx = m, .fetch = bus_fetch, .read = bus_read, .write = bus_write, .peek = bus_peek,
+        .ram = NULL, .ram_units = 0, .ram_shift = 22, .ram_last = &m->floating,
+        .ram_read_wait = WAIT_RAM,
+    };
+    mips_init(&m->cpu, &s_r4600, &bus, cfg->cache_mem);
+    m->cpu.wait_skip = false;
+
+    const pit8254_clock_t clocks[3] = {
+        { .src = 2 }, { .src = 2 }, { .src = PIT8254_STEADY, .period = m->clk_us },
+    };
+    pit8254_init(&m->pit, clocks);
+
+    z8530_config_t scc = {
+        .pclk = 10000000, .rtxc = 3686400, .time_hz = m->info->cpu_hz,
+        .ctx = m, .tx = scc_tx, .irq = scc_irq,
+    };
+    escc_init(&m->scc, &scc);
+
+    wd33c93_config_t scsi = {
+        .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz,
+        .ctx = m, .irq = scsi_irq, .dma = scsi_dma,
+    };
+    memcpy(scsi.bus, cfg->scsi, sizeof(scsi.bus));
+    wd33c93_init(&m->scsi, &scsi);
+
+    eeprom93cs56_init(&m->eeprom, cfg->nvram, (uint64_t)EEPROM_WRITE_US * m->clk_us);
+    m->rtc_base_sec = cfg->time_now ? cfg->time_now(cfg->ctx) : 0;
+    m->rtc_base_clk = 0;
+
+    ip22_reset(m);
+}
+
+void ip22_reset(ip22_t *m)
+{
+    memset(m->mc, 0, sizeof(m->mc));
+    m->memcfg[0] = m->memcfg[1] = 0;
+    map_memory(m);
+    m->local0 = m->local1 = 0;
+    m->local0_mask = m->local1_mask = m->map_mask0 = m->map_mask1 = m->int3_config = 0;
+    m->timer[0] = m->timer[1] = false;
+    for (int i = 0; i < 2; i++) {
+        m->timer_seen[i] = pit8254_rises(&m->pit, i, m->cpu.clk);
+    }
+    m->kbd_status = 0x14u; /* system flag + keyboard unlocked */
+    m->kbd_cmd_byte = 0x45u;
+    m->kbd_pending_cmd = 0;
+    m->kbd_q_head = m->kbd_q_tail = 0;
+    m->ioc_panel = 0xFFu;
+    m->reset_pending = false;
+    seeq8003_reset(&m->seeq);
+    wd33c93_reset(&m->scsi, m->cpu.clk);
+    escc_reset(&m->scc, m->cpu.clk);
+    if (m->cfg.gfx) {
+        newport_reset(m->cfg.gfx);
+    }
+    mips_reset(&m->cpu);
+    update_irqs(m);
+    m->resets++;
+    logf_(m, "IP24 reset #%u", (unsigned)m->resets);
+}
+
+void ip22_run(ip22_t *m, uint64_t target_clk)
+{
+    const uint64_t slice = m->clk_us * 500u; /* 0.5 ms slice */
+    while (m->cpu.clk < target_clk) {
+        uint64_t next = m->cpu.clk + slice;
+        if (next > target_clk) next = target_clk;
+        mips_run(&m->cpu, next);
+        escc_sync(&m->scc, m->cpu.clk);
+        wd33c93_sync(&m->scsi, m->cpu.clk);
+        update_irqs(m);
+        if (m->reset_pending) {
+            ip22_reset(m);
+        }
+    }
+    if (m->cfg.gfx) {
+        newport_vblank(m->cfg.gfx, true);
+        if (m->cfg.gfx->vblank_irq) {
+            m->cfg.gfx->vblank_irq = false;
+            set_l1(m, L1_RETRACE, true);
+        }
+        newport_vblank(m->cfg.gfx, false);
+    }
+}
+
+bool ip22_serial_input(ip22_t *m, int line, uint8_t byte)
+{
+    int ch = (line == IP22_PORT1) ? Z8530_B : Z8530_A;
+    bool ok = escc_receive(&m->scc, ch, byte, m->cpu.clk);
+    update_irqs(m);
+    return ok;
+}
+
+/* USB HID usage -> PS/2 Set 1 scan code (8042 translation enabled by default) */
+static uint8_t hid_to_ps2(uint8_t u)
+{
+    static const uint8_t t[128] = {
+        [0x04]=0x1E,[0x05]=0x30,[0x06]=0x2E,[0x07]=0x20,[0x08]=0x12,[0x09]=0x21,[0x0A]=0x22,[0x0B]=0x23,
+        [0x0C]=0x17,[0x0D]=0x24,[0x0E]=0x25,[0x0F]=0x26,[0x10]=0x32,[0x11]=0x31,[0x12]=0x18,[0x13]=0x19,
+        [0x14]=0x10,[0x15]=0x13,[0x16]=0x1F,[0x17]=0x14,[0x18]=0x16,[0x19]=0x2F,[0x1A]=0x11,[0x1B]=0x2D,
+        [0x1C]=0x15,[0x1D]=0x2C,[0x1E]=0x02,[0x1F]=0x03,[0x20]=0x04,[0x21]=0x05,[0x22]=0x06,[0x23]=0x07,
+        [0x24]=0x08,[0x25]=0x09,[0x26]=0x0A,[0x27]=0x0B,[0x28]=0x1C,[0x29]=0x01,[0x2A]=0x0E,[0x2B]=0x0F,
+        [0x2C]=0x39,[0x2D]=0x0C,[0x2E]=0x0D,[0x2F]=0x1A,[0x30]=0x1B,[0x31]=0x2B,[0x33]=0x27,[0x34]=0x28,
+        [0x35]=0x29,[0x36]=0x33,[0x37]=0x34,[0x38]=0x35,[0x39]=0x3A,[0x3A]=0x3B,[0x3B]=0x3C,[0x3C]=0x3D,
+        [0x3D]=0x3E,[0x3E]=0x3F,[0x3F]=0x40,[0x40]=0x41,[0x41]=0x42,[0x42]=0x43,[0x43]=0x44,[0x44]=0x57,
+        [0x45]=0x58,[0x4F]=0x4D,[0x50]=0x4B,[0x51]=0x50,[0x52]=0x48,
+    };
+    if (u == 0xE0) return 0x1D;
+    if (u == 0xE1) return 0x2A;
+    if (u == 0xE2) return 0x38;
+    if (u == 0xE5) return 0x36;
+    return u < 128 ? t[u] : 0;
+}
+
+void ip22_ps2_key(ip22_t *m, uint8_t hid_usage, bool pressed)
+{
+    uint8_t sc = hid_to_ps2(hid_usage);
+    if (!sc) return;
+    kbd_queue_push(m, (uint8_t)(pressed ? sc : (sc | 0x80u)), false);
+}
+
+void ip22_ps2_mouse(ip22_t *m, int dx, int dy, uint8_t buttons)
+{
+    if (dx < -127) dx = -127;
+    if (dx > 127) dx = 127;
+    dy = -dy; /* PS/2 Y is upward */
+    if (dy < -127) dy = -127;
+    if (dy > 127) dy = 127;
+    uint8_t b0 = (uint8_t)(0x08u | (buttons & 0x07u) | (dx < 0 ? 0x10u : 0u) | (dy < 0 ? 0x20u : 0u));
+    kbd_queue_push(m, b0, true);
+    kbd_queue_push(m, (uint8_t)dx, true);
+    kbd_queue_push(m, (uint8_t)dy, true);
+}
+
+int ip22_net_receive(ip22_t *m, const uint8_t *frame, int len)
+{
+    (void)m; (void)frame; (void)len;
+    return 0;
+}
+
+bool ip22_nvram_changed(ip22_t *m)
+{
+    bool c = m->eeprom.changed;
+    m->eeprom.changed = false;
+    return c;
+}
+
+int ip22_peek(ip22_t *m, uint32_t addr)
+{
+    uint32_t pa = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr & 0x1FFFFFFFu) : addr;
+    uint32_t w;
+    if (bus_peek(m, pa & ~3u, &w) != 0) return -1;
+    return (int)lanes_get(w, pa, 1);
+}
+
+void ip22_poke(ip22_t *m, uint32_t addr, uint8_t v)
+{
+    uint32_t pa = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr & 0x1FFFFFFFu) : addr;
+    uint32_t a = ram_alias(pa);
+    if (a >= 0x08000000u && a < 0x18000000u) {
+        uint8_t *u = m->unit[(a - 0x08000000u) >> 22];
+        if (u) ram_put(u, a & 0x3FFFFFu, 1, v);
+    }
+}
+
+#endif /* MIPS_III */
