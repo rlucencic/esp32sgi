@@ -106,18 +106,21 @@ enum {
 #define DM0_STOPONY         (1u << 9)
 #define DM0_SKIPFIRST       (1u << 10)
 #define DM0_SKIPLAST        (1u << 11)
-#define DM0_ZOPAQUE         (1u << 12)
+#define DM0_ZPATTERN        (1u << 12)
 #define DM0_LSENABLE        (1u << 13)
 #define DM0_LSADVLAST       (1u << 14)
 #define DM0_LENGTH32        (1u << 15)
-#define DM0_ZPATTERN        (1u << 16)
-#define DM0_LSONLY          (1u << 17)
-#define DM0_XYOFFSET        (1u << 18)
+#define DM0_ZOPAQUE         (1u << 16)
+#define DM0_LSOPAQUE        (1u << 17)
+#define DM0_SHADE           (1u << 18)
+#define DM0_LRONLY          (1u << 19)
+#define DM0_XYOFFSET        (1u << 20)
 
 /* DRAWMODE1 fields */
 #define DM1_PLANES_MASK     0x00000007u
+#define DM1_YFLIP           (1u << 6)
 #define DM1_RGBMODE         (1u << 15)
-#define DM1_FASTCLEAR       (1u << 27)
+#define DM1_FASTCLEAR       (1u << 17)
 #define DM1_LO_SHIFT        28
 
 /* DCB device addresses (bits 10..7 of DCBMODE) */
@@ -293,30 +296,83 @@ static void rex3_do_block_or_span(newport_t *ng, bool is_block)
 {
     int ox, oy;
     win_offset(ng, &ox, &oy);
-    int x0 = (int)(int16_t)(ng->xstart >> 11) + ox;
-    int y0 = (int)(int16_t)(ng->ystart >> 11) + oy;
-    int x1 = (int)(int16_t)(ng->xend >> 11) + ox;
-    int y1 = is_block ? ((int)(int16_t)(ng->yend >> 11) + oy) : y0;
+    int x0 = (int)(int16_t)(ng->xstart >> 11);
+    int y0 = (int)(int16_t)(ng->ystart >> 11);
+    int x1 = (int)(int16_t)(ng->xend >> 11);
+    int y1 = is_block ? (int)(int16_t)(ng->yend >> 11) : y0;
 
     if (ng->drawmode0 & DM0_COLORHOST) {
         /* Host will stream pixels via HOST_RW0 / HOST_RW1 */
-        ng->pio_x = x0;
-        ng->pio_y = y0;
+        ng->pio_x = x0 + ox;
+        ng->pio_y = y0 + oy;
         ng->pio_active = true;
         return;
     }
 
+    bool rgb;
+    uint32_t col = current_color(ng, &rgb);
+    bool use_zpat = (ng->drawmode0 & DM0_ZPATTERN) != 0;
+    bool zopaque = (ng->drawmode0 & DM0_ZOPAQUE) != 0;
+
+    if (ng->drawmode0 & DM0_DOSETUP) {
+        uint32_t oct = ng->bres_octinc1 & ~0x03000000u;
+        if (x1 < x0) oct |= 0x02000000u; /* XDEC */
+        if (is_block && y1 < y0) oct |= 0x01000000u; /* YDEC */
+        ng->bres_octinc1 = oct;
+    }
+
+    if (ng->drawmode0 & DM0_LENGTH32) {
+        /* 32-pixel pattern/span step (used for 1bpp glyphs & bitmaps) */
+        int x = x0;
+        int y = y0;
+        int dx = (ng->bres_octinc1 & 0x02000000u) ? -1 : 1;
+        int dy = (ng->bres_octinc1 & 0x01000000u) ? -1 : 1;
+        bool stop_x = (ng->drawmode0 & DM0_STOPONX) != 0;
+        for (int bit = 31; bit >= 0; bit--) {
+            if (use_zpat) {
+                bool set = (ng->zpattern & (1u << bit)) != 0;
+                if (set) {
+                    put_pixel(ng, x + ox, y + oy, col, rgb);
+                } else if (zopaque) {
+                    put_pixel(ng, x + ox, y + oy, ng->colorback, rgb);
+                }
+            } else {
+                put_pixel(ng, x + ox, y + oy, col, rgb);
+            }
+            if (stop_x && x == x1) {
+                x = (int)(int16_t)ng->xsave;
+                y += dy;
+                break;
+            }
+            x += dx;
+        }
+        ng->xstart = ((uint32_t)(uint16_t)x) << 11;
+        ng->ystart = ((uint32_t)(uint16_t)y) << 11;
+        return;
+    }
+
+    x0 += ox; x1 += ox;
+    y0 += oy; y1 += oy;
     if (x0 > x1) {
         int t = x0; x0 = x1; x1 = t;
     }
     if (y0 > y1) {
         int t = y0; y0 = y1; y1 = t;
     }
-    bool rgb;
-    uint32_t col = current_color(ng, &rgb);
     for (int y = y0; y <= y1; y++) {
+        int bit = 31;
         for (int x = x0; x <= x1; x++) {
-            put_pixel(ng, x, y, col, rgb);
+            if (use_zpat) {
+                bool set = (ng->zpattern & (1u << bit)) != 0;
+                if (set) {
+                    put_pixel(ng, x, y, col, rgb);
+                } else if (zopaque) {
+                    put_pixel(ng, x, y, ng->colorback, rgb);
+                }
+                bit = (bit - 1) & 31;
+            } else {
+                put_pixel(ng, x, y, col, rgb);
+            }
         }
     }
 }
@@ -482,7 +538,8 @@ static uint32_t dcb_read(newport_t *ng)
     unsigned reg = (ng->dcbmode >> 4) & 0x7u;
     switch (addr) {
     case DCB_BT445:
-        return 0x00000000u;
+        if (reg == 0) return (uint32_t)ng->bt445_addr * 0x01010101u;
+        return (uint32_t)ng->bt445_reg[ng->bt445_addr] * 0x01010101u;
     case DCB_VC2:
         if (reg == 1) {
             /* VC2 IREG read (16-bit in upper or lower half) */
@@ -522,9 +579,25 @@ static uint32_t dcb_read(newport_t *ng)
             /* XMAP9 FIFO status: empty/ready (bits 1..0 = 0x02) */
             return 0x02020202u;
         }
+        if (reg == 3) {
+            return (uint32_t)ng->xmap_curs_cmap * 0x01010101u;
+        }
+        if (reg == 4) {
+            return (uint32_t)ng->xmap_pup_cmap * 0x01010101u;
+        }
+        if (reg == 5) {
+            /* XM9_CRS_MODE_REG_DATA (byte or word read) */
+            uint32_t m = ng->xmap_mode[ng->xmap_mode_idx & 31];
+            unsigned width = ng->dcbmode & 3u;
+            if (width == 1) {
+                uint8_t bv = (uint8_t)(m >> ((3u - (ng->xmap_mode_byte & 3u)) * 8u));
+                ng->xmap_mode_byte = (uint8_t)((ng->xmap_mode_byte + 1u) & 3u);
+                return (uint32_t)bv * 0x01010101u;
+            }
+            return m;
+        }
         if (reg == 7) {
-            /* Mode register read */
-            return ng->xmap_mode[ng->xmap_mode_idx & 31];
+            return (uint32_t)((ng->xmap_mode_idx << 2) | (ng->xmap_mode_byte & 3u)) * 0x01010101u;
         }
         return 0;
     default:
@@ -532,18 +605,25 @@ static uint32_t dcb_read(newport_t *ng)
     }
 }
 
-static void dcb_write(newport_t *ng, uint32_t val)
+static void dcb_write(newport_t *ng, int size, uint32_t val)
 {
     unsigned addr = (ng->dcbmode >> 7) & 0xFu;
     unsigned reg = (ng->dcbmode >> 4) & 0x7u;
     unsigned width = (ng->dcbmode & 0x3u); /* 0=4B, 1=1B, 2=2B, 3=3B */
+    uint8_t b = (size == 1) ? (uint8_t)val : (uint8_t)(val >> 24);
+    uint16_t h = (size == 2) ? (uint16_t)val : (uint16_t)(val >> 16);
 
     switch (addr) {
+    case DCB_BT445:
+        if (reg == 0) ng->bt445_addr = b;
+        else ng->bt445_reg[ng->bt445_addr] = b;
+        break;
+
     case DCB_VC2:
         if (reg == 0) {
             /* VC2_REGADDR_INDEX: index (1 byte) or index+data (3 bytes) */
-            if (width == 1) {
-                ng->vc2_ireg_idx = (uint8_t)(val >> 24);
+            if (width == 1 || size == 1) {
+                ng->vc2_ireg_idx = b;
             } else {
                 ng->vc2_ireg_idx = (uint8_t)(val >> 24);
                 uint16_t d = (uint16_t)((val >> 8) & 0xFFFFu);
@@ -558,15 +638,14 @@ static void dcb_write(newport_t *ng, uint32_t val)
             }
         } else if (reg == 1) {
             /* VC2_REGADDR_IREG: 16-bit data write to selected IREG */
-            uint16_t d = (uint16_t)(val >> 16);
-            ng->vc2_reg[ng->vc2_ireg_idx & 0x1F] = d;
+            ng->vc2_reg[ng->vc2_ireg_idx & 0x1F] = h;
             if (ng->vc2_ireg_idx == 7) {
-                ng->vc2_ram_addr = d & 0x7FFF;
+                ng->vc2_ram_addr = h & 0x7FFF;
             }
             ng->cursor_key = ++ng->gen;
         } else if (reg == 3) {
             /* VC2_REGADDR_RAM: 16-bit RAM write */
-            ng->vc2_ram[ng->vc2_ram_addr & 0x7FFF] = (uint16_t)(val >> 16);
+            ng->vc2_ram[ng->vc2_ram_addr & 0x7FFF] = h;
             ng->vc2_ram_addr = (uint16_t)((ng->vc2_ram_addr + 1) & 0x7FFF);
             ng->cursor_key = ++ng->gen;
         }
@@ -577,11 +656,12 @@ static void dcb_write(newport_t *ng, uint32_t val)
     case DCB_CMAP1:
         if (reg == 0) {
             /* Palette address low/high (2 bytes) */
-            ng->cmap_addr = (uint16_t)((val >> 16) & (NEWPORT_CMAP_SIZE - 1));
+            ng->cmap_addr = (uint16_t)(h & (NEWPORT_CMAP_SIZE - 1));
             ng->cmap_byte = 0;
         } else if (reg == 2) {
-            /* RGB palette data (3 bytes in top 24 bits) */
-            ng->cmap[ng->cmap_addr & (NEWPORT_CMAP_SIZE - 1)] = (val >> 8) & 0x00FFFFFFu;
+            /* RGB palette data (3 bytes in top 24 bits, or low 24 bits) */
+            uint32_t rgb = (size == 4) ? ((val >> 8) & 0x00FFFFFFu) : (val & 0x00FFFFFFu);
+            ng->cmap[ng->cmap_addr & (NEWPORT_CMAP_SIZE - 1)] = rgb;
             ng->cmap_addr = (uint16_t)((ng->cmap_addr + 1) & (NEWPORT_CMAP_SIZE - 1));
             ng->gen++;
             for (int y = 0; y < NEWPORT_HEIGHT; y++) {
@@ -594,12 +674,25 @@ static void dcb_write(newport_t *ng, uint32_t val)
     case DCB_XMAP0:
     case DCB_XMAP1:
         if (reg == 0) {
-            ng->xmap_cfg = (uint8_t)(val >> 24);
-        } else if (reg == 2) {
-            ng->xmap_mode_idx = (uint8_t)((val >> 24) & 31);
-            ng->xmap_mode_byte = 0;
+            ng->xmap_cfg = b;
+        } else if (reg == 3) {
+            ng->xmap_curs_cmap = b;
+        } else if (reg == 4) {
+            ng->xmap_pup_cmap = b;
+        } else if (reg == 5) {
+            /* XM9_CRS_MODE_REG_DATA */
+            if (width == 1 || size == 1) {
+                unsigned shift = (3u - (ng->xmap_mode_byte & 3u)) * 8u;
+                ng->xmap_mode[ng->xmap_mode_idx & 31] =
+                    (ng->xmap_mode[ng->xmap_mode_idx & 31] & ~(0xFFu << shift)) | ((uint32_t)b << shift);
+                ng->xmap_mode_byte = (uint8_t)((ng->xmap_mode_byte + 1u) & 3u);
+            } else {
+                ng->xmap_mode[ng->xmap_mode_idx & 31] = val;
+            }
         } else if (reg == 7) {
-            ng->xmap_mode[ng->xmap_mode_idx & 31] = val;
+            /* XM9_CRS_MODE_REG_INDEX: bits 6..2 = mode (0..31), bits 1..0 = byte (0..3) */
+            ng->xmap_mode_idx = (uint8_t)((b >> 2) & 31);
+            ng->xmap_mode_byte = (uint8_t)(b & 3);
         }
         break;
 
@@ -650,12 +743,15 @@ uint32_t newport_read(newport_t *ng, uint32_t off, int size)
     switch (r) {
     case REX3_DRAWMODE1:    return ng->drawmode1;
     case REX3_DRAWMODE0:    return ng->drawmode0;
+    case REX3_LSMODE:       return ng->lsmode;
     case REX3_LSPATTERN:    return ng->lspattern;
     case REX3_LSPATSAVE:    return ng->lspatsave;
     case REX3_ZPATTERN:     return ng->zpattern;
     case REX3_COLORBACK:    return ng->colorback;
     case REX3_COLORVRAM:    return ng->colorvram;
     case REX3_ALPHA:        return ng->alpha;
+    case REX3_SMASK0X:      return ng->smask_x[0];
+    case REX3_SMASK0Y:      return ng->smask_y[0];
     case REX3_XSTARTI:      return (uint32_t)ng->xstarti;
     case REX3_XYSTARTI:     return (uint32_t)ng->xystarti;
     case REX3_XYENDI:       return (uint32_t)ng->xyendi;
@@ -665,15 +761,27 @@ uint32_t newport_read(newport_t *ng, uint32_t off, int size)
     case REX3_YEND:         return ng->yend;
     case REX3_XSAVE:        return ng->xsave;
     case REX3_XYMOVE:       return ng->xymove;
+    case REX3_BRES_D:       return ng->bres_d;
+    case REX3_BRES_S1:      return ng->bres_s1;
+    case REX3_BRES_OCTINC1: return ng->bres_octinc1;
+    case REX3_BRES_RNDINC2: return ng->bres_rndinc2;
+    case REX3_BRES_E1:      return ng->bres_e1;
+    case REX3_BRES_S2:      return ng->bres_s2;
+    case REX3_AWEIGHT0:     return ng->aweight0;
+    case REX3_AWEIGHT1:     return ng->aweight1;
     case REX3_COLOR_RED:    return ng->color_red;
     case REX3_COLOR_ALPHA:  return ng->color_alpha;
     case REX3_COLOR_GREEN:  return ng->color_green;
     case REX3_COLOR_BLUE:   return ng->color_blue;
+    case REX3_SLOPE_RED:    return ng->slope_red;
+    case REX3_SLOPE_ALPHA:  return ng->slope_alpha;
+    case REX3_SLOPE_GREEN:  return ng->slope_green;
+    case REX3_SLOPE_BLUE:   return ng->slope_blue;
     case REX3_WRMASK:       return ng->wrmask;
     case REX3_COLORI:       return ng->colori;
     case REX3_COLORX:       return ng->colorx;
-    case REX3_HOST_RW0:
-    case REX3_HOST_RW1:     return rex3_host_read(ng);
+    case REX3_HOST_RW0:     return ng->pio_active ? rex3_host_read(ng) : ng->host_rw0;
+    case REX3_HOST_RW1:     return ng->pio_active ? rex3_host_read(ng) : ng->host_rw1;
     case REX3_DCBMODE:      return ng->dcbmode;
     case REX3_DCBDATA0:     return dcb_read(ng);
     case REX3_DCBDATA1:     return ng->dcbdata1;
@@ -710,38 +818,39 @@ void newport_write(newport_t *ng, uint32_t off, int size, uint32_t val)
     switch (r) {
     case REX3_DRAWMODE1:    ng->drawmode1 = val; break;
     case REX3_DRAWMODE0:    ng->drawmode0 = val; break;
+    case REX3_LSMODE:       ng->lsmode = val & 0x0FFFFFFFu; break;
     case REX3_LSPATTERN:    ng->lspattern = val; break;
     case REX3_LSPATSAVE:    ng->lspatsave = val; break;
     case REX3_ZPATTERN:     ng->zpattern = val; break;
     case REX3_COLORBACK:    ng->colorback = val; break;
     case REX3_COLORVRAM:    ng->colorvram = val; break;
-    case REX3_ALPHA:        ng->alpha = val; break;
+    case REX3_ALPHA:        ng->alpha = val & 0x000000FFu; break;
     case REX3_SMASK0X:      ng->smask_x[0] = val; break;
     case REX3_SMASK0Y:      ng->smask_y[0] = val; break;
     case REX3_XYMOVE:       ng->xymove = val; break;
-    case REX3_BRES_D:       ng->bres_d = val; break;
-    case REX3_BRES_S1:      ng->bres_s1 = val; break;
-    case REX3_BRES_OCTINC1: ng->bres_octinc1 = val; break;
-    case REX3_BRES_RNDINC2: ng->bres_rndinc2 = val; break;
-    case REX3_BRES_E1:      ng->bres_e1 = val; break;
-    case REX3_BRES_S2:      ng->bres_s2 = val; break;
+    case REX3_BRES_D:       ng->bres_d = val & 0x07FFFFFFu; break;
+    case REX3_BRES_S1:      ng->bres_s1 = val & 0x0001FFFFu; break;
+    case REX3_BRES_OCTINC1: ng->bres_octinc1 = val & 0x070FFFFFu; break;
+    case REX3_BRES_RNDINC2: ng->bres_rndinc2 = val & 0xFF1FFFFFu; break;
+    case REX3_BRES_E1:      ng->bres_e1 = val & 0x0000FFFFu; break;
+    case REX3_BRES_S2:      ng->bres_s2 = val & 0x03FFFFFFu; break;
     case REX3_AWEIGHT0:     ng->aweight0 = val; break;
     case REX3_AWEIGHT1:     ng->aweight1 = val; break;
-    case REX3_XSTARTF:      ng->xstart = val; ng->xsave = val; break;
-    case REX3_YSTARTF:      ng->ystart = val; break;
+    case REX3_XSTARTF:      ng->xstart = val & 0x07FFFF80u; ng->xsave = (val >> 11) & 0xFFFFu; break;
+    case REX3_YSTARTF:      ng->ystart = val & 0x07FFFF80u; break;
     case REX3_XENDF:
-    case REX3_XENDF1:       ng->xend = val; break;
-    case REX3_YENDF:        ng->yend = val; break;
+    case REX3_XENDF1:       ng->xend = val & 0x07FFFF80u; break;
+    case REX3_YENDF:        ng->yend = val & 0x07FFFF80u; break;
     case REX3_XSTARTI:
         ng->xstarti = (int32_t)val;
         ng->xstart = (val & 0xFFFFu) << 11;
-        ng->xsave = ng->xstart;
+        ng->xsave = val & 0xFFFFu;
         break;
     case REX3_XYSTARTI:
         ng->xystarti = (int32_t)val;
         ng->xstart = ((val >> 16) & 0xFFFFu) << 11;
         ng->ystart = (val & 0xFFFFu) << 11;
-        ng->xsave = ng->xstart;
+        ng->xsave = (val >> 16) & 0xFFFFu;
         break;
     case REX3_XYENDI:
         ng->xyendi = (int32_t)val;
@@ -751,31 +860,34 @@ void newport_write(newport_t *ng, uint32_t off, int size, uint32_t val)
     case REX3_XSTARTENDI:
         ng->xstart = ((val >> 16) & 0xFFFFu) << 11;
         ng->xend = (val & 0xFFFFu) << 11;
-        ng->xsave = ng->xstart;
+        ng->xsave = (val >> 16) & 0xFFFFu;
         break;
-    case REX3_XSTART:       ng->xstart = val; ng->xsave = val; break;
-    case REX3_YSTART:       ng->ystart = val; break;
-    case REX3_XEND:         ng->xend = val; break;
-    case REX3_YEND:         ng->yend = val; break;
-    case REX3_XSAVE:        ng->xsave = val; break;
-    case REX3_COLOR_RED:    ng->color_red = val; break;
-    case REX3_COLOR_ALPHA:  ng->color_alpha = val; break;
-    case REX3_COLOR_GREEN:  ng->color_green = val; break;
-    case REX3_COLOR_BLUE:   ng->color_blue = val; break;
-    case REX3_SLOPE_RED:    ng->slope_red = val; break;
-    case REX3_SLOPE_ALPHA:  ng->slope_alpha = val; break;
-    case REX3_SLOPE_GREEN:  ng->slope_green = val; break;
-    case REX3_SLOPE_BLUE:   ng->slope_blue = val; break;
-    case REX3_WRMASK:       ng->wrmask = val; break;
+    case REX3_XSTART:       ng->xstart = val & 0x07FFFF80u; ng->xsave = (val >> 11) & 0xFFFFu; break;
+    case REX3_YSTART:       ng->ystart = val & 0x07FFFF80u; break;
+    case REX3_XEND:         ng->xend = val & 0x07FFFF80u; break;
+    case REX3_YEND:         ng->yend = val & 0x07FFFF80u; break;
+    case REX3_XSAVE:        ng->xsave = val & 0x0000FFFFu; break;
+    case REX3_COLOR_RED:    ng->color_red = val & 0x00FFFFFFu; break;
+    case REX3_COLOR_ALPHA:  ng->color_alpha = val & 0x000FFFFFu; break;
+    case REX3_COLOR_GREEN:  ng->color_green = val & 0x000FFFFFu; break;
+    case REX3_COLOR_BLUE:   ng->color_blue = val & 0x000FFFFFu; break;
+    case REX3_SLOPE_RED:    ng->slope_red = (val & 0x80000000u) ? (((0u - val) & 0x007FFFFFu) | 0x00800000u) : (val & 0x007FFFFFu); break;
+    case REX3_SLOPE_ALPHA:  ng->slope_alpha = (val & 0x80000000u) ? (((0u - val) & 0x0007FFFFu) | 0x00080000u) : (val & 0x0007FFFFu); break;
+    case REX3_SLOPE_GREEN:  ng->slope_green = (val & 0x80000000u) ? (((0u - val) & 0x0007FFFFu) | 0x00080000u) : (val & 0x0007FFFFu); break;
+    case REX3_SLOPE_BLUE:   ng->slope_blue = (val & 0x80000000u) ? (((0u - val) & 0x0007FFFFu) | 0x00080000u) : (val & 0x0007FFFFu); break;
+    case REX3_WRMASK:       ng->wrmask = val & 0x00FFFFFFu; break;
     case REX3_COLORI:       ng->colori = val; break;
     case REX3_COLORX:       ng->colorx = val; break;
     case REX3_HOST_RW0:
-    case REX3_HOST_RW1:
         ng->host_rw0 = val;
         rex3_host_rw(ng, val);
         return;
+    case REX3_HOST_RW1:
+        ng->host_rw1 = val;
+        rex3_host_rw(ng, val);
+        return;
     case REX3_DCBMODE:      ng->dcbmode = val; break;
-    case REX3_DCBDATA0:     ng->dcbdata0 = val; dcb_write(ng, val); break;
+    case REX3_DCBDATA0:     ng->dcbdata0 = val; dcb_write(ng, size, val); break;
     case REX3_DCBDATA1:     ng->dcbdata1 = val; break;
     case REX3_SMASK1X:      ng->smask_x[1] = val; break;
     case REX3_SMASK1Y:      ng->smask_y[1] = val; break;
@@ -785,9 +897,9 @@ void newport_write(newport_t *ng, uint32_t off, int size, uint32_t val)
     case REX3_SMASK3Y:      ng->smask_y[3] = val; break;
     case REX3_SMASK4X:      ng->smask_x[4] = val; break;
     case REX3_SMASK4Y:      ng->smask_y[4] = val; break;
-    case REX3_TOPSCAN:      ng->topscan = val; break;
+    case REX3_TOPSCAN:      ng->topscan = val & 0x000003FFu; break;
     case REX3_XYWIN:        ng->xywin = val; break;
-    case REX3_CLIPMODE:     ng->clipmode = val; break;
+    case REX3_CLIPMODE:     ng->clipmode = val & 0x00001FFFu; break;
     case REX3_CONFIG:       ng->config = val; break;
     case REX3_DCB_RESET:    break;
     default:                break;

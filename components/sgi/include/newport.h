@@ -31,6 +31,8 @@ typedef struct {
     uint32_t cmap[NEWPORT_CMAP_SIZE]; /* 0x00RRGGBB */
     uint32_t xmap_mode[32];         /* XMAP9 mode table */
     uint8_t xmap_cfg;
+    uint8_t xmap_curs_cmap;
+    uint8_t xmap_pup_cmap;
     uint8_t xmap_mode_idx;
     uint8_t xmap_mode_byte;
 
@@ -45,9 +47,14 @@ typedef struct {
     uint8_t cmap_byte;
     uint8_t cmap_rgb[3];
 
+    /* BT445 RAMDAC */
+    uint8_t bt445_addr;
+    uint8_t bt445_reg[256];
+
     /* REX3 registers */
     uint32_t drawmode1;
     uint32_t drawmode0;
+    uint32_t lsmode;
     uint32_t lspattern;
     uint32_t lspatsave;
     uint32_t zpattern;
