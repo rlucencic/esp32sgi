@@ -388,7 +388,7 @@ static void scsi1_irq(void *ctx, bool on)
 static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
 {
     ip22_t *m = ctx;
-    if (!(m->hpc_scsi_ctrl & 0x80u)) {
+    if (!(m->hpc_scsi_ctrl & 0x10u)) { /* HPC3_SCTRL_ACTIVE */
         return 0;
     }
     uint32_t moved = 0;
@@ -396,13 +396,13 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
         uint32_t bc = m->hpc_scsi_bc & 0x3FFFu;
         if (bc == 0) {
             if (m->hpc_scsi_bc & 0x80000000u) {
-                m->hpc_scsi_ctrl &= ~0x80u;
+                m->hpc_scsi_ctrl &= ~0x10u;
                 break;
             }
             /* Fetch next 12-byte HPC3 descriptor: cbp, bc, nbdp */
             uint8_t d[12];
             if (!dma_read_ram(m, m->hpc_scsi_nbdp, d, 12)) {
-                m->hpc_scsi_ctrl &= ~0x80u;
+                m->hpc_scsi_ctrl &= ~0x10u;
                 break;
             }
             m->hpc_scsi_cbp = be_get(d, 4);
@@ -410,7 +410,7 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
             m->hpc_scsi_nbdp = be_get(d + 8, 4);
             bc = m->hpc_scsi_bc & 0x3FFFu;
             if (bc == 0) {
-                m->hpc_scsi_ctrl &= ~0x80u;
+                m->hpc_scsi_ctrl &= ~0x10u;
                 break;
             }
         }
@@ -419,7 +419,7 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
         bool ok = to_mem ? dma_write_ram(m, m->hpc_scsi_cbp, buf + moved, chunk)
                          : dma_read_ram(m, m->hpc_scsi_cbp, buf + moved, chunk);
         if (!ok) {
-            m->hpc_scsi_ctrl &= ~0x80u;
+            m->hpc_scsi_ctrl &= ~0x10u;
             break;
         }
         m->hpc_scsi_cbp += chunk;
@@ -582,12 +582,21 @@ static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
         case 0x10000u: m->hpc_scsi_cbp = lanes_put(m->hpc_scsi_cbp, pa, size, v); break;
         case 0x10004u: m->hpc_scsi_nbdp = lanes_put(m->hpc_scsi_nbdp, pa, size, v); break;
         case 0x11000u: m->hpc_scsi_bc = lanes_put(m->hpc_scsi_bc, pa, size, v); break;
-        case 0x11004u:
+        case 0x11004u: {
+            uint32_t prev = m->hpc_scsi_ctrl;
             m->hpc_scsi_ctrl = lanes_put(m->hpc_scsi_ctrl, pa, size, v);
-            if (m->hpc_scsi_ctrl & 0x80u) {
+            if (m->hpc_scsi_ctrl & 0x40u) { /* HPC3_SCTRL_CRESET */
+                wd33c93_reset(&m->scsi, m->cpu.clk);
+                m->hpc_scsi_ctrl &= ~0x18u;
+                m->hpc_scsi_bc = 0;
+            } else if (m->hpc_scsi_ctrl & 0x08u) { /* HPC3_SCTRL_FLUSH */
+                m->hpc_scsi_ctrl &= ~0x18u;
+            } else if ((m->hpc_scsi_ctrl & 0x10u) && !(prev & 0x10u)) { /* HPC3_SCTRL_ACTIVE 0->1 */
+                m->hpc_scsi_bc = 0;
                 wd33c93_dma_ready(&m->scsi, m->cpu.clk);
             }
             break;
+        }
         case 0x11008u: m->hpc_scsi_gio = lanes_put(m->hpc_scsi_gio, pa, size, v); break;
         case 0x1100Cu: m->hpc_scsi_dev = lanes_put(m->hpc_scsi_dev, pa, size, v); break;
         case 0x11010u: m->hpc_scsi_dmacfg = lanes_put(m->hpc_scsi_dmacfg, pa, size, v); break;
@@ -970,8 +979,32 @@ bool ip22_serial_input(ip22_t *m, int line, uint8_t byte)
     return ok;
 }
 
-/* USB HID usage -> PS/2 Set 1 scan code (8042 translation enabled by default) */
-static uint8_t hid_to_ps2(uint8_t u)
+/* USB HID usage -> PS/2 Set 3 scan code (native SGI Indy / IRIX mode) */
+static uint8_t hid_to_ps2_set3(uint8_t u)
+{
+    static const uint8_t t[128] = {
+        [0x04]=0x1C,[0x05]=0x32,[0x06]=0x21,[0x07]=0x23,[0x08]=0x24,[0x09]=0x2B,[0x0A]=0x34,[0x0B]=0x33,
+        [0x0C]=0x43,[0x0D]=0x3B,[0x0E]=0x42,[0x0F]=0x4B,[0x10]=0x3A,[0x11]=0x31,[0x12]=0x44,[0x13]=0x4D,
+        [0x14]=0x15,[0x15]=0x2D,[0x16]=0x1B,[0x17]=0x2C,[0x18]=0x3C,[0x19]=0x2A,[0x1A]=0x1D,[0x1B]=0x22,
+        [0x1C]=0x35,[0x1D]=0x1A,[0x1E]=0x16,[0x1F]=0x1E,[0x20]=0x26,[0x21]=0x25,[0x22]=0x2E,[0x23]=0x36,
+        [0x24]=0x3D,[0x25]=0x3E,[0x26]=0x46,[0x27]=0x45,[0x28]=0x5A,[0x29]=0x08,[0x2A]=0x66,[0x2B]=0x0D,
+        [0x2C]=0x29,[0x2D]=0x4E,[0x2E]=0x55,[0x2F]=0x54,[0x30]=0x5B,[0x31]=0x5C,[0x33]=0x4C,[0x34]=0x52,
+        [0x35]=0x0E,[0x36]=0x41,[0x37]=0x49,[0x38]=0x4A,[0x39]=0x14,[0x3A]=0x07,[0x3B]=0x0F,[0x3C]=0x17,
+        [0x3D]=0x1F,[0x3E]=0x27,[0x3F]=0x2F,[0x40]=0x37,[0x41]=0x3F,[0x42]=0x47,[0x43]=0x4F,[0x44]=0x56,
+        [0x45]=0x5E,[0x49]=0x67,[0x4A]=0x6E,[0x4B]=0x6F,[0x4C]=0x64,[0x4D]=0x65,[0x4E]=0x6D,[0x4F]=0x6A,
+        [0x50]=0x61,[0x51]=0x60,[0x52]=0x63,
+    };
+    if (u == 0xE0) return 0x11; /* LCtrl */
+    if (u == 0xE1) return 0x12; /* LShift */
+    if (u == 0xE2) return 0x19; /* LAlt */
+    if (u == 0xE4) return 0x58; /* RCtrl */
+    if (u == 0xE5) return 0x59; /* RShift */
+    if (u == 0xE6) return 0x39; /* RAlt */
+    return u < 128 ? t[u] : 0;
+}
+
+/* USB HID usage -> PS/2 Set 1 scan code (when 8042 translation bit 6 is set) */
+static uint8_t hid_to_ps2_set1(uint8_t u)
 {
     static const uint8_t t[128] = {
         [0x04]=0x1E,[0x05]=0x30,[0x06]=0x2E,[0x07]=0x20,[0x08]=0x12,[0x09]=0x21,[0x0A]=0x22,[0x0B]=0x23,
@@ -993,9 +1026,18 @@ static uint8_t hid_to_ps2(uint8_t u)
 
 void ip22_ps2_key(ip22_t *m, uint8_t hid_usage, bool pressed)
 {
-    uint8_t sc = hid_to_ps2(hid_usage);
-    if (!sc) return;
-    kbd_queue_push(m, (uint8_t)(pressed ? sc : (sc | 0x80u)), false);
+    if (m->kbd_cmd_byte & 0x40u) {
+        uint8_t sc = hid_to_ps2_set1(hid_usage);
+        if (!sc) return;
+        kbd_queue_push(m, (uint8_t)(pressed ? sc : (sc | 0x80u)), false);
+    } else {
+        uint8_t sc = hid_to_ps2_set3(hid_usage);
+        if (!sc) return;
+        if (!pressed) {
+            kbd_queue_push(m, 0xF0u, false);
+        }
+        kbd_queue_push(m, sc, false);
+    }
 }
 
 void ip22_ps2_mouse(ip22_t *m, int dx, int dy, uint8_t buttons)
