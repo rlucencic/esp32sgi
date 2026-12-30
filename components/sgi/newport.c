@@ -14,53 +14,57 @@
 enum {
     REX3_DRAWMODE1      = 0x0000,
     REX3_DRAWMODE0      = 0x0004,
-    REX3_LSPATTERN      = 0x0008,
-    REX3_LSPATSAVE      = 0x000C,
-    REX3_ZPATTERN       = 0x0010,
-    REX3_COLORBACK      = 0x0014,
-    REX3_COLORVRAM      = 0x0018,
-    REX3_ALPHA          = 0x001C,
-    REX3_XYMOVE_OLD     = 0x0024,
-    REX3_BRES_D         = 0x0028,
-    REX3_BRES_S1        = 0x002C,
-    REX3_BRES_OCTINC1   = 0x0030,
-    REX3_BRES_RNDINC2   = 0x0034,
-    REX3_BRES_E1        = 0x0038,
-    REX3_BRES_S2        = 0x003C,
-    REX3_AWEIGHT0       = 0x0040,
-    REX3_AWEIGHT1       = 0x0044,
-    REX3_XSTARTI        = 0x0048,
-    REX3_XYSTARTI       = 0x004C,
-    REX3_XYENDI         = 0x0050,
+    REX3_LSMODE         = 0x0008,
+    REX3_LSPATTERN      = 0x000C,
+    REX3_LSPATSAVE      = 0x0010,
+    REX3_ZPATTERN       = 0x0014,
+    REX3_COLORBACK      = 0x0018,
+    REX3_COLORVRAM      = 0x001C,
+    REX3_ALPHA          = 0x0020,
+    REX3_SMASK0X        = 0x0028,
+    REX3_SMASK0Y        = 0x002C,
+
     REX3_XSTART         = 0x0100,
     REX3_YSTART         = 0x0104,
     REX3_XEND           = 0x0108,
     REX3_YEND           = 0x010C,
     REX3_XSAVE          = 0x0110,
     REX3_XYMOVE         = 0x0114,
-    REX3_BRES_D2        = 0x0118,
-    REX3_BRES_S1_2      = 0x011C,
-    REX3_BRES_OCTINC1_2 = 0x0120,
-    REX3_BRES_RNDINC2_2 = 0x0124,
-    REX3_BRES_E1_2      = 0x0128,
-    REX3_BRES_S2_2      = 0x012C,
-    REX3_COLOR_RED      = 0x0140,
-    REX3_COLOR_ALPHA    = 0x0144,
-    REX3_COLOR_GREEN    = 0x0148,
-    REX3_COLOR_BLUE     = 0x014C,
-    REX3_SLOPE_RED      = 0x0150,
-    REX3_SLOPE_ALPHA    = 0x0154,
-    REX3_SLOPE_GREEN    = 0x0158,
-    REX3_SLOPE_BLUE     = 0x015C,
-    REX3_WRMASK         = 0x0160,
-    REX3_COLORI         = 0x0164,
-    REX3_COLORX         = 0x0168,
-    REX3_SLOPE_RED_I    = 0x016C,
-    REX3_HOST_RW0       = 0x0170,
-    REX3_HOST_RW1       = 0x0174,
-    REX3_DCBMODE        = 0x0178,
-    REX3_DCBDATA0       = 0x0180,
-    REX3_DCBDATA1       = 0x0184,
+    REX3_BRES_D         = 0x0118,
+    REX3_BRES_S1        = 0x011C,
+    REX3_BRES_OCTINC1   = 0x0120,
+    REX3_BRES_RNDINC2   = 0x0124,
+    REX3_BRES_E1        = 0x0128,
+    REX3_BRES_S2        = 0x012C,
+    REX3_AWEIGHT0       = 0x0130,
+    REX3_AWEIGHT1       = 0x0134,
+    REX3_XSTARTF        = 0x0138,
+    REX3_YSTARTF        = 0x013C,
+    REX3_XENDF          = 0x0140,
+    REX3_YENDF          = 0x0144,
+    REX3_XSTARTI        = 0x0148,
+    REX3_XENDF1         = 0x014C,
+    REX3_XYSTARTI       = 0x0150,
+    REX3_XYENDI         = 0x0154,
+    REX3_XSTARTENDI     = 0x0158,
+
+    REX3_COLOR_RED      = 0x0200,
+    REX3_COLOR_ALPHA    = 0x0204,
+    REX3_COLOR_GREEN    = 0x0208,
+    REX3_COLOR_BLUE     = 0x020C,
+    REX3_SLOPE_RED      = 0x0210,
+    REX3_SLOPE_ALPHA    = 0x0214,
+    REX3_SLOPE_GREEN    = 0x0218,
+    REX3_SLOPE_BLUE     = 0x021C,
+    REX3_WRMASK         = 0x0220,
+    REX3_COLORI         = 0x0224,
+    REX3_COLORX         = 0x0228,
+    REX3_SLOPE_RED_I    = 0x022C,
+    REX3_HOST_RW0       = 0x0230,
+    REX3_HOST_RW1       = 0x0234,
+    REX3_DCBMODE        = 0x0238,
+    REX3_DCBDATA0       = 0x0240,
+    REX3_DCBDATA1       = 0x0244,
 
     /* Global / CREG registers (0x1300..0x13FF) */
     REX3_SMASK1X        = 0x1300,
@@ -116,15 +120,15 @@ enum {
 #define DM1_FASTCLEAR       (1u << 27)
 #define DM1_LO_SHIFT        28
 
-/* DCB device addresses */
-#define DCB_BT445           1u
-#define DCB_VC2             2u
-#define DCB_CMAP_ALL        4u
-#define DCB_CMAP0           4u
-#define DCB_CMAP1           5u
-#define DCB_XMAP_ALL        6u
-#define DCB_XMAP0           6u
-#define DCB_XMAP1           7u
+/* DCB device addresses (bits 10..7 of DCBMODE) */
+#define DCB_VC2             0u
+#define DCB_CMAP_ALL        1u
+#define DCB_CMAP0           2u
+#define DCB_CMAP1           3u
+#define DCB_XMAP_ALL        4u
+#define DCB_XMAP0           5u
+#define DCB_XMAP1           6u
+#define DCB_BT445           7u
 
 /* VC2 IREG indices */
 #define VC2_IREG_VIDEO_EP   0x00
@@ -376,9 +380,38 @@ static void rex3_go(newport_t *ng)
             int y1 = (int)(int16_t)(ng->yend >> 11) + oy;
             rex3_do_line(ng, x0, y0, x1, y1);
         }
+    } else if (op == DM0_RD) {
+        int ox, oy;
+        win_offset(ng, &ox, &oy);
+        ng->pio_x = (int)(int16_t)(ng->xstart >> 11) + ox;
+        ng->pio_y = (int)(int16_t)(ng->ystart >> 11) + oy;
+        ng->pio_active = true;
     } else if (op == DM0_SCR2SCR) {
         rex3_do_scr2scr(ng);
     }
+}
+
+static uint32_t rex3_host_read(newport_t *ng)
+{
+    if (!ng->fb) return 0;
+    int ox, oy;
+    win_offset(ng, &ox, &oy);
+    int x0 = (int)(int16_t)(ng->xstart >> 11) + ox;
+    int x1 = (int)(int16_t)(ng->xend >> 11) + ox;
+    int y1 = (int)(int16_t)(ng->yend >> 11) + oy;
+    uint32_t v = 0;
+    if ((unsigned)ng->pio_x < NEWPORT_WIDTH && (unsigned)ng->pio_y < NEWPORT_HEIGHT) {
+        v = ng->fb[(size_t)ng->pio_y * NEWPORT_WIDTH + (size_t)ng->pio_x] & 0x00FFFFFFu;
+    }
+    ng->pio_x++;
+    if (ng->pio_x > x1) {
+        ng->pio_x = x0;
+        ng->pio_y++;
+        if (ng->pio_y > y1) {
+            ng->pio_active = false;
+        }
+    }
+    return v;
 }
 
 static void rex3_host_rw(newport_t *ng, uint32_t val)
@@ -451,37 +484,43 @@ static uint32_t dcb_read(newport_t *ng)
     case DCB_BT445:
         return 0x00000000u;
     case DCB_VC2:
-        if (reg == 0) {
-            /* VC2 IREG read */
-            uint16_t v = ng->vc2_reg[ng->vc2_ireg_idx & 0x1F];
-            return ((uint32_t)v << 16);
-        }
         if (reg == 1) {
+            /* VC2 IREG read (16-bit in upper or lower half) */
+            uint16_t v = ng->vc2_reg[ng->vc2_ireg_idx & 0x1F];
+            return ((uint32_t)v << 16) | v;
+        }
+        if (reg == 3) {
             /* VC2 RAM read */
             uint16_t v = ng->vc2_ram[ng->vc2_ram_addr & 0x7FFF];
             ng->vc2_ram_addr = (uint16_t)((ng->vc2_ram_addr + 1) & 0x7FFF);
-            return ((uint32_t)v << 16);
+            return ((uint32_t)v << 16) | v;
         }
         return 0;
+    case DCB_CMAP_ALL:
     case DCB_CMAP0:
     case DCB_CMAP1:
-        if (reg == 0) {
-            /* Status: FIFO empty, rev 5 */
-            return 0x05000000u;
+        if (reg == 0 || reg == 4) {
+            /* Status: FIFO empty (bit 3 = 1) */
+            return 0x08080808u;
         }
-        if (reg == 1) {
-            /* Revision ID */
-            return 0x05000000u;
+        if (reg == 1 || reg == 6) {
+            /* Revision ID (rev 5) */
+            return 0x05050505u;
         }
         return ng->cmap[ng->cmap_addr & (NEWPORT_CMAP_SIZE - 1)] << 8;
+    case DCB_XMAP_ALL:
     case DCB_XMAP0:
     case DCB_XMAP1:
         if (reg == 0) {
-            return ((uint32_t)ng->xmap_cfg << 24);
+            return (uint32_t)ng->xmap_cfg * 0x01010101u;
         }
         if (reg == 1) {
             /* XMAP9 revision 1 (24-bit XL24) */
-            return 0x01000000u;
+            return 0x01010101u;
+        }
+        if (reg == 2) {
+            /* XMAP9 FIFO status: empty/ready (bits 1..0 = 0x02) */
+            return 0x02020202u;
         }
         if (reg == 7) {
             /* Mode register read */
@@ -502,29 +541,38 @@ static void dcb_write(newport_t *ng, uint32_t val)
     switch (addr) {
     case DCB_VC2:
         if (reg == 0) {
-            /* IREG index (1 byte) or index+data (3 bytes) */
+            /* VC2_REGADDR_INDEX: index (1 byte) or index+data (3 bytes) */
             if (width == 1) {
                 ng->vc2_ireg_idx = (uint8_t)(val >> 24);
             } else {
                 ng->vc2_ireg_idx = (uint8_t)(val >> 24);
                 uint16_t d = (uint16_t)((val >> 8) & 0xFFFFu);
                 ng->vc2_reg[ng->vc2_ireg_idx & 0x1F] = d;
-                if (ng->vc2_ireg_idx == VC2_IREG_RAM_ADDR) {
+                if (ng->vc2_ireg_idx == 7) { /* VC2_IREG_RADDR */
                     ng->vc2_ram_addr = d & 0x7FFF;
                 } else if (ng->vc2_ireg_idx == VC2_IREG_CURS_X ||
                            ng->vc2_ireg_idx == VC2_IREG_CURS_Y ||
-                           ng->vc2_ireg_idx == VC2_IREG_CONFIG) {
+                           ng->vc2_ireg_idx == 0x10 || ng->vc2_ireg_idx == VC2_IREG_CONFIG) {
                     ng->cursor_key = ++ng->gen;
                 }
             }
         } else if (reg == 1) {
-            /* VC2 RAM write (16-bit big-endian in top half) */
+            /* VC2_REGADDR_IREG: 16-bit data write to selected IREG */
+            uint16_t d = (uint16_t)(val >> 16);
+            ng->vc2_reg[ng->vc2_ireg_idx & 0x1F] = d;
+            if (ng->vc2_ireg_idx == 7) {
+                ng->vc2_ram_addr = d & 0x7FFF;
+            }
+            ng->cursor_key = ++ng->gen;
+        } else if (reg == 3) {
+            /* VC2_REGADDR_RAM: 16-bit RAM write */
             ng->vc2_ram[ng->vc2_ram_addr & 0x7FFF] = (uint16_t)(val >> 16);
             ng->vc2_ram_addr = (uint16_t)((ng->vc2_ram_addr + 1) & 0x7FFF);
             ng->cursor_key = ++ng->gen;
         }
         break;
 
+    case DCB_CMAP_ALL:
     case DCB_CMAP0:
     case DCB_CMAP1:
         if (reg == 0) {
@@ -542,6 +590,7 @@ static void dcb_write(newport_t *ng, uint32_t val)
         }
         break;
 
+    case DCB_XMAP_ALL:
     case DCB_XMAP0:
     case DCB_XMAP1:
         if (reg == 0) {
@@ -623,6 +672,8 @@ uint32_t newport_read(newport_t *ng, uint32_t off, int size)
     case REX3_WRMASK:       return ng->wrmask;
     case REX3_COLORI:       return ng->colori;
     case REX3_COLORX:       return ng->colorx;
+    case REX3_HOST_RW0:
+    case REX3_HOST_RW1:     return rex3_host_read(ng);
     case REX3_DCBMODE:      return ng->dcbmode;
     case REX3_DCBDATA0:     return dcb_read(ng);
     case REX3_DCBDATA1:     return ng->dcbdata1;
@@ -665,22 +716,22 @@ void newport_write(newport_t *ng, uint32_t off, int size, uint32_t val)
     case REX3_COLORBACK:    ng->colorback = val; break;
     case REX3_COLORVRAM:    ng->colorvram = val; break;
     case REX3_ALPHA:        ng->alpha = val; break;
-    case REX3_XYMOVE_OLD:
+    case REX3_SMASK0X:      ng->smask_x[0] = val; break;
+    case REX3_SMASK0Y:      ng->smask_y[0] = val; break;
     case REX3_XYMOVE:       ng->xymove = val; break;
-    case REX3_BRES_D:
-    case REX3_BRES_D2:      ng->bres_d = val; break;
-    case REX3_BRES_S1:
-    case REX3_BRES_S1_2:    ng->bres_s1 = val; break;
-    case REX3_BRES_OCTINC1:
-    case REX3_BRES_OCTINC1_2: ng->bres_octinc1 = val; break;
-    case REX3_BRES_RNDINC2:
-    case REX3_BRES_RNDINC2_2: ng->bres_rndinc2 = val; break;
-    case REX3_BRES_E1:
-    case REX3_BRES_E1_2:    ng->bres_e1 = val; break;
-    case REX3_BRES_S2:
-    case REX3_BRES_S2_2:    ng->bres_s2 = val; break;
+    case REX3_BRES_D:       ng->bres_d = val; break;
+    case REX3_BRES_S1:      ng->bres_s1 = val; break;
+    case REX3_BRES_OCTINC1: ng->bres_octinc1 = val; break;
+    case REX3_BRES_RNDINC2: ng->bres_rndinc2 = val; break;
+    case REX3_BRES_E1:      ng->bres_e1 = val; break;
+    case REX3_BRES_S2:      ng->bres_s2 = val; break;
     case REX3_AWEIGHT0:     ng->aweight0 = val; break;
     case REX3_AWEIGHT1:     ng->aweight1 = val; break;
+    case REX3_XSTARTF:      ng->xstart = val; ng->xsave = val; break;
+    case REX3_YSTARTF:      ng->ystart = val; break;
+    case REX3_XENDF:
+    case REX3_XENDF1:       ng->xend = val; break;
+    case REX3_YENDF:        ng->yend = val; break;
     case REX3_XSTARTI:
         ng->xstarti = (int32_t)val;
         ng->xstart = (val & 0xFFFFu) << 11;
@@ -696,6 +747,11 @@ void newport_write(newport_t *ng, uint32_t off, int size, uint32_t val)
         ng->xyendi = (int32_t)val;
         ng->xend = ((val >> 16) & 0xFFFFu) << 11;
         ng->yend = (val & 0xFFFFu) << 11;
+        break;
+    case REX3_XSTARTENDI:
+        ng->xstart = ((val >> 16) & 0xFFFFu) << 11;
+        ng->xend = (val & 0xFFFFu) << 11;
+        ng->xsave = ng->xstart;
         break;
     case REX3_XSTART:       ng->xstart = val; ng->xsave = val; break;
     case REX3_YSTART:       ng->ystart = val; break;

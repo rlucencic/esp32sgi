@@ -320,26 +320,33 @@ static inline uint8_t to_bcd(int v)
     return (uint8_t)(((v / 10) << 4) | (v % 10));
 }
 
+static void ds1286_seed(ip22_t *m, int64_t sec)
+{
+    time_t t = (time_t)sec;
+    struct tm *tm = localtime(&t);
+    if (!tm) return;
+    m->ds1286[0] = 0;
+    m->ds1286[1] = to_bcd(tm->tm_sec);
+    m->ds1286[2] = to_bcd(tm->tm_min);
+    m->ds1286[4] = to_bcd(tm->tm_hour);
+    m->ds1286[6] = (uint8_t)(tm->tm_wday + 1);
+    m->ds1286[8] = to_bcd(tm->tm_mday);
+    m->ds1286[9] = to_bcd(tm->tm_mon + 1);
+    m->ds1286[10] = to_bcd(tm->tm_year % 100);
+    m->ds1286[11] = 0x80u; /* TE=1, OSC=0 (running) */
+}
+
 static uint8_t ds1286_read(ip22_t *m, unsigned reg)
 {
     reg &= 0x3Fu;
-    if (reg <= 10) {
-        int64_t sec = m->rtc_base_sec + (int64_t)((m->cpu.clk - m->rtc_base_clk) / m->info->cpu_hz);
-        time_t t = (time_t)sec;
-        struct tm *tm = localtime(&t);
-        if (tm) {
-            switch (reg) {
-            case 0: return 0; /* hundredths */
-            case 1: return to_bcd(tm->tm_sec);
-            case 2: return to_bcd(tm->tm_min);
-            case 4: return to_bcd(tm->tm_hour);
-            case 6: return (uint8_t)(tm->tm_wday + 1);
-            case 8: return to_bcd(tm->tm_mday);
-            case 9: return to_bcd(tm->tm_mon + 1);
-            case 10: return to_bcd(tm->tm_year % 100);
-            default: break;
-            }
+    if ((reg == 0 || reg == 1) && (m->ds1286[11] & 0x80u)) {
+        uint64_t cs_total = (m->cpu.clk - m->rtc_base_clk) / (m->info->cpu_hz / 100u);
+        if (reg == 0) {
+            return to_bcd((int)(cs_total % 100u));
         }
+        int base_sec = ((m->ds1286[1] >> 4) * 10) + (m->ds1286[1] & 0x0F);
+        int sec = (int)((base_sec + (cs_total / 100u)) % 60u);
+        return to_bcd(sec);
     }
     return m->ds1286[reg];
 }
@@ -348,6 +355,9 @@ static void ds1286_write(ip22_t *m, unsigned reg, uint8_t v)
 {
     reg &= 0x3Fu;
     m->ds1286[reg] = v;
+    if (reg == 1) {
+        m->rtc_base_clk = m->cpu.clk;
+    }
 }
 
 /* ---- ESCC / SCSI / Ethernet callbacks ---- */
@@ -368,6 +378,11 @@ static void scc_irq(void *ctx, bool on)
 static void scsi_irq(void *ctx, bool on)
 {
     set_l0((ip22_t *)ctx, L0_SCSI0, on);
+}
+
+static void scsi1_irq(void *ctx, bool on)
+{
+    set_l0((ip22_t *)ctx, L0_SCSI1, on);
 }
 
 static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
@@ -479,9 +494,14 @@ static int hpc3_read(ip22_t *m, uint32_t pa, int size, uint32_t *v)
         *v = size == 1 ? r : lanes_get(r, pa, size);
         return 0;
     }
-    /* WD33C93B SCSI0 */
-    if (off >= 0x44000u && off < 0x44008u) {
+    /* WD33C93B SCSI0 (0x40000..0x40007) & SCSI1 (0x48000..0x48007) */
+    if (off >= 0x40000u && off < 0x40008u) {
         uint8_t b = wd33c93_read(&m->scsi, (off >> 2) & 1u, m->cpu.clk);
+        *v = size == 1 ? b : lanes_get(b, pa, size);
+        return 0;
+    }
+    if (off >= 0x48000u && off < 0x48008u) {
+        uint8_t b = wd33c93_read(&m->scsi1, (off >> 2) & 1u, m->cpu.clk);
         *v = size == 1 ? b : lanes_get(b, pa, size);
         return 0;
     }
@@ -618,8 +638,12 @@ static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
                           (b & 1u) != 0, true, m->cpu.clk);
         return;
     }
-    if (off >= 0x44000u && off < 0x44008u) {
+    if (off >= 0x40000u && off < 0x40008u) {
         wd33c93_write(&m->scsi, (off >> 2) & 1u, b, m->cpu.clk);
+        return;
+    }
+    if (off >= 0x48000u && off < 0x48008u) {
+        wd33c93_write(&m->scsi1, (off >> 2) & 1u, b, m->cpu.clk);
         return;
     }
     if (off >= 0x54000u && off < 0x54040u) {
@@ -869,9 +893,16 @@ void ip22_init(ip22_t *m, const ip22_config_t *cfg)
     memcpy(scsi.bus, cfg->scsi, sizeof(scsi.bus));
     wd33c93_init(&m->scsi, &scsi);
 
+    wd33c93_config_t scsi1 = {
+        .clock_hz = SCSI_HZ, .time_hz = m->info->cpu_hz,
+        .ctx = m, .irq = scsi1_irq, .dma = NULL,
+    };
+    wd33c93_init(&m->scsi1, &scsi1);
+
     eeprom93cs56_init(&m->eeprom, cfg->nvram, (uint64_t)EEPROM_WRITE_US * m->clk_us);
-    m->rtc_base_sec = cfg->time_now ? cfg->time_now(cfg->ctx) : 0;
+    m->rtc_base_sec = cfg->time_now ? cfg->time_now(cfg->ctx) : 820454400; /* 1996-01-01 */
     m->rtc_base_clk = 0;
+    ds1286_seed(m, m->rtc_base_sec);
 
     ip22_reset(m);
 }
@@ -895,6 +926,7 @@ void ip22_reset(ip22_t *m)
     m->reset_pending = false;
     seeq8003_reset(&m->seeq);
     wd33c93_reset(&m->scsi, m->cpu.clk);
+    wd33c93_reset(&m->scsi1, m->cpu.clk);
     escc_reset(&m->scc, m->cpu.clk);
     if (m->cfg.gfx) {
         newport_reset(m->cfg.gfx);
@@ -914,6 +946,7 @@ void ip22_run(ip22_t *m, uint64_t target_clk)
         mips_run(&m->cpu, next);
         escc_sync(&m->scc, m->cpu.clk);
         wd33c93_sync(&m->scsi, m->cpu.clk);
+        wd33c93_sync(&m->scsi1, m->cpu.clk);
         update_irqs(m);
         if (m->reset_pending) {
             ip22_reset(m);

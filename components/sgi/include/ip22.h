@@ -101,7 +101,8 @@ typedef struct ip22 {
     /* Peripherals */
     eeprom93cs56_t eeprom;
     escc_t scc;                     /* Z85230 serial ports 1 (B) & 2 (A) */
-    wd33c93_t scsi;                 /* WD33C93B SCSI0 */
+    wd33c93_t scsi;                 /* WD33C93B SCSI0 (0x1FBC0000) */
+    wd33c93_t scsi1;                /* WD33C93B SCSI1 (0x1FBC8000) */
     seeq8003_t seeq;                /* Seeq 8003 Ethernet */
     bool enet_pending;
     uint32_t enet_frame;
