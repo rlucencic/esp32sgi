@@ -392,10 +392,11 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
         return 0;
     }
     uint32_t moved = 0;
-    while (moved < len) {
+    int empty = 0;
+    while (moved < len && (m->hpc_scsi_ctrl & 0x10u)) {
         uint32_t bc = m->hpc_scsi_bc & 0x3FFFu;
         if (bc == 0) {
-            if (m->hpc_scsi_bc & 0x80000000u) {
+            if ((m->hpc_scsi_bc & 0x80000000u) || ++empty > 64) {
                 m->hpc_scsi_ctrl &= ~0x10u;
                 break;
             }
@@ -408,11 +409,7 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
             m->hpc_scsi_cbp = be_get(d, 4);
             m->hpc_scsi_bc = be_get(d + 4, 4);
             m->hpc_scsi_nbdp = be_get(d + 8, 4);
-            bc = m->hpc_scsi_bc & 0x3FFFu;
-            if (bc == 0) {
-                m->hpc_scsi_ctrl &= ~0x10u;
-                break;
-            }
+            continue;
         }
         uint32_t chunk = bc;
         if (chunk > len - moved) chunk = len - moved;
@@ -425,6 +422,9 @@ static uint32_t scsi_dma(void *ctx, bool to_mem, uint8_t *buf, uint32_t len)
         m->hpc_scsi_cbp += chunk;
         m->hpc_scsi_bc = (m->hpc_scsi_bc & ~0x3FFFu) | ((bc - chunk) & 0x3FFFu);
         moved += chunk;
+        if (bc == chunk && (m->hpc_scsi_bc & 0x80000000u)) {
+            m->hpc_scsi_ctrl &= ~0x10u;
+        }
     }
     return moved;
 }
@@ -583,7 +583,6 @@ static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
         case 0x10004u: m->hpc_scsi_nbdp = lanes_put(m->hpc_scsi_nbdp, pa, size, v); break;
         case 0x11000u: m->hpc_scsi_bc = lanes_put(m->hpc_scsi_bc, pa, size, v); break;
         case 0x11004u: {
-            uint32_t prev = m->hpc_scsi_ctrl;
             m->hpc_scsi_ctrl = lanes_put(m->hpc_scsi_ctrl, pa, size, v);
             if (m->hpc_scsi_ctrl & 0x40u) { /* HPC3_SCTRL_CRESET */
                 wd33c93_reset(&m->scsi, m->cpu.clk);
@@ -591,7 +590,7 @@ static void hpc3_write(ip22_t *m, uint32_t pa, int size, uint32_t v)
                 m->hpc_scsi_bc = 0;
             } else if (m->hpc_scsi_ctrl & 0x08u) { /* HPC3_SCTRL_FLUSH */
                 m->hpc_scsi_ctrl &= ~0x18u;
-            } else if ((m->hpc_scsi_ctrl & 0x10u) && !(prev & 0x10u)) { /* HPC3_SCTRL_ACTIVE 0->1 */
+            } else if (m->hpc_scsi_ctrl & 0x10u) { /* HPC3_SCTRL_ACTIVE */
                 m->hpc_scsi_bc = 0;
                 wd33c93_dma_ready(&m->scsi, m->cpu.clk);
             }
@@ -768,6 +767,14 @@ static int bus_read(void *ctx, uint32_t pa, int size, uint32_t *v)
         m->cpu.clk += WAIT_IO;
         return hpc3_read(m, pa, size, v);
     }
+    /* EISA I/O window (0x00080000..0x000FFFFF) and unpopulated GIO64 slots
+     * (0x1F000000..0x1F7FFFFF, excluding Newport 0x1F0F0000..0x1F0F1FFF handled above):
+     * return 0 without DBE so IRIX 6.2 MgrasProbe / early_init do not double-panic. */
+    if ((pa >= 0x00080000u && pa < 0x00100000u) ||
+        (pa >= 0x1F000000u && pa < 0x1F800000u)) {
+        *v = 0;
+        return 0;
+    }
     return 1;
 }
 
@@ -813,7 +820,7 @@ static void bus_write(void *ctx, uint32_t pa, int size, uint32_t v)
             if (reg == 0xC0 / 8 || reg == 0xC8 / 8) {
                 m->memcfg[reg - 0xC0 / 8] = m->mc[reg];
                 map_memory(m);
-            } else if (reg == 0x00 / 8 && (m->mc[0] & 0x00000200u)) {
+            } else if (reg == 0x00 / 8 && (m->mc[0] & 0x00050000u)) { /* WRESETPMEM | WRESETDMEM */
                 m->reset_pending = true;
             }
         }
